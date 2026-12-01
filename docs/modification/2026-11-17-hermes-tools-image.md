@@ -6,7 +6,7 @@
 > **日期**: 2026-11-17
 > **Fork**: `derekhsu/NemoClaw`
 > **Issue**: [#74](https://github.com/derekhsu/NemoClaw/issues/74)、[#79](https://github.com/derekhsu/NemoClaw/issues/79)、[#83](https://github.com/derekhsu/NemoClaw/issues/83)
-> **狀態**: `tools.1` 已發布並在 OpenShell 0.1.7 sandbox 驗收。第二階段(`tools.2` 起)開啟 Hermes browser 工具。`tools.2` 的 Dashboard 拿不到模型設定,`tools.3` 修正(#79)。`tools.4` 沒有發布;讓沒有 `config.yaml` 的具名 profile 也使用內建 browser 工具的修正(#83)改隨新 base 的 `openshell01x-hermes-0.21.3-2026.11.25-tools.1` 發布。
+> **狀態**: `tools.1` 已發布並在 OpenShell 0.1.7 sandbox 驗收。第二階段(`tools.2` 起)開啟 Hermes browser 工具。`tools.2` 的 Dashboard 拿不到模型設定,`tools.3` 修正(#79)。`tools.4` 沒有發布。讓沒有 `config.yaml` 的具名 profile 也使用內建 browser 工具的修正(#83)收錄在 `openshell01x-hermes-0.21.3-2026.11.25-tools.1`。
 
 ## 1. 摘要
 

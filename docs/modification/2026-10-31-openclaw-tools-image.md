@@ -6,7 +6,7 @@
 > **日期**: 2026-10-31
 > **Fork**: `derekhsu/NemoClaw`
 > **分支**: `codex/issue-16-tools-image`(基於 `feat/image-only-cli`,commit `70ff5c849`)
-> **狀態**: #16 範圍內的 Phase 1–5 完成,維護者已於 2026-11-01 確認文件與交接;Task 3.4、5.3 移交 #18。已發布 `2026.9.2-tools.1` 與 `2026.9.2-tools.3`(見 7.5 節)。#18 已以 tools.1 完成 amd64 部署驗收;arm64 與 process 上限由 #32 追蹤,瀏覽器工具由 #27 追蹤
+> **狀態**: #16 範圍內的 Phase 1–5 完成,維護者已於 2026-11-01 確認文件與交接;Task 3.4、5.3 移交 #18。已發布的 tools 映像見 7.5 節。#18 已以 tools.1 完成 amd64 部署驗收;arm64 與 process 上限由 #32 追蹤,瀏覽器工具由 #27 追蹤
 > **Issue**: [#16](https://github.com/derekhsu/NemoClaw/issues/16)(映像與發布)、[#18](https://github.com/derekhsu/NemoClaw/issues/18)(部署驗收)、[#32](https://github.com/derekhsu/NemoClaw/issues/32)(arm64 驗收)、[#27](https://github.com/derekhsu/NemoClaw/issues/27)(瀏覽器工具)
 > **Track**: `conductor/tracks/openclaw_tools_image_20261030/`
 
@@ -46,7 +46,7 @@ fork 維護者負責工具清單、相容性、安全更新與重新建置。
 | #18 | 實際部署環境驗收 | 2026-11-02 以 `2026.9.2-tools.1` 完成 amd64 驗收;arm64 驗收與 512 個 process 上限由 #32 追蹤;瀏覽器工具由 #27 追蹤 |
 
 第 4、5 節的安裝位置、使用方式與離線行為已在 GitHub Actions 原生 amd64 與 arm64 runner 上驗證。
-第 7 節的發布規則已由單元測試與 CI 驗證,並已實際發布兩個 tools 映像(見 7.5 節)。#18 以 tools.1 在 amd64 部署環境驗證了 fixture、Playwright、LibreOffice 與被拒絕的連線目的地。OpenClaw 瀏覽器工具在 OpenShell 0.0.x sandbox 中無法開啟網頁(#27);0.1.x 映像的設定見 4.6.1 節。
+第 7 節的發布規則已由單元測試與 CI 驗證,並已實際發布多個 tools 映像(見 7.5 節)。#18 以 tools.1 在 amd64 部署環境驗證了 fixture、Playwright、LibreOffice 與被拒絕的連線目的地。OpenClaw 瀏覽器工具在 OpenShell 0.0.x sandbox 中無法開啟網頁(#27);0.1.x 映像的設定見 4.6.1 節。
 
 維護者已審閱文件與驗證證據,並[確認 Phase 5 文件與交接完成](https://github.com/derekhsu/NemoClaw/pull/20#issuecomment-6555856173)。
 [#18](https://github.com/derekhsu/NemoClaw/issues/18) 也確認冷啟動時間在預算內。arm64 部署驗收與 512 個 process 的上限由 [#32](https://github.com/derekhsu/NemoClaw/issues/32) 追蹤。
@@ -379,9 +379,16 @@ docker buildx imagetools inspect docker.io/derekhsu/openshell-openclaw:2026.9.2-
 |-----|------|--------------|------|
 | `2026.9.2-tools.1` | 2026-11-01 | `sha256:d22a7f704413c8a0ab1ececc2c422209d2906481dfc6cec38ff19da7e377a107` | `2026.9.2-r2`(`sha256:8f951046eaf0de9f2e00fb7ff7d8d33de62e5c5890758289e27ec405fb5c1d02`) |
 | `2026.9.2-tools.3` | 2026-11-03,run [41605644091](https://github.com/derekhsu/NemoClaw/actions/runs/41605644091),commit `e6f400192` | `sha256:2d50e437c3224487bc97cfc4b771249bed949a0f19faea48ab68cbe93d04a2a7` | `2026.9.2-r4`(`sha256:e654a0695522944ec43c7eeabb6aca9472f385c117a206e5000f8a61b1b96056`) |
+| `2026.9.2-tools.4` | 2026-11-25,run [45560396986](https://github.com/derekhsu/NemoClaw/actions/runs/45560396986),commit `7fba5e43cc` | `sha256:77a5bc83acabf09617365b7ae54981152f634a462d8da2cfe92160c7c899fa7d` | `2026.9.2-r5`(`sha256:e09ef7b05b3663affab649b0403c09d01ad1cf9858ffc3ede01399ec89b5e9df`;2026-11-25,run [45540570438](https://github.com/derekhsu/NemoClaw/actions/runs/45540570438),commit `42a4c47a40`) |
+| `2026.9.2-openshell01x-tools.4` | 2026-11-25,run [45560412999](https://github.com/derekhsu/NemoClaw/actions/runs/45560412999),commit `7fba5e43cc` | `sha256:a8551b36832876adfd648a981913dfa05b1532aa65b06ce984f91d5a279e06b7` | `2026.9.2-openshell01x-r3`(`sha256:884879dbc0fa014fa821af6d9d206fff95b87ba661ae6dd6454b06e53d012390`;2026-11-25,run [45540584883](https://github.com/derekhsu/NemoClaw/actions/runs/45540584883),commit `42a4c47a40`) |
+| `openshell01x-hermes-0.21.3-2026.11.25-tools.1`(`openshell-hermes`) | 2026-11-25,run [45560393191](https://github.com/derekhsu/NemoClaw/actions/runs/45560393191),commit `7fba5e43cc` | `sha256:04d0f7dc17222ce33cd11cd0ab2a191f7f22abb5f64cbba9b905d8c50cab4535` | `openshell01x-hermes-0.21.3-2026.11.25`(`sha256:89aad1dc08c0c8d7fafc49089f7351b44ed4dec6b5027df6b8d8b193af04a577`;2026-11-25,run [45540566645](https://github.com/derekhsu/NemoClaw/actions/runs/45540566645),commit `42a4c47a40`) |
 
 `2026.9.2-tools.2` 沒有發布。tools.3 比 tools.1 多了:r3 的 base 弱點修補、r4 加入的 Homebrew 7.0.12,以及 tools 層的 himalaya 2.2.1(4.9 節)。
 [#18](https://github.com/derekhsu/NemoClaw/issues/18) 的部署驗收用的是 tools.1。
+
+2026-11-25 的三個 base 帶 glibc `2.41-12+deb13u5`(#85),tools 映像隨後改建在這三個 base 上(#88)。
+Hermes 列的 repository 是 `openshell-hermes`,其餘為 `openshell-openclaw`。
+`2026.9.2-openshell01x-tools.1` 到 `2026.9.2-openshell01x-tools.3` 沒有記錄在上表。Hermes tools 映像的說明見 [Hermes tools 映像說明](2026-11-17-hermes-tools-image.md)。
 
 ## 8. 弱點掃描
 

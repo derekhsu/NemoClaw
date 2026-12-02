@@ -247,6 +247,16 @@
       "category": "security"
     },
     {
+      "file": "test/hermes-01x-image.test.ts",
+      "test": "sets HERMES_CONTAINER=1 on every line that sets HERMES_HOME=/sandbox/.hermes",
+      "category": "security"
+    },
+    {
+      "file": "test/hermes-01x-image.test.ts",
+      "test": "checks cron/ and every Hermes home directory after the last Hermes process",
+      "category": "security"
+    },
+    {
       "file": "test/hermes-final-image-layout.test.ts",
       "test": "keeps security entrypoint hashes synchronized with the copied files",
       "category": "security"

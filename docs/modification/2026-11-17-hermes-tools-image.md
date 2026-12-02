@@ -96,6 +96,14 @@ Dashboard 使用自己的 profile `dashboard-home`。sandbox 每次啟動時,`st
 
 建置步驟在執行腳本前以 `sha256sum -c` 比對這兩個檔案與 `Dockerfile.tools` 記錄的 hash(`BASE_IMAGE` 中這兩個檔案的 hash),不符時建置失敗;執行後以 `py_compile` 重新產生這兩個 module 的 bytecode。Dashboard policy 檢查之後,建置步驟建立具名 profile `nemoclaw-policy-probe`,確認它沒有 `config.yaml`,接著執行 base 映像的 `profile-policy` 檢查(每個受管路徑,包含 `browser.backend`),並確認 `get_browser_backend()` 為 `off`、不是 Browser Use CLI 模式。
 
+建置步驟以 root 執行 Hermes 程序時,Hermes 的 `ensure_hermes_home()` 會把 `HERMES_HOME` 與 `cron/` 改成 `0700`,除非它判斷自己在容器內。建置步驟不符合它的判斷條件,所以讀 `/sandbox/.hermes` 的步驟設定 `HERMES_CONTAINER=1`,與 base 映像的 cron 檢查相同。`openshell01x-hermes-0.21.3-2026.11.25-tools.1` 沒有這項設定:`cron/` 變成 `0700 gateway:sandbox`,以 sandbox 使用者執行的 Hermes gateway 無法使用 cron(#90)。建置步驟檢查:
+
+- 第一個 Hermes 程序之前與最後一個之後,`/sandbox/.hermes` 下每個目錄的 owner、group 與 mode 相同。
+- `/sandbox/.hermes` 是 `sandbox:sandbox 3770`。
+- `cron/` 是 `gateway:sandbox 2770`。
+
+任一項不符時建置失敗。
+
 Hermes Agent v0.21.3 以本機 Chromium 執行時不做私有位址檢查(`tools/browser_tool.py` 的 `_url_policy_error`),所以 OpenShell policy DNS 回傳的 `198.18.0.0/15` 合成 IP 不會被擋;雲端 metadata 位址(例如 `169.254.169.254`)仍一律拒絕。這點與 OpenClaw 不同,不需要設定 SSRF 例外。
 
 要讓瀏覽器開網站,sandbox 的 network policy(由 ClawShell 管理)需要一條規則:
@@ -115,7 +123,7 @@ Hermes Agent v0.21.3 以本機 Chromium 執行時不做私有位址檢查(`tools
 
 | 步驟 | 內容 |
 |------|------|
-| `check-image.sh ... hermes` | 執行設定、`hermes --version` 與 base 相同;新增的 setuid、setgid 或 file capability 檔案必須列在 `tools/openclaw-tools-image/privileged-files-added.txt` |
+| `check-image.sh ... hermes` | 執行設定、`hermes --version` 與 base 相同;新增的 setuid、setgid 或 file capability 檔案必須列在 `tools/openclaw-tools-image/privileged-files-added.txt`;`/sandbox/.hermes` 下每個目錄的 owner、group 與 mode 與 base 相同,tools layer 也不新增目錄 |
 | `check-tools-start.sh` | base 與 tools 映像以相同限制啟動(無網路、`--cap-drop ALL`、`no-new-privileges`),容器狀態、啟動輸出、`/tmp/nemoclaw-start.log` 與 process 清單必須相同 |
 | `run-fixtures.sh ... hermes` | 以 sandbox 使用者、唯讀 root、無 capability、無網路執行共用 fixture;OpenClaw 專屬的 `himalaya_skill_override` 與 `browser_config` 記為 `SKIP`,`himalaya_journey` 略過 skill 檢查。`hermes_browser_backend` 確認 `browser.backend` 為 `off`、設定 hash 相符、Hermes 提供內建 browser 工具;`hermes_dashboard_seed` 以映像內的 policy 與 `config.yaml` 執行 Dashboard 設定同步,產生的設定要有模型,`browser.backend` 為 `off`;`agent_browser` 不帶任何 agent-browser 設定開頁,並確認 Chromium 帶著 `/etc/chromium.d` 的參數執行;`hermes_profile_browser` 建立沒有 `config.yaml` 的具名 profile,並把記錄呼叫的 `uvx` 放在 `PATH` 最前面,確認 `browser.backend` 為 `off`、不是 Browser Use CLI 模式、browser 工具組有 `browser_navigate` 與 `browser_snapshot` 而沒有 `browser_exec`,再以 `browser_navigate` 開啟本機檔案頁面並檢查 snapshot;`uvx` 被呼叫時失敗 |
 | Trivy | tools layer 不得新增可修正的 CRITICAL 或 HIGH 弱點 |

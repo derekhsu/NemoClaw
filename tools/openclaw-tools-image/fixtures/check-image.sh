@@ -96,6 +96,22 @@ unexpected=$(LC_ALL=C comm -23 "$out/added-privileged.txt" "$out/allowed-privile
 test -z "$unexpected" || fail "tools layer adds privileged files not in privileged-files-added.txt:
 $unexpected"
 
+# The Hermes gateway runs as sandbox and reaches cron/ and other state through
+# group sandbox. Every directory under /sandbox/.hermes must keep the base
+# image's owner, group, and mode, and the tools layer adds none (#90).
+if [ "$agent" = hermes ]; then
+  hermes_dirs() {
+    docker run --rm --network none --user root --entrypoint /usr/bin/find "$1" \
+      /sandbox/.hermes -xdev -type d -printf '%p %u:%g %m\n' >"$2.raw"
+    LC_ALL=C sort "$2.raw" >"$2"
+    rm "$2.raw"
+  }
+  hermes_dirs "$base" "$out/base-hermes-dirs.txt"
+  hermes_dirs "$tools" "$out/tools-hermes-dirs.txt"
+  diff -u "$out/base-hermes-dirs.txt" "$out/tools-hermes-dirs.txt" \
+    || fail "tools layer changes directories under /sandbox/.hermes"
+fi
+
 base_size=$(docker image inspect -f '{{.Size}}' "$base")
 tools_size=$(docker image inspect -f '{{.Size}}' "$tools")
 jq -n --argjson base "$base_size" --argjson tools "$tools_size" \

@@ -9,12 +9,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-11-25",
+      "expires": "2026-12-17",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "Vulnerable SDK 1.30.0 is vendored inside the published OpenClaw 2026.9.2 plugin tarballs audited by the reviewed archive graph and cannot be patched through lockfile resolution; upstream resolved it by upgrading the reviewed graph to the 2026.9.5 plugin set.",
+      "rationale": "Vulnerable @modelcontextprotocol/sdk 1.30.0 is pinned inside the published OpenClaw 2026.9.2 plugin archives audited by the reviewed archive graph and cannot be patched through lockfile resolution. The fix is @modelcontextprotocol/sdk 1.32.0 or later. The fix needs an OpenClaw upgrade to 2026.10.34 or 2026.12.1 or an archive remediation; extended on 2026-12-03 for 14 days to force that decision.",
       "compensatingControls": [
         "The plugin tarballs run inside OpenShell sandboxes governed by nemoclaw-blueprint network policies that restrict egress.",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry.",
+        "Reviewed again on 2026-12-03: the exception covers only the reviewed archive graph; the NemoClaw CLI locked graph is audited separately."
       ]
     },
     {
@@ -25,12 +26,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-11-25",
+      "expires": "2026-12-17",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "Vulnerable SDK 1.30.0 is vendored inside the published OpenClaw 2026.9.2 plugin tarballs audited by the reviewed archive graph and cannot be patched through lockfile resolution; upstream resolved it by upgrading the reviewed graph to the 2026.9.5 plugin set.",
+      "rationale": "Vulnerable @modelcontextprotocol/sdk 1.30.0 is pinned inside the published OpenClaw 2026.9.2 plugin archives audited by the reviewed archive graph and cannot be patched through lockfile resolution. The fix is @modelcontextprotocol/sdk 1.32.0 or later. The fix needs an OpenClaw upgrade to 2026.10.34 or 2026.12.1 or an archive remediation; extended on 2026-12-03 for 14 days to force that decision.",
       "compensatingControls": [
         "The plugin tarballs run inside OpenShell sandboxes governed by nemoclaw-blueprint network policies that restrict egress.",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry.",
+        "Reviewed again on 2026-12-03: the exception covers only the reviewed archive graph; the NemoClaw CLI locked graph is audited separately."
       ]
     },
     {
@@ -41,12 +43,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-11-25",
+      "expires": "2026-12-17",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "Vulnerable SDK 1.30.0 is vendored inside the published OpenClaw 2026.9.2 plugin tarballs audited by the reviewed archive graph and cannot be patched through lockfile resolution; upstream resolved it by upgrading the reviewed graph to the 2026.9.5 plugin set.",
+      "rationale": "Vulnerable @modelcontextprotocol/sdk 1.30.0 is pinned inside the published OpenClaw 2026.9.2 plugin archives audited by the reviewed archive graph and cannot be patched through lockfile resolution. The fix is @modelcontextprotocol/sdk 1.32.0 or later. The fix needs an OpenClaw upgrade to 2026.10.34 or 2026.12.1 or an archive remediation; extended on 2026-12-03 for 14 days to force that decision.",
       "compensatingControls": [
         "The plugin tarballs run inside OpenShell sandboxes governed by nemoclaw-blueprint network policies that restrict egress.",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry.",
+        "Reviewed again on 2026-12-03: the exception covers only the reviewed archive graph; the NemoClaw CLI locked graph is audited separately."
       ]
     },
     {
@@ -57,12 +60,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-11-25",
+      "expires": "2026-12-17",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13681",
-      "rationale": "Vulnerable zod 4.4.3 is bundled inside the published OpenClaw 2026.9.2 plugin tarballs audited by the reviewed archive graph and cannot be patched through lockfile resolution; upstream resolved it by pinning zod 4.6.6 across the reviewed graphs and the 2026.9.5 plugin set.",
+      "rationale": "Vulnerable zod 4.4.3 is pinned inside the published OpenClaw 2026.9.2 plugin archives audited by the reviewed archive graph and cannot be patched through lockfile resolution. The fix is zod 4.6.6 or later. The fix needs an OpenClaw upgrade to 2026.10.34 or 2026.12.1 or an archive remediation; extended on 2026-12-03 for 14 days to force that decision.",
       "compensatingControls": [
         "The plugin tarballs run inside OpenShell sandboxes governed by nemoclaw-blueprint network policies that restrict egress.",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry.",
+        "Reviewed again on 2026-12-03: the exception covers only the reviewed archive graph; the NemoClaw CLI locked graph is audited separately."
       ]
     },
     {
@@ -73,12 +77,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-11-25",
+      "expires": "2026-12-31",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/12780",
-      "rationale": "Vulnerable @azure/msal-node 5.6.0 is vendored inside the published OpenClaw 2026.9.2 plugin tarballs audited by the reviewed archive graph and cannot be patched through lockfile resolution; upstream resolved it in the runtime repair that upgraded the reviewed graph.",
+      "rationale": "Vulnerable @azure/msal-node 5.6.0 is pinned inside the published OpenClaw 2026.9.2 plugin archives audited by the reviewed archive graph and cannot be patched through lockfile resolution. The fix is @azure/msal-node 7.1.0 or later. No published OpenClaw release pins it, so closing this entry needs a runtime remediation override; extended on 2026-12-03 for 28 days.",
       "compensatingControls": [
         "The plugin tarballs run inside OpenShell sandboxes governed by nemoclaw-blueprint network policies that restrict egress.",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry.",
+        "Reviewed again on 2026-12-03: the exception covers only the reviewed archive graph; the NemoClaw CLI locked graph is audited separately."
       ]
     },
     {
@@ -89,12 +94,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-11-25",
+      "expires": "2026-12-17",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/12780",
-      "rationale": "Vulnerable undici 8.10.2 is bundled inside the published OpenClaw 2026.9.2 plugin tarballs audited by the reviewed archive graph and cannot be patched through lockfile resolution; upstream resolved it in the runtime repair that upgraded the reviewed graph.",
+      "rationale": "Vulnerable undici 8.10.2 is pinned inside the published OpenClaw 2026.9.2 plugin archives audited by the reviewed archive graph and cannot be patched through lockfile resolution. The fix is undici 8.12.2 or later. The fix needs an OpenClaw upgrade to 2026.10.34 or 2026.12.1 or an archive remediation; extended on 2026-12-03 for 14 days to force that decision.",
       "compensatingControls": [
         "The plugin tarballs run inside OpenShell sandboxes governed by nemoclaw-blueprint network policies that restrict egress.",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry.",
+        "Reviewed again on 2026-12-03: the exception covers only the reviewed archive graph; the NemoClaw CLI locked graph is audited separately."
       ]
     },
     {
@@ -105,12 +111,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-11-25",
+      "expires": "2026-12-17",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "Vulnerable undici is vendored inside the published OpenClaw 2026.9.2 archives audited by the reviewed archive graph and cannot be patched through lockfile resolution; upstream resolved it by upgrading the reviewed graph to the 2026.9.5 archive set.",
+      "rationale": "Vulnerable undici 8.10.2 is pinned inside the published OpenClaw 2026.9.2 plugin archives audited by the reviewed archive graph and cannot be patched through lockfile resolution. The fix is undici 8.12.2 or later. The fix needs an OpenClaw upgrade to 2026.10.34 or 2026.12.1 or an archive remediation; extended on 2026-12-03 for 14 days to force that decision.",
       "compensatingControls": [
         "The plugin tarballs run inside OpenShell sandboxes governed by nemoclaw-blueprint network policies that restrict egress.",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry.",
+        "Reviewed again on 2026-12-03: the exception covers only the reviewed archive graph; the NemoClaw CLI locked graph is audited separately."
       ]
     },
     {
@@ -121,12 +128,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-11-25",
+      "expires": "2026-12-17",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "Vulnerable undici is vendored inside the published OpenClaw 2026.9.2 archives audited by the reviewed archive graph and cannot be patched through lockfile resolution; upstream resolved it by upgrading the reviewed graph to the 2026.9.5 archive set.",
+      "rationale": "Vulnerable undici 8.10.2 is pinned inside the published OpenClaw 2026.9.2 plugin archives audited by the reviewed archive graph and cannot be patched through lockfile resolution. The fix is undici 8.12.2 or later. The fix needs an OpenClaw upgrade to 2026.10.34 or 2026.12.1 or an archive remediation; extended on 2026-12-03 for 14 days to force that decision.",
       "compensatingControls": [
         "The plugin tarballs run inside OpenShell sandboxes governed by nemoclaw-blueprint network policies that restrict egress.",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry.",
+        "Reviewed again on 2026-12-03: the exception covers only the reviewed archive graph; the NemoClaw CLI locked graph is audited separately."
       ]
     },
     {
@@ -137,12 +145,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-11-25",
+      "expires": "2026-12-17",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "Vulnerable undici is vendored inside the published OpenClaw 2026.9.2 archives audited by the reviewed archive graph and cannot be patched through lockfile resolution; upstream resolved it by upgrading the reviewed graph to the 2026.9.5 archive set.",
+      "rationale": "Vulnerable undici 8.10.2 is pinned inside the published OpenClaw 2026.9.2 plugin archives audited by the reviewed archive graph and cannot be patched through lockfile resolution. The fix is undici 8.12.2 or later. The fix needs an OpenClaw upgrade to 2026.10.34 or 2026.12.1 or an archive remediation; extended on 2026-12-03 for 14 days to force that decision.",
       "compensatingControls": [
         "The plugin tarballs run inside OpenShell sandboxes governed by nemoclaw-blueprint network policies that restrict egress.",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry.",
+        "Reviewed again on 2026-12-03: the exception covers only the reviewed archive graph; the NemoClaw CLI locked graph is audited separately."
       ]
     },
     {
@@ -153,12 +162,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-11-25",
+      "expires": "2026-12-17",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "Vulnerable SDK 1.30.0 is vendored inside the published OpenClaw 2026.9.2 plugin tarballs audited by the reviewed archive graph and cannot be patched through lockfile resolution; upstream resolved it by upgrading the reviewed graph to the 2026.9.5 plugin set.",
+      "rationale": "Vulnerable @modelcontextprotocol/sdk 1.30.0 is pinned inside the published OpenClaw 2026.9.2 plugin archives audited by the reviewed archive graph and cannot be patched through lockfile resolution. The fix is @modelcontextprotocol/sdk 1.32.0 or later. The fix needs an OpenClaw upgrade to 2026.10.34 or 2026.12.1 or an archive remediation; extended on 2026-12-03 for 14 days to force that decision.",
       "compensatingControls": [
         "The plugin tarballs run inside OpenShell sandboxes governed by nemoclaw-blueprint network policies that restrict egress.",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry.",
+        "Reviewed again on 2026-12-03: the exception covers only the reviewed archive graph; the NemoClaw CLI locked graph is audited separately."
       ]
     }
   ]

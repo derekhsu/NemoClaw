@@ -13,7 +13,8 @@ const PINNED_HERMES_BASE_SECURITY_PACKAGE_OVERRIDES: ReadonlyMap<string, string>
   ["libssl3t64=3.5.10-1~deb13u1", "libssl3t64=3.5.7-1~deb13u3"],
 ]);
 const SHARED_LIBEXPAT_PACKAGE = "libexpat1=2.8.3-1";
-// Only the OpenClaw base installs the Debian security update (#19).
+// The OpenClaw (#19) and Hermes 0.1.x base images install the Debian security
+// update. LibreOffice 26.8 in the Hermes tools image needs it (#95).
 const OPENCLAW_LIBEXPAT_PACKAGE = "libexpat1=2.9.0-1~deb13u1";
 const SHARED_ZLIB_PACKAGE = "zlib1g=1:1.3.dfsg+really1.3.1-1+b1+nemoclaw1";
 // The OpenClaw base installs Debian's zlib and apt security updates, which
@@ -67,6 +68,12 @@ export const OPENCLAW_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY = [
   "apt=3.0.4",
   "libapt-pkg7.0=3.0.4",
 ] as const;
+
+/** Hermes 0.1.x base: the shared inventory with the Debian expat update (#95). */
+export const HERMES_01X_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY =
+  SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY.map((packageSpec) =>
+    packageSpec === SHARED_LIBEXPAT_PACKAGE ? OPENCLAW_LIBEXPAT_PACKAGE : packageSpec,
+  );
 
 export const SECURITY_INVENTORY_PROBE_OK = "nemoclaw-security-inventory-ok";
 export const SANDBOX_BASE_NODE_VERSION = "24.22.1";

@@ -26,6 +26,15 @@ agent 在 sandbox 內處理這些工作時,不需要在執行期間下載套件�
 index digest 為 `sha256:89aad1dc08c0c8d7fafc49089f7351b44ed4dec6b5027df6b8d8b193af04a577`。
 `agents/hermes-01x/Dockerfile.tools` 的 `BASE_IMAGE` 同時寫出 tag 與 digest;建置以 digest 為準,tag 用來產生發布 tag。
 
+`2026.11.25` base 不能安裝 Debian trixie-security 目前提供的 LibreOffice `4:26.8.3.1-0+deb13u1`:它需要 `libexpat1 (>= 2.9.0)`,但這個 base 的受控套件是 `libexpat1 2.8.3-1`,tools 映像的 apt 步驟因此失敗(#92)。
+Issue #95 讓 Hermes 0.1.x base(`agents/hermes-01x/Dockerfile.base`)改裝 `libexpat1 2.9.0-1~deb13u1`,也就是 OpenClaw base 已審過的同一個檔案,並使用 Hermes 0.1.x 專用的受控套件 profile `hermes-01x`。
+OpenShell 0.0.x 的 Hermes 與 Deep Agents Code base 仍是 `2.8.3-1`。
+這項修改不發布映像;合併後依序執行:
+
+1. 以 `Images / Hermes OpenShell 0.1.x` 發布新的 Hermes 映像。
+2. 把新的 tag 與 index digest 寫進 `Dockerfile.tools` 的 `BASE_IMAGE`(見第 5 節的「更新 base」)。
+3. 發布 tools 映像。
+
 只提供 OpenShell 0.1.x 版本。OpenShell 0.0.x 的 Hermes 映像(`agents/hermes/`)預定淘汰,不提供 tools 映像。
 
 這是本 fork 的功能,不是 NVIDIA 官方支援的產品。
@@ -144,5 +153,5 @@ gateway 與 API runtime 由 OpenShell 啟動,要在 OpenShell 0.1.7 sandbox 中�
 - **新增的特權檔案**:LibreOffice 的相依套件帶入 `dbus-daemon-launch-helper`(setuid)與 `gst-ptp-helper`(file capability)。process 設定 `no_new_privs` 時兩者都不會取得額外權限;fixture 與啟動比對都在這個條件下執行,OpenShell sandbox 內的 process 也實測為 `NoNewPrivs: 1`(見下方實機驗收)。其他新增的特權檔案會讓 `check-image.sh` 失敗。
 - **API profile 不受影響**:API profile 的政策拒絕 terminal 與 browser 工具,Landlock 也只開放部分路徑,新工具只在預設 profile 使用。API profile 的 `config.yaml` 由 managed policy 的受管區段產生,`tools.3` 起 `browser` 區段也帶有 `backend: "off"`,但 browser 工具仍被拒絕。
 - **沒有 `config.yaml` 的具名 profile**:`tools.2` 與 `tools.3` 中,這類 profile 的 `browser.backend` 是未設定,Hermes 改用 Browser Use CLI;base 映像的 `profile-policy` 檢查若在這兩版重跑,會因此不通過。`tools.4` 起,Hermes 原始碼的預設值是 `off`(見 3.3 節),建置步驟在 tools 映像重跑 `profile-policy` 檢查,fixture 的 `hermes_profile_browser` 也確認不會呼叫 `uvx`。profile 自己設定的 `browser.backend` 仍然優先,設成 `""` 或 `browser-use` 時 Hermes 仍會改用 Browser Use CLI。base 映像(`openshell-hermes`)沒有這項修改。
-- **base 的安全檢查**:Hermes base 沒有 tmux,受控的 expat 版本(`libexpat1=2.8.3-1`)也與 OpenClaw base(2.9.0)不同,所以 `base_security_checks` 只對 OpenClaw 檢查這兩項;Hermes 的 expat 版本由 `controlled_packages` 依 base 的 `security-packages.txt` 檢查。
+- **base 的安全檢查**:Hermes base 沒有 tmux,`2026.11.25` base 的受控 expat 版本(`libexpat1=2.8.3-1`)也與 OpenClaw base(2.9.0)不同,所以 `base_security_checks` 只對 OpenClaw 檢查這兩項;Hermes 的 expat 版本由 `controlled_packages` 依 base 的 `security-packages.txt` 檢查。#95 之後的 Hermes base 改用 `2.9.0-1~deb13u1`。
 - **實機驗收**(`tools.1`,OpenShell 0.1.7、Podman、arm64,經 ClawShell 建立):sandbox 到 `running`,API 對話與 `upload_file` 上傳下載正常;`nemoclaw-start`、Hermes gateway、API runtime 與 MCP supervisor 的 `NoNewPrivs` 皆為 1;4 個 LibreOffice 同時轉檔時 sandbox 內 process 峰值 31(#32 的上限 512)。

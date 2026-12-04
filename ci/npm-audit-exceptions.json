@@ -820,6 +820,54 @@
         "The advisory affects only spawning batch files on Windows; the NemoClaw images build from node:24.22.1-trixie-slim, a Debian Linux image (Dockerfile.base and Dockerfile).",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
+    },
+    {
+      "advisory": "GHSA-m6qr-m48x-3xhh",
+      "graph": "openclaw-runtime",
+      "package": "cross-spawn",
+      "installedVersion": "7.0.6",
+      "severity": "high",
+      "decision": "temporary-risk-acceptance",
+      "owner": "derekhsu",
+      "expires": "2026-12-17",
+      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
+      "rationale": "GHSA-m6qr-m48x-3xhh (cross-spawn: Argument injection on Windows via backslashes before a double quote) affects cross-spawn 7.0.6; GitHub Advisory Database lists cross-spawn 7.1.0 as the first fixed version. @modelcontextprotocol/sdk requires cross-spawn ^7.0.5 in agents/openclaw/openclaw-runtime/package-lock.json. Retiring this entry needs a lockfile update to cross-spawn 7.1.0 or later; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "compensatingControls": [
+        "The advisory affects only argument handling on Windows; the NemoClaw images build from node:24.22.1-trixie-slim, a Debian Linux image (Dockerfile.base and Dockerfile).",
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+      ]
+    },
+    {
+      "advisory": "GHSA-m6qr-m48x-3xhh",
+      "graph": "mcporter-runtime",
+      "package": "cross-spawn",
+      "installedVersion": "7.0.6",
+      "severity": "high",
+      "decision": "temporary-risk-acceptance",
+      "owner": "derekhsu",
+      "expires": "2026-12-17",
+      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
+      "rationale": "GHSA-m6qr-m48x-3xhh (cross-spawn: Argument injection on Windows via backslashes before a double quote) affects cross-spawn 7.0.6; GitHub Advisory Database lists cross-spawn 7.1.0 as the first fixed version. @modelcontextprotocol/sdk requires cross-spawn ^7.0.5 in agents/openclaw/mcporter-runtime/package-lock.json. Retiring this entry needs a lockfile update to cross-spawn 7.1.0 or later; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "compensatingControls": [
+        "The advisory affects only argument handling on Windows; the NemoClaw images build from node:24.22.1-trixie-slim, a Debian Linux image (Dockerfile.base and Dockerfile).",
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+      ]
+    },
+    {
+      "advisory": "GHSA-m6qr-m48x-3xhh",
+      "graph": "mcp-tool-discovery-runtime",
+      "package": "cross-spawn",
+      "installedVersion": "7.0.6",
+      "severity": "high",
+      "decision": "temporary-risk-acceptance",
+      "owner": "derekhsu",
+      "expires": "2026-12-17",
+      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
+      "rationale": "GHSA-m6qr-m48x-3xhh (cross-spawn: Argument injection on Windows via backslashes before a double quote) affects cross-spawn 7.0.6; GitHub Advisory Database lists cross-spawn 7.1.0 as the first fixed version. @modelcontextprotocol/sdk requires cross-spawn ^7.0.5 in tools/mcp-tool-discovery-runtime/package-lock.json. Retiring this entry needs a lockfile update to cross-spawn 7.1.0 or later; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "compensatingControls": [
+        "The advisory affects only argument handling on Windows; the NemoClaw images build from node:24.22.1-trixie-slim, a Debian Linux image (Dockerfile.base and Dockerfile).",
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+      ]
     }
   ]
 }

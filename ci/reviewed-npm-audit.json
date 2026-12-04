@@ -73,8 +73,8 @@
       "integrity": "sha512-M6C7UsnX815nv26qBJFYGe6aGzv+ftZLRzV6S9oRXUtXg2Yn67eVntpssT94kgkquKVSeUxerUg0j1ONp4WYQg==",
       "tarballUrl": "https://registry.npmjs.org/openclaw/-/openclaw-2026.9.2.tgz",
       "directory": "agents/openclaw/openclaw-runtime",
-      "lockSha256": "31734b077d02076ab3b38fd43ba5d686543d3dccb8f0c4c8f741d905c19ce826",
-      "replacementLockSha256": "154229a557bdff54be02e8ecd7c06f0355b6c11aa7efab8aa5443dcfb24e928a"
+      "lockSha256": "154229a557bdff54be02e8ecd7c06f0355b6c11aa7efab8aa5443dcfb24e928a",
+      "replacementLockSha256": "74cd6170155e66894857fc3e94b0c17034ae506fcec6fc81b7eb98d11ccfabb3"
     },
     {
       "id": "mcporter-runtime",
@@ -83,8 +83,8 @@
       "integrity": "sha512-egoPVYqTnWb3NjRIxo+xc8OrAI0dlPrJm9pAiZx0pImuNIV5rKhGtTnIfH/Y1ldGPVu74ibj3KR5c9U/QSdQFA==",
       "tarballUrl": "https://registry.npmjs.org/mcporter/-/mcporter-0.7.3.tgz",
       "directory": "agents/openclaw/mcporter-runtime",
-      "lockSha256": "3c81d752d50113a2781b2aa1e8f1faade088f6fe3ed0bdde6ad0fb67a364f958",
-      "replacementLockSha256": "c24649f412f19bebfed29bda9f0b17f714fb4834ff76d06ef97e792952c33ebd"
+      "lockSha256": "c24649f412f19bebfed29bda9f0b17f714fb4834ff76d06ef97e792952c33ebd",
+      "replacementLockSha256": "82274d8910f875e72ad9b736fda1d30f1b17b003972aaf2ec6bd05c3cb26e613"
     },
     {
       "id": "wechat-runtime",
@@ -104,8 +104,8 @@
       "integrity": "sha512-8BviX/hK4Gd2eL1KdTwm0gfl4d3wdoErW0Jd00h6nomUAtk6IJk5vwQJc6kfWtJTzN5OEV/lgIiJKI8fiDGAlA==",
       "tarballUrl": "https://registry.npmjs.org/@modelcontextprotocol/sdk/-/sdk-1.32.0.tgz",
       "directory": "tools/mcp-tool-discovery-runtime",
-      "lockSha256": "bc7e34d9eb1f72cf3016c8b88c72d3b7682a4f234903cb93b9476b10d7e954eb",
-      "replacementLockSha256": "a055cc6630c19809d3b359dc464ca5684fe86e0155fde2be3cd89e3f436ae679"
+      "lockSha256": "a055cc6630c19809d3b359dc464ca5684fe86e0155fde2be3cd89e3f436ae679",
+      "replacementLockSha256": "3d1f3630d646cc24608a9c801b7b272b21a7f35dfc8054b51ba55785e8245e19"
     }
   ]
 }

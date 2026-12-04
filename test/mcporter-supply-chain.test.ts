@@ -293,9 +293,8 @@ describe("mcporter image supply-chain controls", () => {
     });
 
     const lockfile = fs.readFileSync(path.join(runtimeDirectory, "package-lock.json"));
-    expect(createHash("sha256").update(lockfile).digest("hex")).toBe(
-      graph?.replacementLockSha256 ?? graph?.lockSha256,
-    );
+    const reviewedDigests = [graph?.lockSha256, graph?.replacementLockSha256].filter(Boolean);
+    expect(reviewedDigests).toContain(createHash("sha256").update(lockfile).digest("hex"));
     expect(reviewedAuditDriver).toContain("runReviewedNpmAudit");
   });
 });

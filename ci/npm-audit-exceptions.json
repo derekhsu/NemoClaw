@@ -502,23 +502,6 @@
       ]
     },
     {
-      "advisory": "GHSA-37g9-w4hg-h9qr",
-      "graph": "openclaw-runtime",
-      "package": "ws",
-      "installedVersion": "8.21.3",
-      "severity": "high",
-      "decision": "temporary-risk-acceptance",
-      "owner": "derekhsu",
-      "expires": "2026-12-17",
-      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-37g9-w4hg-h9qr (ws: Memory exhaustion DoS via unbounded automatic pong responses) affects ws 8.21.3; GitHub Advisory Database lists ws 8.23.0 as the first fixed version. openclaw@2026.9.2 declares ws 8.21.3 exactly. Retiring this entry needs a ws 8.23.0 or later override and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
-      "compensatingControls": [
-        "A static grep of the openclaw@2026.9.2 dist finds ws imported by the gateway relay, relay server, daemon, node stream broker, realtime voice bridge, CDP helper, and TTS modules, so the runtime loads it.",
-        "Pending verification: exploitation requires a peer that can open a WebSocket connection to one of these services.",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
-      ]
-    },
-    {
       "advisory": "GHSA-3wwj-8j6r-q339",
       "graph": "openclaw-runtime",
       "package": "tar",
@@ -600,22 +583,6 @@
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
-      ]
-    },
-    {
-      "advisory": "GHSA-ghv9-86vm-4v8m",
-      "graph": "openclaw-runtime",
-      "package": "cross-spawn",
-      "installedVersion": "7.0.6",
-      "severity": "critical",
-      "decision": "temporary-risk-acceptance",
-      "owner": "derekhsu",
-      "expires": "2026-12-17",
-      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-ghv9-86vm-4v8m (cross-spawn: Command injection on Windows when spawning batch files) affects cross-spawn 7.0.6; GitHub Advisory Database lists cross-spawn 7.1.0 as the first fixed version. @modelcontextprotocol/sdk requires cross-spawn ^7.0.5 in agents/openclaw/openclaw-runtime/package-lock.json. Retiring this entry needs a lockfile update to cross-spawn 7.1.0 or later; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
-      "compensatingControls": [
-        "The advisory affects only spawning batch files on Windows; the NemoClaw images build from node:24.22.1-trixie-slim, a Debian Linux image (Dockerfile.base and Dockerfile).",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     },
@@ -786,86 +753,6 @@
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
-      ]
-    },
-    {
-      "advisory": "GHSA-ghv9-86vm-4v8m",
-      "graph": "mcporter-runtime",
-      "package": "cross-spawn",
-      "installedVersion": "7.0.6",
-      "severity": "critical",
-      "decision": "temporary-risk-acceptance",
-      "owner": "derekhsu",
-      "expires": "2026-12-17",
-      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-ghv9-86vm-4v8m (cross-spawn: Command injection on Windows when spawning batch files) affects cross-spawn 7.0.6; GitHub Advisory Database lists cross-spawn 7.1.0 as the first fixed version. @modelcontextprotocol/sdk requires cross-spawn ^7.0.5 in agents/openclaw/mcporter-runtime/package-lock.json. Retiring this entry needs a lockfile update to cross-spawn 7.1.0 or later; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
-      "compensatingControls": [
-        "The advisory affects only spawning batch files on Windows; the NemoClaw images build from node:24.22.1-trixie-slim, a Debian Linux image (Dockerfile.base and Dockerfile).",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
-      ]
-    },
-    {
-      "advisory": "GHSA-ghv9-86vm-4v8m",
-      "graph": "mcp-tool-discovery-runtime",
-      "package": "cross-spawn",
-      "installedVersion": "7.0.6",
-      "severity": "critical",
-      "decision": "temporary-risk-acceptance",
-      "owner": "derekhsu",
-      "expires": "2026-12-17",
-      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-ghv9-86vm-4v8m (cross-spawn: Command injection on Windows when spawning batch files) affects cross-spawn 7.0.6; GitHub Advisory Database lists cross-spawn 7.1.0 as the first fixed version. @modelcontextprotocol/sdk requires cross-spawn ^7.0.5 in tools/mcp-tool-discovery-runtime/package-lock.json. Retiring this entry needs a lockfile update to cross-spawn 7.1.0 or later; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
-      "compensatingControls": [
-        "The advisory affects only spawning batch files on Windows; the NemoClaw images build from node:24.22.1-trixie-slim, a Debian Linux image (Dockerfile.base and Dockerfile).",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
-      ]
-    },
-    {
-      "advisory": "GHSA-m6qr-m48x-3xhh",
-      "graph": "openclaw-runtime",
-      "package": "cross-spawn",
-      "installedVersion": "7.0.6",
-      "severity": "high",
-      "decision": "temporary-risk-acceptance",
-      "owner": "derekhsu",
-      "expires": "2026-12-17",
-      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-m6qr-m48x-3xhh (cross-spawn: Argument injection on Windows via backslashes before a double quote) affects cross-spawn 7.0.6; GitHub Advisory Database lists cross-spawn 7.1.0 as the first fixed version. @modelcontextprotocol/sdk requires cross-spawn ^7.0.5 in agents/openclaw/openclaw-runtime/package-lock.json. Retiring this entry needs a lockfile update to cross-spawn 7.1.0 or later; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
-      "compensatingControls": [
-        "The advisory affects only argument handling on Windows; the NemoClaw images build from node:24.22.1-trixie-slim, a Debian Linux image (Dockerfile.base and Dockerfile).",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
-      ]
-    },
-    {
-      "advisory": "GHSA-m6qr-m48x-3xhh",
-      "graph": "mcporter-runtime",
-      "package": "cross-spawn",
-      "installedVersion": "7.0.6",
-      "severity": "high",
-      "decision": "temporary-risk-acceptance",
-      "owner": "derekhsu",
-      "expires": "2026-12-17",
-      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-m6qr-m48x-3xhh (cross-spawn: Argument injection on Windows via backslashes before a double quote) affects cross-spawn 7.0.6; GitHub Advisory Database lists cross-spawn 7.1.0 as the first fixed version. @modelcontextprotocol/sdk requires cross-spawn ^7.0.5 in agents/openclaw/mcporter-runtime/package-lock.json. Retiring this entry needs a lockfile update to cross-spawn 7.1.0 or later; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
-      "compensatingControls": [
-        "The advisory affects only argument handling on Windows; the NemoClaw images build from node:24.22.1-trixie-slim, a Debian Linux image (Dockerfile.base and Dockerfile).",
-        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
-      ]
-    },
-    {
-      "advisory": "GHSA-m6qr-m48x-3xhh",
-      "graph": "mcp-tool-discovery-runtime",
-      "package": "cross-spawn",
-      "installedVersion": "7.0.6",
-      "severity": "high",
-      "decision": "temporary-risk-acceptance",
-      "owner": "derekhsu",
-      "expires": "2026-12-17",
-      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-m6qr-m48x-3xhh (cross-spawn: Argument injection on Windows via backslashes before a double quote) affects cross-spawn 7.0.6; GitHub Advisory Database lists cross-spawn 7.1.0 as the first fixed version. @modelcontextprotocol/sdk requires cross-spawn ^7.0.5 in tools/mcp-tool-discovery-runtime/package-lock.json. Retiring this entry needs a lockfile update to cross-spawn 7.1.0 or later; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
-      "compensatingControls": [
-        "The advisory affects only argument handling on Windows; the NemoClaw images build from node:24.22.1-trixie-slim, a Debian Linux image (Dockerfile.base and Dockerfile).",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     }

@@ -16,6 +16,7 @@ The shared image runtime uses the official `@modelcontextprotocol/sdk` client so
 - Security overrides:
   - `@hono/node-server@2.0.12`: `sha512-eWpQYr67tqJLeaSUl0Q+TquuYfUdTibpOJlUMV2FfUP7+KqCC5TufnwnlXL6mobZBJbGAYRd7ZvEBDCbLInjhg==`
   - `body-parser@2.4.0`: `sha512-Ifk1KcLrxaGt1occQagQNFNNOqRt1LFuehEnHHzB8Z6cRgIxRU1TBaiIsUiCdA+gy5PL7Y1IX31DNKkRmxtXjQ==`
+  - `cross-spawn@7.1.2`: `sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==`
   - `fast-uri@3.1.7`: `sha512-dOvZVzjdZdz7phd9v6jCbwxrBW3fK6n8Rc0CtdmM4bumzMnxywBYhuph6J819RRw/ku+rLbelwfMunktuzVVHg==`
   - `hono@4.12.34`: `sha512-GqXJqY/xJkJmuloTrnV1ZEXG3fqte+VjkUqoRNZXcrUidiUOP4fMSIHHY4tsqZBK++kVyWmt/AAfSUuy57/eSA==`
   - `ip-address@10.3.1`: `sha512-1e9d3kb97NHJTIJDZW9rKqW2h6+dFa50Dy0fpPSMQp2ADje5gvKsXmdiK6dwY5t76TaTt5+P5N1Y/LoToIxP6g==`
@@ -85,6 +86,23 @@ Version `2.0.12` is the next patch release and remains within the SDK's declared
 The `v2.0.11..v2.0.12` source range contains three commits: a test transport replacement, a response-header fix for foreign `Response` objects, and the release commit. The server adapter remains outside NemoClaw's executable client bundle. The annotated tag and release commit are unsigned. During the 2026-08-03 security refresh, `npm audit signatures` verified the exact package's registry signature and Supply-chain Levels for Software Artifacts (SLSA) provenance against release commit `a813b6cdaa15baac3ead84e9e6ed5b72b2353c96`. Upstream Node.js 20, 22, and 24 checks, Windows checks, build checks, and the npm publication check passed.
 
 The reviewed archive is `https://registry.npmjs.org/@hono/node-server/-/node-server-2.0.12.tgz` with integrity `sha512-eWpQYr67tqJLeaSUl0Q+TquuYfUdTibpOJlUMV2FfUP7+KqCC5TufnwnlXL6mobZBJbGAYRd7ZvEBDCbLInjhg==`. This patch keeps the fail-closed signature check and adds no exception.
+
+## `cross-spawn` 7.1.2 review
+
+The reviewed npm audit reported `cross-spawn` `7.0.6` inside the `GHSA-ghv9-86vm-4v8m` and `GHSA-m6qr-m48x-3xhh` advisory ranges (derekhsu/NemoClaw#101).
+Both advisories affect only Windows command-line handling, and `7.1.0` fixes both.
+The graph previously carried temporary audit exceptions for them.
+
+The `cross-spawn@7.1.2` override stays within the SDK's `^7.0.5` range.
+It keeps the MIT license, the Node.js `>= 8` engine, and the same `which`, `path-key`, and `shebang-command` dependency ranges.
+The registry records source commit `9bfd202a902078177b7e80d5eed4514ee6efc2d0`.
+The SDK uses `cross-spawn` only for its stdio client, which stays outside NemoClaw's executable client bundle.
+
+Override evidence on 2026-12-04:
+
+- `npm install --package-lock-only --ignore-scripts` with Node.js `24.22.1` and npm `12.0.2` changed only the `cross-spawn` version, resolved URL, and integrity in the lock.
+- The new lock has SHA-256 `3d1f3630d646cc24608a9c801b7b272b21a7f35dfc8054b51ba55785e8245e19`, the `replacementLockSha256` that `ci/reviewed-npm-audit.json` records for this graph.
+- The reviewed npm audit passed without the two `cross-spawn` exceptions for this graph.
 
 ## Build and audit contract
 

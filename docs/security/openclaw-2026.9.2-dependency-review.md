@@ -15,13 +15,14 @@ child-visible credential manifest, or the exact-version supervisor gate.
 
 The production OpenClaw install uses the authoritative committed lock at
 `agents/openclaw/openclaw-runtime/package-lock.json`, with SHA-256
-`154229a557bdff54be02e8ecd7c06f0355b6c11aa7efab8aa5443dcfb24e928a`.
+`74cd6170155e66894857fc3e94b0c17034ae506fcec6fc81b7eb98d11ccfabb3`.
 NemoClaw regenerates that lock from the SRI-verified `openclaw@2026.9.2`
 archive. The published `openclaw@2026.9.2` archive now carries the corrected
 dependency identities that the `2026.7.1` remediation rewrote, so the install
 requires no core remediation entry. The OpenClaw runtime manifest instead pins
 reviewed overrides for `@modelcontextprotocol/sdk@1.32.0`, `hono@4.12.34`,
-`tar@7.5.21`, `fast-uri@3.1.7`, `undici@8.12.2`, `body-parser@2.4.0`, and `zod@4.6.6`.
+`tar@7.5.21`, `fast-uri@3.1.7`, `undici@8.12.2`, `body-parser@2.4.0`, `zod@4.6.6`,
+`cross-spawn@7.1.2`, and `ws@8.23.1`.
 
 The managed messaging runtime manifest selects the `2026.9.2` channel plugin
 graph, `@tencent-weixin/openclaw-weixin@2.4.9`, `@emnapi/core@1.11.1`,
@@ -78,7 +79,7 @@ upstream APIs.
   - `https://registry.npmjs.org/proxy-addr/-/proxy-addr-2.0.8.tgz`
   - `MIT`; dependencies `forwarded@0.2.0` and `ipaddr.js@1.9.1`; Node `>= 0.10`
 - `mcporter@0.7.3` committed runtime lock
-  - SHA-256: `c24649f412f19bebfed29bda9f0b17f714fb4834ff76d06ef97e792952c33ebd`
+  - SHA-256: `82274d8910f875e72ad9b736fda1d30f1b17b003972aaf2ec6bd05c3cb26e613`
 
 ## Audit result and temporary dependency remediations
 
@@ -383,6 +384,45 @@ The shared inventory keeps `1:1.3.dfsg+really1.3.1-1+b1+nemoclaw1` for both, and
 
 The update adds no Trivy exception.
 The existing `json` exception is not changed.
+
+## Runtime cross-spawn and ws Update
+
+The reviewed npm audit reported these advisories in the committed runtime locks (derekhsu/NemoClaw#101):
+
+| Package | Installed | Advisories | Fixed in | Locks |
+| --- | --- | --- | --- | --- |
+| `cross-spawn` | `7.0.6` | `GHSA-ghv9-86vm-4v8m`, `GHSA-m6qr-m48x-3xhh` | `7.1.0` | OpenClaw, mcporter, MCP tool discovery |
+| `ws` | `8.21.3` | `GHSA-37g9-w4hg-h9qr` | `8.23.0` | OpenClaw |
+
+Both `cross-spawn` advisories affect only Windows command-line handling.
+These locks previously carried temporary audit exceptions for these findings.
+
+The OpenClaw runtime manifest now overrides `cross-spawn` to `7.1.2` and `ws` to `8.23.1`.
+The mcporter and MCP tool discovery runtime manifests override `cross-spawn` to `7.1.2`.
+Each lock changes only the version, resolved URL, and integrity of these packages.
+
+| Lock | SHA-256 |
+| --- | --- |
+| `agents/openclaw/openclaw-runtime/package-lock.json` | `74cd6170155e66894857fc3e94b0c17034ae506fcec6fc81b7eb98d11ccfabb3` |
+| `agents/openclaw/mcporter-runtime/package-lock.json` | `82274d8910f875e72ad9b736fda1d30f1b17b003972aaf2ec6bd05c3cb26e613` |
+| `tools/mcp-tool-discovery-runtime/package-lock.json` | `3d1f3630d646cc24608a9c801b7b272b21a7f35dfc8054b51ba55785e8245e19` |
+
+`ci/reviewed-npm-audit.json` recorded these digests as `replacementLockSha256` before the locks changed.
+`npm install --package-lock-only --ignore-scripts` with Node.js `24.22.1` and npm `12.0.2` reproduces each lock byte for byte.
+
+| Replacement | npm SRI | Registry Git Commit |
+| --- | --- | --- |
+| `cross-spawn@7.1.2` | `sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==` | `9bfd202a902078177b7e80d5eed4514ee6efc2d0` |
+| `ws@8.23.1` | `sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==` | `321d47c8ff234a400b55ec606b8aed589328e24b` |
+
+The `@modelcontextprotocol/sdk` `^7.0.5` range accepts `cross-spawn@7.1.2`.
+The SDK uses `cross-spawn` only for its stdio client.
+OpenClaw declares an exact `ws@8.21.3` dependency, so the `ws@8.23.1` override replaces an upstream exact pin and requires downstream runtime validation.
+The other `ws` dependents in the OpenClaw graph declare `^8.13.0` or `^8.18.0`.
+
+The reviewed npm audit passes without the seven removed exceptions.
+The `reviewed-archive-graph` exception for `ws` `GHSA-37g9-w4hg-h9qr` remains, because that graph audits the published archives without the overrides.
+The managed messaging runtime lock still resolves `cross-spawn@7.0.6` and `ws@8.21.3` (derekhsu/NemoClaw#105).
 
 ## Existing security and runtime contracts
 

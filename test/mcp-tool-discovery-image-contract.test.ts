@@ -202,8 +202,8 @@ describe("MCP tool discovery image contract", () => {
       integrity: reviewedSdk.integrity,
       tarballUrl: reviewedSdk.resolved,
       directory: "tools/mcp-tool-discovery-runtime",
-      lockSha256: "bc7e34d9eb1f72cf3016c8b88c72d3b7682a4f234903cb93b9476b10d7e954eb",
-      replacementLockSha256: "a055cc6630c19809d3b359dc464ca5684fe86e0155fde2be3cd89e3f436ae679",
+      lockSha256: "a055cc6630c19809d3b359dc464ca5684fe86e0155fde2be3cd89e3f436ae679",
+      replacementLockSha256: "3d1f3630d646cc24608a9c801b7b272b21a7f35dfc8054b51ba55785e8245e19",
     });
     expect(installer).toContain(
       'export NODE_OPTIONS="${NODE_OPTIONS:---dns-result-order=ipv4first}"',

@@ -19,11 +19,11 @@ const PACKAGE_SPEC = "openclaw@2026.9.2";
 const INTEGRITY =
   "sha512-M6C7UsnX815nv26qBJFYGe6aGzv+ftZLRzV6S9oRXUtXg2Yn67eVntpssT94kgkquKVSeUxerUg0j1ONp4WYQg==";
 const TARBALL = "https://registry.npmjs.org/openclaw/-/openclaw-2026.9.2.tgz";
-const LOCK_SHA256 = "154229a557bdff54be02e8ecd7c06f0355b6c11aa7efab8aa5443dcfb24e928a";
+const LOCK_SHA256 = "74cd6170155e66894857fc3e94b0c17034ae506fcec6fc81b7eb98d11ccfabb3";
 const MCPORTER_PACKAGE_SPEC = "mcporter@0.7.3";
-const MCPORTER_LOCK_SHA256 = "c24649f412f19bebfed29bda9f0b17f714fb4834ff76d06ef97e792952c33ebd";
+const MCPORTER_LOCK_SHA256 = "82274d8910f875e72ad9b736fda1d30f1b17b003972aaf2ec6bd05c3cb26e613";
 const MCP_TOOL_DISCOVERY_LOCK_SHA256 =
-  "a055cc6630c19809d3b359dc464ca5684fe86e0155fde2be3cd89e3f436ae679";
+  "3d1f3630d646cc24608a9c801b7b272b21a7f35dfc8054b51ba55785e8245e19";
 const roots: string[] = [];
 
 function sha256(file: string): string {

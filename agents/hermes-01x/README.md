@@ -22,6 +22,15 @@ model.
   image has more than 115 layers. Docker's overlay2 storage driver refuses an
   image with more than 125 layers; Podman has no such limit (#70). To add a
   build step, extend an existing `RUN` instruction.
+- Build without publishing: `.github/workflows/hermes-01x-image-verify.yaml`
+  (#98) builds `Dockerfile.base` and `Dockerfile` on amd64 and arm64 for pull
+  requests to `feat/image-only-cli` that change this directory (except
+  `Dockerfile.tools`), the security package inventory, or the scripts the
+  workflow runs, and on manual runs. It exports the base image to an OCI
+  layout and passes it to the final build as a build context, so the final
+  build does not pull the base image from a registry. It has a read-only token, no registry login, and no
+  secrets, so it cannot push an image. It applies the same 115-layer limit to
+  the final image.
 - Tools image (#74): `Dockerfile.tools` adds the document, PDF/OCR, media,
   browser, and workspace tools of the OpenClaw tools image to a published
   image pinned by `BASE_IMAGE`. It is verified by

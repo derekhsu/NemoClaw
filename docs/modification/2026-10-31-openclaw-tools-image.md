@@ -387,6 +387,11 @@ docker buildx imagetools inspect docker.io/derekhsu/openshell-openclaw:2026.9.2-
 [#18](https://github.com/derekhsu/NemoClaw/issues/18) 的部署驗收用的是 tools.1。
 
 2026-11-25 的三個 base 帶 glibc `2.41-12+deb13u5`(#85),tools 映像隨後改建在這三個 base 上(#88)。
+這三個 base 的 `libssl3t64` 是 `3.5.7-1~deb13u3`。
+2026-12-04 Debian 以 DSA-6682-1 在 trixie-security 發布 `3.5.10-1~deb13u1`,trixie-security 不再提供 `3.5.7-1~deb13u3`。
+四個 `Dockerfile.base` 與受控套件清單(`src/lib/sandbox-base-image/security-package-specs.ts`)因此改鎖 `3.5.10-1~deb13u1`(#104)。
+這三個 base 仍帶 `3.5.7-1~deb13u3`;以 #104 之後的 commit 重新發布 base 才會帶 `3.5.10-1~deb13u1`。
+tools 映像依 base 的 `/usr/local/share/nemoclaw/security-packages.txt` 鎖版本,所以仍可建在這三個 base 上,但同樣帶 `3.5.7-1~deb13u3`,直到 `BASE_IMAGE` 改為重新發布的 base。
 Hermes 列的 repository 是 `openshell-hermes`,其餘為 `openshell-openclaw`。
 `2026.9.2-openshell01x-tools.1` 到 `2026.9.2-openshell01x-tools.3` 沒有記錄在上表。Hermes tools 映像的說明見 [Hermes tools 映像說明](2026-11-17-hermes-tools-image.md)。
 

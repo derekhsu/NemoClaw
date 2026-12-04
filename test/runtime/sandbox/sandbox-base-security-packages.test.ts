@@ -89,7 +89,7 @@ const EXPECTED_SECURITY_PACKAGE_INVENTORY = [
   "vim-common=2:9.2.0858-1",
   "vim-tiny=2:9.2.0858-1",
   "libssh2-1t64=1.11.1-1+deb13u2+nemoclaw2",
-  "libssl3t64=3.5.7-1~deb13u3",
+  "libssl3t64=3.5.10-1~deb13u1",
   "nemoclaw-python3.13-htmlparser-fix=3.13.5-2+deb13u5+nemoclaw1",
   "perl-base=5.44.0-1nemoclaw1",
   "perl=5.44.0-1nemoclaw1",
@@ -113,6 +113,7 @@ const PUBLISHED_HERMES_SECURITY_PACKAGE_OVERRIDES = new Map([
   ],
   ["libc6=2.41-12+deb13u5", "libc6=2.41-12+deb13u4"],
   ["libc-bin=2.41-12+deb13u5", "libc-bin=2.41-12+deb13u4"],
+  ["libssl3t64=3.5.10-1~deb13u1", "libssl3t64=3.5.7-1~deb13u3"],
 ]);
 const PUBLISHED_HERMES_SECURITY_PACKAGE_INVENTORY = EXPECTED_SECURITY_PACKAGE_INVENTORY.map(
   (entry) => PUBLISHED_HERMES_SECURITY_PACKAGE_OVERRIDES.get(entry) ?? entry,
@@ -303,7 +304,8 @@ function publishedHermesBaseAptSecurityFunctions(
         'nemoclaw-python3.13-htmlparser-fix) printf "3.13.5-2+deb13u4+nemoclaw1"',
       )
       .replace('libc6) printf "2.41-12+deb13u5"', 'libc6) printf "2.41-12+deb13u4"')
-      .replace('libc-bin) printf "2.41-12+deb13u5"', 'libc-bin) printf "2.41-12+deb13u4"'),
+      .replace('libc-bin) printf "2.41-12+deb13u5"', 'libc-bin) printf "2.41-12+deb13u4"')
+      .replace('libssl3t64) printf "3.5.10-1~deb13u1"', 'libssl3t64) printf "3.5.7-1~deb13u3"'),
   );
 }
 
@@ -377,6 +379,7 @@ describe("sandbox base security packages", () => {
     ["gzip", "1.13-1"],
     ["zlib1g", "1:1.3.dfsg+really1.3.1-1+b1"],
     ["libssh2-1t64", "1.11.1-1+deb13u2+nemoclaw1"],
+    ["libssl3t64", "3.5.7-1~deb13u3"],
     ["apt", "3.0.3"],
     ["libapt-pkg7.0", "3.0.3"],
   ] as const;

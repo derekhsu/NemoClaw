@@ -26,6 +26,7 @@ const PYTHON_PATCH = path.join(
 const BASE_DOCKERFILES = [
   path.join(ROOT, "Dockerfile.base"),
   path.join(ROOT, "agents", "hermes", "Dockerfile.base"),
+  path.join(ROOT, "agents", "hermes-01x", "Dockerfile.base"),
   path.join(ROOT, "agents", "langchain-deepagents-code", "Dockerfile.base"),
 ] as const;
 
@@ -297,7 +298,13 @@ describe("native security package remediation", () => {
     expect(content).toContain(
       "/tmp/nemoclaw-native-security/nemoclaw-python3.13-htmlparser-fix.deb",
     );
-    expect(content).toContain("libssl3t64=3.5.7-1~deb13u3");
+    // libssl-dev requires the identical libssl3t64 version (#104).
+    expect(content).toContain("libssl-dev=3.5.10-1~deb13u1");
+    expect(content).toContain("libssl3t64=3.5.10-1~deb13u1");
+    expect([...new Set(content.match(/libssl(?:-dev|3t64)=\S+/g))].sort()).toEqual([
+      "libssl-dev=3.5.10-1~deb13u1",
+      "libssl3t64=3.5.10-1~deb13u1",
+    ]);
     expect(content).toContain("4ff43a8578bda2f14686c67911b64c18e869841973722b1c623b5727491bdaf7");
     expect(content).toContain("[p.feed('') for _ in range(20000)]");
     expect(content).toContain("or sys.exit('empty feeds accumulated pending entries')");

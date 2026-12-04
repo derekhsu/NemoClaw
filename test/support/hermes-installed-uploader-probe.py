@@ -61,7 +61,7 @@ with contextlib.redirect_stdout(output),contextlib.redirect_stderr(output):
 logging.getLogger().removeHandler(loghandler)
 assert key not in output.getvalue()
 versions=subprocess.check_output(["dpkg-query","-W","-f=${Package}=${Version}\\n","libssl3t64","perl-base"],text=True)
-assert "libssl3t64=3.5.7-1~deb13u3" in versions,versions
+assert "libssl3t64=3.5.10-1~deb13u1" in versions,versions
 hashes={}
 for relative,module in [("src/sandbox_mcp_server/gateway_client.py",installed_client),("src/sandbox_mcp_server/server.py",installed_server)]:
     hashes[relative]=hashlib.sha256(pathlib.Path(module.__file__).read_bytes()).hexdigest()

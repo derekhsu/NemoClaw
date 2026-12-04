@@ -1069,7 +1069,7 @@ RUN --network=default --mount=type=secret,id=nemoclaw-mcporter-audit-receipt,req
     OPENCLAW_LOCK_SHA256=none-legacy-fixture; \
     OPENCLAW_RECIPE='ignore-scripts+reviewed-lifecycle-v1'; \
     if [ "$OPENCLAW_VERSION" = "2026.9.2" ]; then \
-        OPENCLAW_LOCK_SHA256=154229a557bdff54be02e8ecd7c06f0355b6c11aa7efab8aa5443dcfb24e928a; \
+        OPENCLAW_LOCK_SHA256=74cd6170155e66894857fc3e94b0c17034ae506fcec6fc81b7eb98d11ccfabb3; \
         ACTUAL_OPENCLAW_LOCK_SHA256="$(sha256sum /usr/local/lib/nemoclaw/openclaw-runtime/package-lock.json | awk '{print $1}')"; \
         [ "$ACTUAL_OPENCLAW_LOCK_SHA256" = "$OPENCLAW_LOCK_SHA256" ] \
             || { echo "ERROR: OpenClaw lock SHA-256 mismatch (expected $OPENCLAW_LOCK_SHA256, found $ACTUAL_OPENCLAW_LOCK_SHA256)" >&2; exit 1; }; \

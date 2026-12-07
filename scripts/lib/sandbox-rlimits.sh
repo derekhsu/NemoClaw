@@ -5,7 +5,15 @@
 # Shared NemoClaw sandbox RLIMIT defaults. Sourced by bash entrypoints and by
 # /bin/sh-compatible profile hooks during `openshell sandbox exec`.
 
-NEMOCLAW_SANDBOX_NPROC_LIMIT=512
+# Fork-local value (upstream: 512). RLIMIT_NPROC counts every task of a uid
+# in one user namespace. Under rootless Podman, OpenShell 0.1.x runs all
+# sandboxes in the same user namespace, so the sandbox uid (998) is one host
+# uid and 512 became a host-wide budget: about eight ClawShell sandboxes
+# exhausted it, and every exec, gateway and browser in every sandbox then
+# failed with fork EAGAIN. OpenShell already caps each sandbox container at
+# pids.max=2048 (plus memory and CPU limits), the per-sandbox fork-bomb guard
+# that #809 asked for, so this limit only bounds the shared uid's total.
+NEMOCLAW_SANDBOX_NPROC_LIMIT=8192
 NEMOCLAW_SANDBOX_NOFILE_LIMIT=65536
 
 _nemoclaw_ulimit() {

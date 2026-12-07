@@ -83,7 +83,7 @@ Debian 套件在 amd64 與 arm64 上的版本相同。
 | yq(Mike Farah) | 4.54.1 | amd64、arm64;以 Go 1.27.4 與 `golang.org/x/net` 0.62.0 從原始碼建置 |
 | p5.js(`p5.min.js`) | 1.7.0 | 不分架構 |
 | Text-CharWidth 原始碼 | 0.04 | 建置階段重新編譯,見 6.3 節 |
-| pnpm | 12.16.1 | 不分架構 |
+| pnpm | 12.27.0 | 不分架構;內含 tar 8.1.0 |
 | Chrome Headless Shell | 156.0.8078.4(Playwright revision 1248) | amd64、arm64 |
 | shadcn 元件 | `anthropics/skills` 固定 revision 的 `web-artifacts-builder` | 不分架構;Apache-2.0,授權檔在模板內 |
 

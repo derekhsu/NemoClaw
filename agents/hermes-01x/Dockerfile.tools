@@ -39,8 +39,8 @@ ADD --checksum=sha256:c3e50596aef52c58f8fda3c6b3411c33d34c88b177b3ed1c2243359fd3
     https://cdn.playwright.dev/builds/cft/156.0.8078.4/linux64/chrome-headless-shell-linux64.zip /chrome-headless-shell-amd64.zip
 ADD --checksum=sha256:81ab9d4d3c301dc5fdfb6c541b9e6632b16fc819a6a854460f40a76fe2b2c476 \
     https://cdn.playwright.dev/builds/cft/156.0.8078.4/linux-arm64/chrome-headless-shell-linux-arm64.zip /chrome-headless-shell-arm64.zip
-ADD --checksum=sha256:ca362a16f2e1c3cfa81d406f3242446179a0e4aea457ba3e9e6c39e6476aba65 \
-    https://registry.npmjs.org/pnpm/-/pnpm-12.16.1.tgz /pnpm-12.16.1.tgz
+ADD --checksum=sha256:e80e8005ffd083122d6c9c54ae96ab8fe945f7e433cfdb80ef5708cbbd032a98 \
+    https://registry.npmjs.org/pnpm/-/pnpm-12.27.0.tgz /pnpm-12.27.0.tgz
 ADD --checksum=sha256:bb7f8f14b9ce2e2344ff5cd6c06f2e105eb99541ecbfec77139e2886d9c0b9ba \
     https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.7.0/p5.min.js /p5.min.js
 # Himalaya v2.2.1 release archives: a static-pie binary plus completions and
@@ -203,7 +203,7 @@ RUN --mount=type=bind,from=downloads,target=/downloads \
     ln -s "$browsers" /sandbox/.cache/ms-playwright; \
     chown -h sandbox:sandbox /sandbox/.cache/ms-playwright; \
     install -D -m 0644 /downloads/p5.min.js /usr/local/share/nemoclaw-tools/p5/p5.min.js; \
-    NPM_CONFIG_OFFLINE=false npm install -g --no-audit --no-fund /downloads/pnpm-12.16.1.tgz
+    NPM_CONFIG_OFFLINE=false npm install -g --no-audit --no-fund /downloads/pnpm-12.27.0.tgz
 
 # The printf and python -c arguments are literal text, not shell expansions.
 # The only pipe ends in sha256sum -c, whose status is the pipe status.

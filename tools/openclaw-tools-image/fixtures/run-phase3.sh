@@ -78,7 +78,7 @@ playwright_shared() {
 }
 
 frontend_offline() {
-  pnpm --version | grep -Fx 12.16.1
+  pnpm --version | grep -Fx 12.27.0
   cp -a "$TOOLS/frontend-template" app
   cd app || return
   test -d node_modules/.pnpm

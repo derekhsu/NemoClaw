@@ -24,7 +24,7 @@
 
 # Tag and index digest of the published Hermes image. The release tag of this
 # image is <tag>-tools.<n>.
-ARG BASE_IMAGE=docker.io/derekhsu/openshell-hermes:openshell01x-hermes-0.21.3-2026.12.7@sha256:64e88d682aa895030857b982eae2e7d4f5ad2eb6ed635263ea48069ac36a98d6
+ARG BASE_IMAGE=docker.io/derekhsu/openshell-hermes:openshell01x-hermes-0.21.3-2026.12.8@sha256:2b9757202c98f75d6ce7e10e076067e9801088cf825c960b5d2a98418c6f58ef
 
 # Downloaded single-file tools, verified by checksum. The final stage
 # installs the file for its own architecture through a bind mount, so the

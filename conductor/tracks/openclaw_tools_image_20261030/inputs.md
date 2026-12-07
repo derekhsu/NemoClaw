@@ -13,7 +13,7 @@ published.
 | Area | File | Contents |
 | --- | --- | --- |
 | Debian packages | `apt-packages.txt` | 25 top-level packages with exact versions; same on both architectures |
-| Downloaded artifacts | `artifacts.lock` | officecli 1.0.160, yq 4.54.1, p5.js 1.7.0, Text-CharWidth 0.04 source, pnpm 12.16.1 integrity |
+| Downloaded artifacts | `artifacts.lock` | officecli 1.0.160, yq 4.54.1, p5.js 1.7.0, Text-CharWidth 0.04 source, pnpm 12.27.0 integrity (12.16.1 at the time of this task; upgraded in #93) |
 | Python | `python/requirements.in`, `python/requirements.lock` | 20 direct packages; universal hash lock with 78 Linux packages, wheels only |
 | Node.js documents | `node/package.json`, `node/package-lock.json` | docx, pptxgenjs, react, react-dom, react-icons, sharp |
 | Frontend | `frontend-template/` | create-vite 9.3.3 `react-ts` output plus every package the pinned `web-artifacts-builder` scripts add; `pnpm-lock.yaml` with 419 packages |

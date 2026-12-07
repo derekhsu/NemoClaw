@@ -11,11 +11,13 @@
 # By 2026-12-03, trixie-security had replaced 4:25.2.3-2+deb13u12 with
 # 4:26.8.3.1-0+deb13u1 on amd64 and arm64; trixie still has only
 # 4:25.2.3-2+deb13u9 (#92). libreoffice-core 4:26.8.3.1-0+deb13u1 depends on
-# libexpat1 (>= 2.9.0). Dockerfile.base installs libexpat1 2.9.0-1~deb13u1;
-# agents/hermes-01x/Dockerfile.base installs 2.8.3-1, so the Hermes tools
-# image cannot install this release until its base changes.
+# libexpat1 (>= 2.9.0). Dockerfile.base and agents/hermes-01x/Dockerfile.base
+# install libexpat1 2.9.0-1~deb13u1 (#95); the Hermes tools image uses Hermes
+# base openshell01x-hermes-0.21.3-2026.12.7 or later.
+# By 2026-12-07, trixie-security had added ffmpeg 7:7.1.6-0+deb13u1 on amd64
+# and arm64.
 # Install with --no-install-recommends. jq and libsqlite3-0 come from the base.
-ffmpeg=7:7.1.5-0+deb13u1
+ffmpeg=7:7.1.6-0+deb13u1
 fontconfig=2.15.0-2.3
 fonts-dejavu-core=2.37-8
 fonts-liberation=1:2.1.5-3

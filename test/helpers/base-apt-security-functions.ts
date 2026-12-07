@@ -9,7 +9,7 @@ export type BaseAptLibexpatPackage = Readonly<{
   sha256: Readonly<Record<DebianArchitecture, string>>;
 }>;
 
-/** Expat package that the Hermes and Deep Agents Code base images install. */
+/** Expat package that the Hermes (OpenShell 0.0.x) and Deep Agents Code base images install. */
 export const SHARED_LIBEXPAT_PACKAGE: BaseAptLibexpatPackage = {
   debianVersion: "2.8.3-1",
   expatVersion: "2.8.3",
@@ -19,7 +19,7 @@ export const SHARED_LIBEXPAT_PACKAGE: BaseAptLibexpatPackage = {
   },
 };
 
-/** Expat security update that only the OpenClaw base image installs (#19). */
+/** Expat security update that the OpenClaw (#19) and Hermes 0.1.x base images install. */
 export const OPENCLAW_LIBEXPAT_PACKAGE: BaseAptLibexpatPackage = {
   debianVersion: "2.9.0-1~deb13u1",
   expatVersion: "2.9.0",
@@ -61,10 +61,16 @@ export type BaseAptImagePackages = Readonly<{
   zlib1gVersion: string;
 }>;
 
-/** Hermes and Deep Agents Code: NemoClaw zlib backport. */
+/** Hermes (OpenShell 0.0.x) and Deep Agents Code: NemoClaw zlib backport. */
 export const SHARED_BASE_APT_PACKAGES: BaseAptImagePackages = {
   libexpat: SHARED_LIBEXPAT_PACKAGE,
   zlib1gVersion: "1:1.3.dfsg+really1.3.1-1+b1+nemoclaw1",
+};
+
+/** Hermes 0.1.x: Debian expat security update and the NemoClaw zlib backport. */
+export const HERMES_01X_BASE_APT_PACKAGES: BaseAptImagePackages = {
+  libexpat: OPENCLAW_LIBEXPAT_PACKAGE,
+  zlib1gVersion: SHARED_BASE_APT_PACKAGES.zlib1gVersion,
 };
 
 /** OpenClaw: Debian expat, zlib, and apt security updates. */

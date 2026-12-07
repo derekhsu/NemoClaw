@@ -50,6 +50,34 @@ export function dockerRunCommandBetween(
     .replace(/^(?:--[a-z-]+=[^\s]+\s+)+/u, "");
 }
 
+/**
+ * Return the commands of a `&& ( ... )` subshell that a merged RUN instruction
+ * holds between two comment markers.
+ */
+export function dockerSubshellBetween(
+  dockerfile: string,
+  startMarker: string,
+  endMarker: string,
+): string {
+  const start = dockerfile.indexOf(startMarker);
+  const end = dockerfile.indexOf(endMarker, start);
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error(`Expected Dockerfile block between ${startMarker} and ${endMarker}`);
+  }
+  const block = dockerfile
+    .slice(start, end)
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("#"))
+    .join("\n")
+    .trim()
+    .replace(/\\\n\s*/g, " ");
+  const match = block.match(/^&& \( ([\s\S]*) \) \\$/u);
+  if (!match) {
+    throw new Error(`Expected one && ( ... ) subshell after ${startMarker}`);
+  }
+  return match[1];
+}
+
 export function shellCommandSegmentBetween(
   command: string,
   startMarker: string,

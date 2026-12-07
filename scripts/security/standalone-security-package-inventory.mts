@@ -13,7 +13,8 @@ const PINNED_HERMES_BASE_SECURITY_PACKAGE_OVERRIDES: ReadonlyMap<string, string>
   ["libssl3t64=3.5.10-1~deb13u1", "libssl3t64=3.5.7-1~deb13u3"],
 ]);
 const SHARED_LIBEXPAT_PACKAGE = "libexpat1=2.8.3-1";
-// Only the OpenClaw base installs the Debian security update (#19).
+// The OpenClaw (#19) and Hermes 0.1.x base images install the Debian security
+// update. LibreOffice 26.8 in the Hermes tools image needs it (#95).
 const OPENCLAW_LIBEXPAT_PACKAGE = "libexpat1=2.9.0-1~deb13u1";
 const SHARED_ZLIB_PACKAGE = "zlib1g=1:1.3.dfsg+really1.3.1-1+b1+nemoclaw1";
 // The OpenClaw base installs Debian's zlib and apt security updates, which
@@ -67,6 +68,12 @@ const OPENCLAW_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY = [
   "libapt-pkg7.0=3.0.4",
 ] as const;
 
+/** Hermes 0.1.x base: the shared inventory with the Debian expat update (#95). */
+const HERMES_01X_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY =
+  SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY.map((packageSpec) =>
+    packageSpec === SHARED_LIBEXPAT_PACKAGE ? OPENCLAW_LIBEXPAT_PACKAGE : packageSpec,
+  );
+
 const SECURITY_INVENTORY_PROBE_OK = "nemoclaw-security-inventory-ok";
 const SANDBOX_BASE_NODE_VERSION = "24.22.1";
 
@@ -108,13 +115,15 @@ function securityInventoryProbe(
 }
 
 const [operation, profile, architecture] = process.argv.slice(2);
-if (!["shared", "openclaw", "hermes-compatible"].includes(profile ?? "")) {
-  throw new Error("Expected shared, openclaw, or hermes-compatible package profile");
+if (!["shared", "openclaw", "hermes-compatible", "hermes-01x"].includes(profile ?? "")) {
+  throw new Error("Expected shared, openclaw, hermes-compatible, or hermes-01x package profile");
 }
 const inventory =
   profile === "openclaw"
     ? OPENCLAW_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY
-    : SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY;
+    : profile === "hermes-01x"
+      ? HERMES_01X_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY
+      : SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY;
 switch (operation) {
   case "inventory":
     if (architecture !== "amd64" && architecture !== "arm64") {

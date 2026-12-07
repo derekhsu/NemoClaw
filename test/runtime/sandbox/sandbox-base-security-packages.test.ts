@@ -11,6 +11,7 @@ import {
   SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY,
 } from "../../../src/lib/sandbox-base-image/security-inventory";
 import {
+  HERMES_01X_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY,
   PINNED_HERMES_BASE_SECURITY_PACKAGE_INVENTORY,
   SANDBOX_BASE_NODE_VERSION,
   securityInventoryProbe,
@@ -19,10 +20,15 @@ import {
   BASE_APT_SECURITY_HASHES,
   type BaseAptImagePackages,
   baseAptSecurityFunctions,
+  HERMES_01X_BASE_APT_PACKAGES,
   OPENCLAW_BASE_APT_PACKAGES,
   SHARED_BASE_APT_PACKAGES,
 } from "../../helpers/base-apt-security-functions";
-import { dockerRunCommandBetween, runLoggedDockerShell } from "../../helpers/dockerfile-run-shell";
+import {
+  dockerRunCommandBetween,
+  dockerSubshellBetween,
+  runLoggedDockerShell,
+} from "../../helpers/dockerfile-run-shell";
 import {
   stageFixedParser,
   useRealPatchedParser,
@@ -52,6 +58,19 @@ const SECURITY_IMAGES = [
     expectedInventory: SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY,
     aptPackages: SHARED_BASE_APT_PACKAGES,
     libexpatSnapshot: "20260811T082421Z",
+  },
+  {
+    name: "Hermes 0.1.x",
+    dockerfile: path.join(ROOT, "agents", "hermes-01x", "Dockerfile.base"),
+    finalDockerfile: path.join(ROOT, "agents", "hermes-01x", "Dockerfile"),
+    startMarker: "# Install the reviewed libexpat, jq, and Vim packages",
+    additionalStartMarker: null,
+    endMarker: "COPY scripts/lib/reviewed-npm-archive.mts",
+    expectedInventory: HERMES_01X_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY,
+    aptPackages: HERMES_01X_BASE_APT_PACKAGES,
+    libexpatSnapshot: "20261017T204620Z",
+    // The completed-image check is a subshell of a merged RUN (#70).
+    completedImageCheck: "subshell",
   },
   {
     name: "Deep Agents Code",
@@ -106,6 +125,10 @@ const EXPECTED_OPENCLAW_SECURITY_PACKAGE_INVENTORY = [
   "apt=3.0.4",
   "libapt-pkg7.0=3.0.4",
 ] as const;
+// Hermes 0.1.x installs the Debian expat update that LibreOffice 26.8 needs.
+const EXPECTED_HERMES_01X_SECURITY_PACKAGE_INVENTORY = EXPECTED_SECURITY_PACKAGE_INVENTORY.map(
+  (entry) => (entry === "libexpat1=2.8.3-1" ? "libexpat1=2.9.0-1~deb13u1" : entry),
+);
 const PUBLISHED_HERMES_SECURITY_PACKAGE_OVERRIDES = new Map([
   [
     "nemoclaw-python3.13-htmlparser-fix=3.13.5-2+deb13u5+nemoclaw1",
@@ -131,6 +154,7 @@ const REDUCED_CONTEXT_PROFILES = [
     SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY,
     PINNED_HERMES_BASE_SECURITY_PACKAGE_INVENTORY,
   ],
+  ["hermes-01x", HERMES_01X_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY, undefined],
 ] as const;
 
 function runReducedContextRenderer(...args: string[]) {
@@ -180,7 +204,7 @@ function stageInventoryRenderer(
   // Execute the real renderer with the fixture's simulated installed packages.
   // A child shell preserves errexit when the Dockerfile invokes the probe in &&.
   const staged = command.replace(
-    /\$\(node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \/(?:tmp|opt)\/nemoclaw-security\/scripts\/security\/security-package-inventory\.mts probe ([a-z-]+)\)/g,
+    /\$\(node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \/(?:tmp|opt)\/nemoclaw-security\/scripts\/security\/security-package-inventory\.mts probe ([a-z0-9-]+)\)/g,
     (_match, profile: string) => {
       const rendered = spawnSync(process.execPath, [renderer, "probe", profile], {
         encoding: "utf8",
@@ -322,7 +346,8 @@ function completedImageSecurityCommand(
     mode: 0o444,
   });
   const dockerfile = fs.readFileSync(image.finalDockerfile, "utf-8");
-  const command = dockerRunCommandBetween(
+  const extract = "completedImageCheck" in image ? dockerSubshellBetween : dockerRunCommandBetween;
+  const command = extract(
     dockerfile,
     "# Verify the immutable security package inventory in the completed image.",
     "# End completed-image security package verification.",
@@ -430,6 +455,9 @@ describe("sandbox base security packages", () => {
     expect(SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY).toEqual(EXPECTED_SECURITY_PACKAGE_INVENTORY);
     expect(OPENCLAW_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY).toEqual(
       EXPECTED_OPENCLAW_SECURITY_PACKAGE_INVENTORY,
+    );
+    expect(HERMES_01X_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY).toEqual(
+      EXPECTED_HERMES_01X_SECURITY_PACKAGE_INVENTORY,
     );
   });
 
@@ -603,6 +631,40 @@ describe("sandbox base security packages", () => {
         { timeoutMs: 15_000 },
       );
       expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it.each(
+    ARCHITECTURES,
+  )("rejects a Hermes 0.1.x base that still installs libexpat 2.8.3 on %s (#95)", (architecture) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-hermes-01x-old-expat-"));
+    const hermes01x = SECURITY_IMAGES.find((image) => image.name === "Hermes 0.1.x")!;
+    const prepared = completedImageSecurityCommand(
+      hermes01x,
+      tmp,
+      architecture,
+      SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY,
+    );
+
+    try {
+      const { result } = runLoggedDockerShell(
+        prepared.command,
+        tmp,
+        [
+          "perl_base_installed=1",
+          "perl_installed=1",
+          'stat() { printf "0:0:444\\n"; }',
+          ...useRealPatchedParser(
+            baseAptSecurityFunctions(architecture, SHARED_BASE_APT_PACKAGES),
+            prepared.pythonShim,
+          ),
+        ],
+        { timeoutMs: 15_000 },
+      );
+      expect(result.status).not.toBe(0);
+      expect(result.stdout).not.toContain("nemoclaw-security-inventory-ok");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

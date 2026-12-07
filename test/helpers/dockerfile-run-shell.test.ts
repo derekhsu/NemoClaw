@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { dockerRunCommandBetween } from "./dockerfile-run-shell";
+import { dockerRunCommandBetween, dockerSubshellBetween } from "./dockerfile-run-shell";
 
 describe("Dockerfile RUN shell extraction", () => {
   it("removes Docker instruction options before returning the shell command", () => {
@@ -30,6 +30,30 @@ describe("Dockerfile RUN shell extraction", () => {
 
     expect(dockerRunCommandBetween(dockerfile, "# start", "# end")).toBe(
       "if true; then  printf 'ready\\n';  fi",
+    );
+  });
+
+  it("returns the commands of a subshell inside a merged RUN instruction", () => {
+    const dockerfile = [
+      "RUN true \\",
+      "    # start",
+      "    && ( set -eu; \\",
+      "    printf 'ready\\n'; \\",
+      "    test -n ready ) \\",
+      "    # end",
+      "    && true",
+    ].join("\n");
+
+    expect(dockerSubshellBetween(dockerfile, "# start", "# end")).toBe(
+      "set -eu;  printf 'ready\\n';  test -n ready",
+    );
+  });
+
+  it("rejects a block that is not one subshell", () => {
+    const dockerfile = ["# start", "RUN printf 'ready\\n'", "# end"].join("\n");
+
+    expect(() => dockerSubshellBetween(dockerfile, "# start", "# end")).toThrow(
+      "Expected one && ( ... ) subshell after # start",
     );
   });
 });

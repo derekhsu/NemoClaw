@@ -1235,3 +1235,137 @@ describe("patch-agent-home-state-symlink.py", () => {
     expect(changed.result.stderr).toContain("source shape changed");
   });
 });
+
+// ── Hermes home permissions in the tools image (#90) ────────────────────
+// Hermes' ensure_hermes_home() chmods HERMES_HOME and cron/ to 0700 unless it
+// detects a container. A root build step that ran Hermes on /sandbox/.hermes
+// without HERMES_CONTAINER=1 left cron/ 0700 gateway:sandbox, so the Hermes
+// gateway, which runs as user sandbox, could not use cron.
+describe("Hermes tools image keeps the base image's Hermes home permissions (#90)", () => {
+  const TOOLS_DOCKERFILE = path.join(AGENT, "Dockerfile.tools");
+  const CHECK_IMAGE = path.resolve(
+    import.meta.dirname,
+    "../tools/openclaw-tools-image/fixtures/check-image.sh",
+  );
+  const HERMES_HOME_RUN = "HERMES_HOME=/sandbox/.hermes";
+
+  // source-shape-contract: security -- Hermes chmods its home and cron/ to 0700 outside a container, which locks the sandbox-run gateway out of cron
+  it("sets HERMES_CONTAINER=1 on every line that sets HERMES_HOME=/sandbox/.hermes", () => {
+    const tools = fs.readFileSync(TOOLS_DOCKERFILE, "utf8");
+    const lines = tools.split("\n").filter((line) => line.includes(HERMES_HOME_RUN));
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) expect(line, line.trim()).toContain("HERMES_CONTAINER=1");
+  });
+
+  // source-shape-contract: security -- The build must fail when the tools layer changes the owner or mode the base image gives cron/ and the other Hermes home directories
+  it("checks cron/ and every Hermes home directory after the last Hermes process", () => {
+    const tools = fs.readFileSync(TOOLS_DOCKERFILE, "utf8");
+    const base = fs.readFileSync(path.join(AGENT, "Dockerfile"), "utf8");
+    const baseCron = base.match(/check_metadata \/sandbox\/\.hermes\/cron '([^']+)'/);
+    expect(baseCron, "base image cron/ metadata check").not.toBeNull();
+    const lastHermes = tools.lastIndexOf(HERMES_HOME_RUN);
+    const cronCheck = tools.lastIndexOf(
+      `test "$(stat -c '%U:%G %a' /sandbox/.hermes/cron)" = "${baseCron![1]}"`,
+    );
+    const dirsCheck = tools.lastIndexOf(
+      "diff -u /tmp/nemoclaw-tools/hermes-dirs.before /tmp/nemoclaw-tools/hermes-dirs.after",
+    );
+    expect(cronCheck).toBeGreaterThan(lastHermes);
+    expect(dirsCheck).toBeGreaterThan(lastHermes);
+    expect(tools.indexOf("hermes_dirs /tmp/nemoclaw-tools/hermes-dirs.before")).toBeLessThan(
+      tools.indexOf(HERMES_HOME_RUN),
+    );
+  });
+
+  describe("check-image.sh", () => {
+    const BASE = "registry.example/hermes@sha256:" + "a".repeat(64);
+    const TOOLS = "nemoclaw-hermes-tools:ci";
+    const HERMES_DIRS = [
+      "/sandbox/.hermes sandbox:sandbox 3770",
+      "/sandbox/.hermes/cron gateway:sandbox 2770",
+      "/sandbox/.hermes/sessions sandbox:sandbox 770",
+    ];
+    // Answers only the docker commands check-image.sh runs.
+    const FAKE_DOCKER = `#!/usr/bin/env bash
+set -euo pipefail
+image_after_entrypoint() {
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = --entrypoint ]; then echo "$3"; return; fi
+    shift
+  done
+}
+case "$1" in
+  buildx) echo '{"manifests":[{"platform":{"os":"linux","architecture":"amd64"}},{"platform":{"os":"linux","architecture":"arm64"}}]}' ;;
+  pull) ;;
+  image)
+    if [ "$2" = inspect ] && [ "$3" = -f ]; then echo 100; else echo '[{"Config":{"User":"sandbox"}}]'; fi ;;
+  run)
+    image=$(image_after_entrypoint "$@")
+    case "$*" in
+      *"--entrypoint hermes"*) echo "Hermes Agent v0.21.3" ;;
+      *"--entrypoint /usr/bin/find"*)
+        if [ "$image" = "$FAKE_TOOLS" ] && [ -n "\${FAKE_TOOLS_HERMES_DIRS:-}" ]; then
+          printf '%s\\n' "$FAKE_TOOLS_HERMES_DIRS"
+        else
+          printf '%s\\n' "$FAKE_BASE_HERMES_DIRS"
+        fi ;;
+      *"--entrypoint dpkg-query"*) printf 'bash\\t5.2\\n' ;;
+      *) ;;
+    esac ;;
+  *) echo "unexpected docker command: $*" >&2; exit 64 ;;
+esac
+`;
+    let dir: string;
+    beforeEach(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), "check-image-"));
+      fs.mkdirSync(path.join(dir, "bin"));
+      fs.writeFileSync(path.join(dir, "bin", "docker"), FAKE_DOCKER, { mode: 0o755 });
+    });
+    afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    function checkImage(toolsDirs?: string[]) {
+      const env: Record<string, string | undefined> = {
+        ...process.env,
+        PATH: `${path.join(dir, "bin")}:${process.env.PATH}`,
+        FAKE_TOOLS: TOOLS,
+        FAKE_BASE_HERMES_DIRS: [...HERMES_DIRS].reverse().join("\n"),
+        FAKE_TOOLS_HERMES_DIRS: toolsDirs?.join("\n"),
+      };
+      return spawnSync("bash", [CHECK_IMAGE, BASE, TOOLS, path.join(dir, "out"), "hermes"], {
+        encoding: "utf8",
+        env,
+      });
+    }
+
+    it("passes when the tools image keeps every Hermes home directory", () => {
+      const result = checkImage(HERMES_DIRS);
+      expect(result.status, result.stderr).toBe(0);
+      expect(fs.readFileSync(path.join(dir, "out", "tools-hermes-dirs.txt"), "utf8")).toBe(
+        `${HERMES_DIRS.join("\n")}\n`,
+      );
+    });
+
+    it("fails when the tools image makes cron/ 0700", () => {
+      const result = checkImage(
+        HERMES_DIRS.map((line) =>
+          line.startsWith("/sandbox/.hermes/cron ")
+            ? "/sandbox/.hermes/cron gateway:sandbox 700"
+            : line,
+        ),
+      );
+      expect(result.status).not.toBe(0);
+      expect(result.stdout).toContain("+/sandbox/.hermes/cron gateway:sandbox 700");
+      expect(result.stderr).toContain(
+        "FAIL: tools layer changes directories under /sandbox/.hermes",
+      );
+    });
+
+    it("fails when the tools image adds a directory under /sandbox/.hermes", () => {
+      const result = checkImage([...HERMES_DIRS, "/sandbox/.hermes/backups root:root 755"]);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain(
+        "FAIL: tools layer changes directories under /sandbox/.hermes",
+      );
+    });
+  });
+});

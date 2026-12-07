@@ -231,6 +231,22 @@ RUN set -eu; \
         'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --no-zygote --disable-gpu"' \
         >/etc/chromium.d/nemoclaw-openshell; \
     chmod 0644 /etc/chromium.d/nemoclaw-openshell; \
+    # Hermes' ensure_hermes_home() chmods HERMES_HOME and cron/ to 0700 unless
+    # it detects a container, and a build step does not match its markers.
+    # The root Hermes process that reads /sandbox/.hermes therefore sets
+    # HERMES_CONTAINER=1, as the base image's cron probes do. Without it,
+    # cron/ became 0700 gateway:sandbox, and the Hermes gateway, which runs as
+    # user sandbox, could not use cron (#90). Record every directory under
+    # /sandbox/.hermes before the first Hermes process and compare after the
+    # last one, so a changed owner or mode fails the build.
+    hermes_dirs() { \
+        find /sandbox/.hermes -xdev -type d -printf '%p %u:%g %m\n' >"$1.raw"; \
+        LC_ALL=C sort "$1.raw" >"$1"; \
+        rm "$1.raw"; \
+    }; \
+    test "$(stat -c '%U:%G %a' /sandbox/.hermes)" = "sandbox:sandbox 3770"; \
+    test "$(stat -c '%U:%G %a' /sandbox/.hermes/cron)" = "gateway:sandbox 2770"; \
+    hermes_dirs /tmp/nemoclaw-tools/hermes-dirs.before; \
     # Keep Hermes on its built-in browser tools instead of the Browser Use CLI
     # that `uvx browser-use` fetches from PyPI (configure-tools-browser.py
     # explains why). The managed policy gets the same value, or the dashboard
@@ -258,7 +274,7 @@ RUN set -eu; \
     # does not compile them on every start.
     /opt/hermes/.venv/bin/python -I -m py_compile \
         /opt/hermes/tools/browser_use_cli.py /opt/hermes/hermes_cli/config_defaults.py; \
-    ( cd /opt/hermes && HERMES_HOME=/sandbox/.hermes /opt/hermes/.venv/bin/python -I -c \
+    ( cd /opt/hermes && HERMES_CONTAINER=1 HERMES_HOME=/sandbox/.hermes /opt/hermes/.venv/bin/python -I -c \
         'import sys; sys.path.insert(0, "/opt/hermes"); from tools.browser_use_cli import get_browser_backend, is_browser_use_cli_mode; assert get_browser_backend() == "off" and not is_browser_use_cli_mode()' ); \
     mcp_digest="$(/opt/hermes/.venv/bin/python -I /usr/local/lib/nemoclaw/build-hermes-mcp-digest.py --guard /usr/local/lib/nemoclaw/hermes-runtime-config-guard.py --config "$config")"; \
     test "$mcp_line" = "# nemoclaw-hermes-mcp-state-v1 intended=$mcp_digest applied=$mcp_digest"; \
@@ -295,6 +311,10 @@ RUN set -eu; \
     ( cd /opt/hermes && HOME="$profile_root" HERMES_HOME="$profile_home" /opt/hermes/.venv/bin/python -I -c \
         'import sys; sys.path.insert(0, "/opt/hermes"); from tools.browser_use_cli import get_browser_backend, is_browser_use_cli_mode; assert get_browser_backend() == "off" and not is_browser_use_cli_mode()' ); \
     rm -rf "$profile_root"; \
+    test "$(stat -c '%U:%G %a' /sandbox/.hermes)" = "sandbox:sandbox 3770"; \
+    test "$(stat -c '%U:%G %a' /sandbox/.hermes/cron)" = "gateway:sandbox 2770"; \
+    hermes_dirs /tmp/nemoclaw-tools/hermes-dirs.after; \
+    diff -u /tmp/nemoclaw-tools/hermes-dirs.before /tmp/nemoclaw-tools/hermes-dirs.after; \
     rm -rf /tmp/nemoclaw-tools /root/.npm /root/.cache /root/.local/share/pnpm
 
 # Same user name as the base image configuration.

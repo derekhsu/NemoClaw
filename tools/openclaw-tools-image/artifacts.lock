@@ -6,7 +6,7 @@ himalaya	2.2.1	amd64	https://github.com/pimalaya/himalaya/releases/download/v2.2
 himalaya	2.2.1	arm64	https://github.com/pimalaya/himalaya/releases/download/v2.2.1/himalaya.aarch64-linux.tgz	1dc21c3dd6d948929e22e5cae49b9d0b3b30ff88fafd4493fd4460c6252e9d90
 p5.js	1.7.0	all	https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.7.0/p5.min.js	bb7f8f14b9ce2e2344ff5cd6c06f2e105eb99541ecbfec77139e2886d9c0b9ba
 Text-CharWidth	0.04	source	https://cpan.metacpan.org/authors/id/K/KU/KUBOTA/Text-CharWidth-0.04.tar.gz	abded5f4fdd9338e89fd2f1d8271c44989dae5bf50aece41b6179d8e230704f8
-pnpm	12.16.1	all	https://registry.npmjs.org/pnpm/-/pnpm-12.16.1.tgz	ca362a16f2e1c3cfa81d406f3242446179a0e4aea457ba3e9e6c39e6476aba65
+pnpm	12.27.0	all	https://registry.npmjs.org/pnpm/-/pnpm-12.27.0.tgz	e80e8005ffd083122d6c9c54ae96ab8fe945f7e433cfdb80ef5708cbbd032a98
 chrome-headless-shell	156.0.8078.4 (Playwright 1248)	amd64	https://cdn.playwright.dev/builds/cft/156.0.8078.4/linux64/chrome-headless-shell-linux64.zip	c3e50596aef52c58f8fda3c6b3411c33d34c88b177b3ed1c2243359fd3b8ba20
 chrome-headless-shell	156.0.8078.4 (Playwright 1248)	arm64	https://cdn.playwright.dev/builds/cft/156.0.8078.4/linux-arm64/chrome-headless-shell-linux-arm64.zip	81ab9d4d3c301dc5fdfb6c541b9e6632b16fc819a6a854460f40a76fe2b2c476
 shadcn-components	skills@ca45fc49	all	https://raw.githubusercontent.com/anthropics/skills/ca45fc496a3436251f191354091d557da31c15b5/skills/web-artifacts-builder/scripts/shadcn-components.tar.gz	1296f069e825de7933de7e8ac63672495cacce3f88f2dc45554dbcddbcbca60f

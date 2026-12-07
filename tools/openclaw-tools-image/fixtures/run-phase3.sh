@@ -57,7 +57,7 @@ PY
 
 chromium_cli() {
   write_page
-  chromium --version | grep -F 156.0.8078.108
+  chromium --version | grep -F 156.0.8078.129
   chromium --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
     --user-data-dir="$WORK/chromium-profile" --window-size=800,600 \
     --screenshot="$WORK/chromium-cli.png" "file://$WORK/page.html"
@@ -78,7 +78,7 @@ playwright_shared() {
 }
 
 frontend_offline() {
-  pnpm --version | grep -Fx 12.16.1
+  pnpm --version | grep -Fx 12.27.0
   cp -a "$TOOLS/frontend-template" app
   cd app || return
   test -d node_modules/.pnpm

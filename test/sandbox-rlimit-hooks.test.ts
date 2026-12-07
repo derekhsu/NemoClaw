@@ -21,7 +21,7 @@ const DCODE_DOCKERFILE_BASE = path.join(
 const SANDBOX_RLIMITS = path.join(ROOT, "scripts", "lib", "sandbox-rlimits.sh");
 
 function copyRlimitFixture(rlimitLib: string): void {
-  // TEST-ONLY OVERRIDE: production remains 512 in scripts/lib/sandbox-rlimits.sh.
+  // TEST-ONLY OVERRIDE: production is 8192 in scripts/lib/sandbox-rlimits.sh.
   // RLIMIT_NPROC is shared by the real user, so that default can starve this
   // test's own shell when Vitest runs many workers concurrently.
   copyRlimitFixtureWithNprocLimit(rlimitLib, 4096);
@@ -32,7 +32,7 @@ function copyRlimitFixtureWithNprocLimit(rlimitLib: string, limit: number): void
     rlimitLib,
     fs
       .readFileSync(SANDBOX_RLIMITS, "utf-8")
-      .replace(/^NEMOCLAW_SANDBOX_NPROC_LIMIT=512$/m, `NEMOCLAW_SANDBOX_NPROC_LIMIT=${limit}`),
+      .replace(/^NEMOCLAW_SANDBOX_NPROC_LIMIT=\d+$/m, `NEMOCLAW_SANDBOX_NPROC_LIMIT=${limit}`),
   );
 }
 
@@ -237,7 +237,7 @@ function expectExactRlimitVerifierRejectsLowerNofile(rlimitLib: string): void {
     '. "$1"',
     "_nemoclaw_ulimit() {",
     '  case "$1" in',
-    '    -Su | -Hu) printf "%s" 512 ;;',
+    '    -Su | -Hu) printf "%s" "$NEMOCLAW_SANDBOX_NPROC_LIMIT" ;;',
     '    -Sn) printf "%s" 1024 ;;',
     '    -Hn) printf "%s" 65536 ;;',
     "    *) return 1 ;;",
@@ -350,9 +350,11 @@ function expectUnsupportedNprocDoesNotMaskPosixShNoFile(rlimitLib: string): void
 }
 
 describe("sandbox rlimit system hooks (#2173)", () => {
-  it("keeps the production nproc default at 512", () => {
+  it("keeps the fork's host-wide nproc budget at 8192", () => {
+    // Fork-local: rootless sandboxes share one host uid, so this limit is a
+    // host-wide budget; per-sandbox fork bombs are capped by pids.max.
     expect(fs.readFileSync(SANDBOX_RLIMITS, "utf-8")).toMatch(
-      /^NEMOCLAW_SANDBOX_NPROC_LIMIT=512$/m,
+      /^NEMOCLAW_SANDBOX_NPROC_LIMIT=8192$/m,
     );
   });
 

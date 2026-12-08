@@ -1,4 +1,5 @@
 # Base image for the OpenShell 0.1.x tools image (<version>-openshell01x-tools.<n>).
-# Index digest of docker.io/derekhsu/openshell-openclaw:2026.9.2-openshell01x-r3,
-# published by openclaw-sandbox-image run 45540584883 from 42a4c47a40 (#84 merge).
-docker.io/derekhsu/openshell-openclaw@sha256:884879dbc0fa014fa821af6d9d206fff95b87ba661ae6dd6454b06e53d012390
+# Index digest of docker.io/derekhsu/openshell-openclaw:2026.9.2-openshell01x-r4,
+# published by openclaw-sandbox-image run 48006554856 from 2a0693e62f (#113 merge).
+# r4 is the first 0.1.x standard image with the sandbox nproc limit of 8192 (#111).
+docker.io/derekhsu/openshell-openclaw@sha256:63426cf59f6fe6d0212380a2c1ff290148c57ba6669ed026447de831b79ca988

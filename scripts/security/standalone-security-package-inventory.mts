@@ -8,8 +8,8 @@ const PINNED_HERMES_BASE_PYTHON_HTMLPARSER_FIX_PACKAGE =
 // The digest-pinned Hermes sandbox base predates these Debian updates.
 const PINNED_HERMES_BASE_SECURITY_PACKAGE_OVERRIDES: ReadonlyMap<string, string> = new Map([
   [CURRENT_PYTHON_HTMLPARSER_FIX_PACKAGE, PINNED_HERMES_BASE_PYTHON_HTMLPARSER_FIX_PACKAGE],
-  ["libc6=2.41-12+deb13u5", "libc6=2.41-12+deb13u4"],
-  ["libc-bin=2.41-12+deb13u5", "libc-bin=2.41-12+deb13u4"],
+  ["libc6=2.41-12+deb13u6", "libc6=2.41-12+deb13u4"],
+  ["libc-bin=2.41-12+deb13u6", "libc-bin=2.41-12+deb13u4"],
   ["libssl3t64=3.5.10-1~deb13u1", "libssl3t64=3.5.7-1~deb13u3"],
 ]);
 const SHARED_LIBEXPAT_PACKAGE = "libexpat1=2.8.3-1";
@@ -28,8 +28,8 @@ const OPENCLAW_SECURITY_PACKAGE_OVERRIDES: ReadonlyMap<string, string> = new Map
 
 const SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY = [
   SHARED_ZLIB_PACKAGE,
-  "libc6=2.41-12+deb13u5",
-  "libc-bin=2.41-12+deb13u5",
+  "libc6=2.41-12+deb13u6",
+  "libc-bin=2.41-12+deb13u6",
   "bsdutils=1:2.41.5-0+deb13u1",
   "login=1:4.16.0-2+really2.41.5-0+deb13u1",
   "mount=2.41.5-0+deb13u1",

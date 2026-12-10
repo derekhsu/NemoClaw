@@ -179,6 +179,24 @@
       ]
     },
     {
+      "advisory": "GHSA-343g-5v7x-x325",
+      "graph": "reviewed-archive-graph",
+      "package": "tar",
+      "installedVersion": "7.5.22",
+      "severity": "high",
+      "decision": "temporary-risk-acceptance",
+      "owner": "derekhsu",
+      "expires": "2027-01-09",
+      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
+      "rationale": "GHSA-343g-5v7x-x325 (node-tar: Uncapped linkpath drives quadratic getDirs in async path reservation causing uncatchable OOM DoS) affects tar 7.5.22; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The impact is denial of service of the extracting process; it does not allow code execution or writes outside the extraction directory. The published OpenClaw 2026.9.2 package pins tar 7.5.22 exactly. OpenClaw and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, so retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120, a regenerated lockfile, and a base pull request that first updates the trusted lock SHA-256 in ci/reviewed-npm-audit.json.",
+      "compensatingControls": [
+        "OpenClaw extracts third-party archives (ClawHub skills, skill download installs, plugin installs, dir_fetch, and the tools manager) through @openclaw/fs-safe 0.8.1. fs-safe parses the whole archive with its own metadata parser before node-tar runs, rejects symbolic and hard link entries and global PAX headers, and caps each entry's PAX or GNU metadata at 1 MiB, the entry count at 50,000, and extracted bytes at 512 MiB by default (dist/archive.js, archive-tar.js, archive-tar-meta.js, archive-limits.js).",
+        "OpenClaw extracts or lists archives with node-tar directly, without fs-safe, only for operator-supplied backup archives, the claws project CLI, its own integrity-verified npm package, and worker bundles from paired nodes; NemoClaw does not configure node pairing. Its other tar imports (plugin and node-bootstrap artifacts, the command runtime) only create archives.",
+        "Sandbox egress is default-deny; outside the Personal tier the gateway's Node process cannot reach arbitrary hosts.",
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+      ]
+    },
+    {
       "advisory": "GHSA-37g9-w4hg-h9qr",
       "graph": "reviewed-archive-graph",
       "package": "ws",
@@ -230,6 +248,24 @@
       ]
     },
     {
+      "advisory": "GHSA-5qxq-cgm8-6j7r",
+      "graph": "reviewed-archive-graph",
+      "package": "tar",
+      "installedVersion": "7.5.22",
+      "severity": "high",
+      "decision": "temporary-risk-acceptance",
+      "owner": "derekhsu",
+      "expires": "2027-01-09",
+      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
+      "rationale": "GHSA-5qxq-cgm8-6j7r (node-tar async extract: deep symlink linkpath reaches quadratic getDirs, causing uncatchable heap-exhaustion DoS) affects tar 7.5.22; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The impact is denial of service of the extracting process; it does not allow code execution or writes outside the extraction directory. The published OpenClaw 2026.9.2 package pins tar 7.5.22 exactly. OpenClaw and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, so retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120, a regenerated lockfile, and a base pull request that first updates the trusted lock SHA-256 in ci/reviewed-npm-audit.json.",
+      "compensatingControls": [
+        "OpenClaw extracts third-party archives (ClawHub skills, skill download installs, plugin installs, dir_fetch, and the tools manager) through @openclaw/fs-safe 0.8.1. fs-safe parses the whole archive with its own metadata parser before node-tar runs, rejects symbolic and hard link entries and global PAX headers, and caps each entry's PAX or GNU metadata at 1 MiB, the entry count at 50,000, and extracted bytes at 512 MiB by default (dist/archive.js, archive-tar.js, archive-tar-meta.js, archive-limits.js).",
+        "OpenClaw extracts or lists archives with node-tar directly, without fs-safe, only for operator-supplied backup archives, the claws project CLI, its own integrity-verified npm package, and worker bundles from paired nodes; NemoClaw does not configure node pairing. Its other tar imports (plugin and node-bootstrap artifacts, the command runtime) only create archives.",
+        "Sandbox egress is default-deny; outside the Personal tier the gateway's Node process cannot reach arbitrary hosts.",
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+      ]
+    },
+    {
       "advisory": "GHSA-6wwr-g865-f46r",
       "graph": "reviewed-archive-graph",
       "package": "tar",
@@ -277,6 +313,24 @@
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+      ]
+    },
+    {
+      "advisory": "GHSA-9239-v992-p74f",
+      "graph": "reviewed-archive-graph",
+      "package": "tar",
+      "installedVersion": "7.5.22",
+      "severity": "high",
+      "decision": "temporary-risk-acceptance",
+      "owner": "derekhsu",
+      "expires": "2027-01-09",
+      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
+      "rationale": "GHSA-9239-v992-p74f (node-tar: Denial of service via unbounded memory allocation bypassing maxDecompressionRatio) affects tar 7.5.22; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The impact is denial of service of the extracting process; it does not allow code execution or writes outside the extraction directory. The published OpenClaw 2026.9.2 package pins tar 7.5.22 exactly. OpenClaw and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, so retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120, a regenerated lockfile, and a base pull request that first updates the trusted lock SHA-256 in ci/reviewed-npm-audit.json.",
+      "compensatingControls": [
+        "OpenClaw extracts third-party archives (ClawHub skills, skill download installs, plugin installs, dir_fetch, and the tools manager) through @openclaw/fs-safe 0.8.1. fs-safe parses the whole archive with its own metadata parser before node-tar runs, rejects symbolic and hard link entries and global PAX headers, and caps each entry's PAX or GNU metadata at 1 MiB, the entry count at 50,000, and extracted bytes at 512 MiB by default (dist/archive.js, archive-tar.js, archive-tar-meta.js, archive-limits.js).",
+        "OpenClaw extracts or lists archives with node-tar directly, without fs-safe, only for operator-supplied backup archives, the claws project CLI, its own integrity-verified npm package, and worker bundles from paired nodes; NemoClaw does not configure node pairing. Its other tar imports (plugin and node-bootstrap artifacts, the command runtime) only create archives.",
+        "Sandbox egress is default-deny; outside the Personal tier the gateway's Node process cannot reach arbitrary hosts.",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     },
@@ -519,6 +573,24 @@
       ]
     },
     {
+      "advisory": "GHSA-343g-5v7x-x325",
+      "graph": "openclaw-runtime",
+      "package": "tar",
+      "installedVersion": "7.5.21",
+      "severity": "high",
+      "decision": "temporary-risk-acceptance",
+      "owner": "derekhsu",
+      "expires": "2027-01-09",
+      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
+      "rationale": "GHSA-343g-5v7x-x325 (node-tar: Uncapped linkpath drives quadratic getDirs in async path reservation causing uncatchable OOM DoS) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The impact is denial of service of the extracting process; it does not allow code execution or writes outside the extraction directory. The OpenClaw runtime lockfile overrides tar to 7.5.21. OpenClaw and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, so retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120, a regenerated lockfile, and a base pull request that first updates the trusted lock SHA-256 in ci/reviewed-npm-audit.json.",
+      "compensatingControls": [
+        "OpenClaw extracts third-party archives (ClawHub skills, skill download installs, plugin installs, dir_fetch, and the tools manager) through @openclaw/fs-safe 0.8.1. fs-safe parses the whole archive with its own metadata parser before node-tar runs, rejects symbolic and hard link entries and global PAX headers, and caps each entry's PAX or GNU metadata at 1 MiB, the entry count at 50,000, and extracted bytes at 512 MiB by default (dist/archive.js, archive-tar.js, archive-tar-meta.js, archive-limits.js).",
+        "OpenClaw extracts or lists archives with node-tar directly, without fs-safe, only for operator-supplied backup archives, the claws project CLI, its own integrity-verified npm package, and worker bundles from paired nodes; NemoClaw does not configure node pairing. Its other tar imports (plugin and node-bootstrap artifacts, the command runtime) only create archives.",
+        "Sandbox egress is default-deny; outside the Personal tier the gateway's Node process cannot reach arbitrary hosts.",
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+      ]
+    },
+    {
       "advisory": "GHSA-3wwj-8j6r-q339",
       "graph": "openclaw-runtime",
       "package": "tar",
@@ -553,6 +625,24 @@
       ]
     },
     {
+      "advisory": "GHSA-5qxq-cgm8-6j7r",
+      "graph": "openclaw-runtime",
+      "package": "tar",
+      "installedVersion": "7.5.21",
+      "severity": "high",
+      "decision": "temporary-risk-acceptance",
+      "owner": "derekhsu",
+      "expires": "2027-01-09",
+      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
+      "rationale": "GHSA-5qxq-cgm8-6j7r (node-tar async extract: deep symlink linkpath reaches quadratic getDirs, causing uncatchable heap-exhaustion DoS) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The impact is denial of service of the extracting process; it does not allow code execution or writes outside the extraction directory. The OpenClaw runtime lockfile overrides tar to 7.5.21. OpenClaw and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, so retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120, a regenerated lockfile, and a base pull request that first updates the trusted lock SHA-256 in ci/reviewed-npm-audit.json.",
+      "compensatingControls": [
+        "OpenClaw extracts third-party archives (ClawHub skills, skill download installs, plugin installs, dir_fetch, and the tools manager) through @openclaw/fs-safe 0.8.1. fs-safe parses the whole archive with its own metadata parser before node-tar runs, rejects symbolic and hard link entries and global PAX headers, and caps each entry's PAX or GNU metadata at 1 MiB, the entry count at 50,000, and extracted bytes at 512 MiB by default (dist/archive.js, archive-tar.js, archive-tar-meta.js, archive-limits.js).",
+        "OpenClaw extracts or lists archives with node-tar directly, without fs-safe, only for operator-supplied backup archives, the claws project CLI, its own integrity-verified npm package, and worker bundles from paired nodes; NemoClaw does not configure node pairing. Its other tar imports (plugin and node-bootstrap artifacts, the command runtime) only create archives.",
+        "Sandbox egress is default-deny; outside the Personal tier the gateway's Node process cannot reach arbitrary hosts.",
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+      ]
+    },
+    {
       "advisory": "GHSA-7c32-79xj-j3jp",
       "graph": "openclaw-runtime",
       "package": "tar",
@@ -566,6 +656,24 @@
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
+        "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
+      ]
+    },
+    {
+      "advisory": "GHSA-9239-v992-p74f",
+      "graph": "openclaw-runtime",
+      "package": "tar",
+      "installedVersion": "7.5.21",
+      "severity": "high",
+      "decision": "temporary-risk-acceptance",
+      "owner": "derekhsu",
+      "expires": "2027-01-09",
+      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
+      "rationale": "GHSA-9239-v992-p74f (node-tar: Denial of service via unbounded memory allocation bypassing maxDecompressionRatio) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The impact is denial of service of the extracting process; it does not allow code execution or writes outside the extraction directory. The OpenClaw runtime lockfile overrides tar to 7.5.21. OpenClaw and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, so retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120, a regenerated lockfile, and a base pull request that first updates the trusted lock SHA-256 in ci/reviewed-npm-audit.json.",
+      "compensatingControls": [
+        "OpenClaw extracts third-party archives (ClawHub skills, skill download installs, plugin installs, dir_fetch, and the tools manager) through @openclaw/fs-safe 0.8.1. fs-safe parses the whole archive with its own metadata parser before node-tar runs, rejects symbolic and hard link entries and global PAX headers, and caps each entry's PAX or GNU metadata at 1 MiB, the entry count at 50,000, and extracted bytes at 512 MiB by default (dist/archive.js, archive-tar.js, archive-tar-meta.js, archive-limits.js).",
+        "OpenClaw extracts or lists archives with node-tar directly, without fs-safe, only for operator-supplied backup archives, the claws project CLI, its own integrity-verified npm package, and worker bundles from paired nodes; NemoClaw does not configure node pairing. Its other tar imports (plugin and node-bootstrap artifacts, the command runtime) only create archives.",
+        "Sandbox egress is default-deny; outside the Personal tier the gateway's Node process cannot reach arbitrary hosts.",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     },

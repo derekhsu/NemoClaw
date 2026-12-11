@@ -22,15 +22,16 @@ agent 在 sandbox 內處理這些工作時,不需要在執行期間下載套件�
 | 額外工具 | 無 | 與 OpenClaw tools 映像相同,清單見 [OpenClaw tools 映像說明](2026-10-31-openclaw-tools-image.md) 第 3 節 |
 | layer 數 | base 的 layer 數 | base 加 8;發布前上限 115 |
 
-目前的 base 是 `docker.io/derekhsu/openshell-hermes:openshell01x-hermes-0.21.3-2026.12.8`,
-index digest 為 `sha256:2b9757202c98f75d6ce7e10e076067e9801088cf825c960b5d2a98418c6f58ef`。
+目前的 base 是 `docker.io/derekhsu/openshell-hermes:openshell01x-hermes-0.21.3-2026.12.11`,
+index digest 為 `sha256:0754ef3e2680f5d6641d1f4d3ff7e97c0c7f25280c04a9eb084d42642eafd192`。
 `agents/hermes-01x/Dockerfile.tools` 的 `BASE_IMAGE` 同時寫出 tag 與 digest;建置以 digest 為準,tag 用來產生發布 tag。
 
 `2026.11.25` base 不能安裝 Debian trixie-security 目前提供的 LibreOffice `4:26.8.3.1-0+deb13u1`:它需要 `libexpat1 (>= 2.9.0)`,但這個 base 的受控套件是 `libexpat1 2.8.3-1`,tools 映像的 apt 步驟因此失敗(#92)。
 Issue #95 讓 Hermes 0.1.x base(`agents/hermes-01x/Dockerfile.base`)改裝 `libexpat1 2.9.0-1~deb13u1`,也就是 OpenClaw base 已審過的同一個檔案,並使用 Hermes 0.1.x 專用的受控套件 profile `hermes-01x`。
 OpenShell 0.0.x 的 Hermes 與 Deep Agents Code base 仍是 `2.8.3-1`。
 `openshell01x-hermes-0.21.3-2026.12.7` 是 #95 之後發布的 Hermes 映像。
-`openshell01x-hermes-0.21.3-2026.12.8` 再加上 #111 的 sandbox nproc 上限 8192(原為 512),`Dockerfile.tools` 的 `BASE_IMAGE` 已改用它;下一步是發布 tools 映像。
+`openshell01x-hermes-0.21.3-2026.12.8` 再加上 #111 的 sandbox nproc 上限 8192(原為 512),以它為 base 的 `2026.12.8-tools.1` 已發布。
+`openshell01x-hermes-0.21.3-2026.12.11` 改帶 glibc `2.41-12+deb13u6`(#119)。Debian 發布 `deb13u6` 後,套件庫不再提供 `deb13u5` 的 `libc6-dev`,`2026.12.8` 因此無法再用來建置 tools 映像。`Dockerfile.tools` 的 `BASE_IMAGE` 已改用 `2026.12.11`;下一步是發布以它為 base 的 tools 映像。
 以 `2026.12.7` 為 base 的 `2026.12.7-tools.1` 不含這項修正,nproc 仍是 512。
 
 只提供 OpenShell 0.1.x 版本。OpenShell 0.0.x 的 Hermes 映像(`agents/hermes/`)預定淘汰,不提供 tools 映像。

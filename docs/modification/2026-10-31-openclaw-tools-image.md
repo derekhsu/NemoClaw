@@ -24,11 +24,12 @@ agent 在 sandbox 內處理這些工作時,不需要在執行期間下載套件�
 | 額外工具 | 無 | 第 3 節列出的套件 |
 | 映像大小 | 約 2.3 GB | 約 5.6–5.7 GB(`2026.9.2-tools.3`:amd64 增加 3.37 GB,arm64 增加 3.27 GB) |
 
-目前的 base 是 `docker.io/derekhsu/openshell-openclaw:2026.9.2-r5`,
+0.0.x tools 映像(不再維護)的 base 是 `docker.io/derekhsu/openshell-openclaw:2026.9.2-r5`,
 index digest 為
 `sha256:e09ef7b05b3663affab649b0403c09d01ad1cf9858ffc3ede01399ec89b5e9df`。
 `Dockerfile.tools` 以這個 digest 作為預設 `BASE_IMAGE`。
 不使用 `2026.9.2` tag,因為它指向較舊的發布產物。
+0.1.x tools 映像的 base 記在 `tools/openclaw-tools-image/base-image-openshell01x.txt`,目前是 `2026.9.2-openshell01x-r5`。
 
 這是本 fork 的功能,不是 NVIDIA 官方支援的產品。
 fork 維護者負責工具清單、相容性、安全更新與重新建置。
@@ -67,7 +68,7 @@ Debian 套件在 amd64 與 arm64 上的版本相同。
 | PDF 與轉檔 | `pandoc 3.1.11.1+ds-2`、`poppler-utils 25.03.0-5+deb13u4`、`qpdf 12.2.0-1`、`ghostscript 10.05.1~dfsg-1+deb13u3` |
 | OCR | `tesseract-ocr 5.5.0-1+b1`;語言資料 `eng`、`chi-tra`、`chi-sim` `1:4.1.0-2` |
 | 圖片與影音 | `imagemagick 8:7.1.1.43+dfsg1-1+deb13u14`(提供 `magick`)、`ffmpeg 7:7.1.6-0+deb13u1`(含 `ffprobe`)、`libimage-exiftool-perl 13.25+dfsg-1` |
-| 瀏覽器 | `chromium`、`chromium-common` `156.0.8078.129-1~deb13u1`,固定在 `apt-packages-browser.txt` |
+| 瀏覽器 | `chromium`、`chromium-common` `156.0.8078.149-1~deb13u1`,固定在 `apt-packages-browser.txt` |
 | 字型 | `fontconfig 2.15.0-2.3`、`fonts-noto-cjk 1:20240730+repack1-1`、`fonts-liberation 1:2.1.5-3`、`fonts-dejavu-core 2.37-8` |
 | Workspace | `zip 3.0-15+deb13u1`、`unzip 6.0-29+deb13u1`、`ripgrep 14.1.1-1+b4`、`sqlite3 3.46.1-7+deb13u2` |
 | 執行期函式庫 | `libicu76 76.1-4`(officecli 需要) |
@@ -283,8 +284,10 @@ Debian `0.04-11` 沒有原始碼修補,只多了 hardening 旗標、`dh_perl -d`
 最終映像只複製編譯好的套件,不含編譯器。
 
 編譯需要 `libc6-dev`,版本必須與 base 映像的 `libc6` 完全相同。
-`2026.9.2-r5`、`2026.9.2-openshell01x-r3` 與 `openshell01x-hermes-0.21.3-2026.11.25` 的 `libc6` 都是 `2.41-12+deb13u5`,與 Debian 套件庫目前的 `libc6-dev` 版本相同,所以這個 stage 直接用 apt 安裝 `libc6-dev`。
-之前的 base 映像 `libc6` 是 `2.41-12+deb13u4`,當時改從 `snapshot.debian.org` 下載相同版本的 `libc6-dev`(#85)。
+0.1.x tools 映像目前的 base 是 `2026.9.2-openshell01x-r5` 與 `openshell01x-hermes-0.21.3-2026.12.11`,兩者的 `libc6` 都是 `2.41-12+deb13u6`(#119),與 Debian 套件庫目前的 `libc6-dev` 版本相同,所以這個 stage 直接用 apt 安裝 `libc6-dev`。
+Debian 發布 `2.41-12+deb13u6` 後,套件庫不再提供 `deb13u5` 的 `libc6-dev`,所以帶 `deb13u5` 的舊 base(`2026.9.2-r5`、`2026.9.2-openshell01x-r3`、`2026.9.2-openshell01x-r4`、`openshell01x-hermes-0.21.3-2026.11.25`、`openshell01x-hermes-0.21.3-2026.12.8`)無法再用來建置 tools 映像。
+0.0.x 的 tools 映像不再維護,根目錄 `Dockerfile.tools` 的預設 `BASE_IMAGE` 仍是 `2026.9.2-r5`。
+更早的 base 映像 `libc6` 是 `2.41-12+deb13u4`,當時改從 `snapshot.debian.org` 下載相同版本的 `libc6-dev`(#85)。
 
 更新 tools 映像使用的 base 映像(Perl 或 `libc6` 版本)時,必須重新檢查這個步驟。
 
@@ -397,6 +400,10 @@ docker buildx imagetools inspect docker.io/derekhsu/openshell-openclaw:2026.9.2-
 四個 `Dockerfile.base` 與受控套件清單(`src/lib/sandbox-base-image/security-package-specs.ts`)因此改鎖 `3.5.10-1~deb13u1`(#104)。
 這三個 base 仍帶 `3.5.7-1~deb13u3`;以 #104 之後的 commit 重新發布 base 才會帶 `3.5.10-1~deb13u1`。
 tools 映像依 base 的 `/usr/local/share/nemoclaw/security-packages.txt` 鎖版本,所以仍可建在這三個 base 上,但同樣帶 `3.5.7-1~deb13u3`,直到 `BASE_IMAGE` 改為重新發布的 base。
+2026-12-11 重新發布了兩個 0.1.x base,帶 glibc `2.41-12+deb13u6`(#119):
+`2026.9.2-openshell01x-r5`(`sha256:de92c25694f04b78da6cf471378c382f05aed68900da5fe1c7a2e7a1191bf866`;run [48734336447](https://github.com/derekhsu/NemoClaw/actions/runs/48734336447),commit `440e422f8f`)與
+`openshell01x-hermes-0.21.3-2026.12.11`(`sha256:0754ef3e2680f5d6641d1f4d3ff7e97c0c7f25280c04a9eb084d42642eafd192`;run [48737511577](https://github.com/derekhsu/NemoClaw/actions/runs/48737511577),commit `440e422f8f`)。
+`tools/openclaw-tools-image/base-image-openshell01x.txt` 與 `agents/hermes-01x/Dockerfile.tools` 已改用這兩個 base;以它們為 base 的 tools 映像尚未發布,上表的 tools 映像都不帶 `deb13u6`。
 Hermes 列的 repository 是 `openshell-hermes`,其餘為 `openshell-openclaw`。
 `2026.9.2-openshell01x-tools.1` 到 `2026.9.2-openshell01x-tools.3` 沒有記錄在上表。Hermes tools 映像的說明見 [Hermes tools 映像說明](2026-11-17-hermes-tools-image.md)。
 

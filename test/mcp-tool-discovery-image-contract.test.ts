@@ -136,6 +136,12 @@ describe("MCP tool discovery image contract", () => {
         integrity:
           "sha512-Ifk1KcLrxaGt1occQagQNFNNOqRt1LFuehEnHHzB8Z6cRgIxRU1TBaiIsUiCdA+gy5PL7Y1IX31DNKkRmxtXjQ==",
       },
+      "cross-spawn": {
+        version: "7.1.2",
+        resolved: "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
+        integrity:
+          "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==",
+      },
       "fast-uri": {
         version: "3.1.7",
         resolved: "https://registry.npmjs.org/fast-uri/-/fast-uri-3.1.7.tgz",

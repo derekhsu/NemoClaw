@@ -87,8 +87,8 @@ const SECURITY_IMAGES = [
 const ARCHITECTURES = ["amd64", "arm64"] as const;
 const EXPECTED_SECURITY_PACKAGE_INVENTORY = [
   "zlib1g=1:1.3.dfsg+really1.3.1-1+b1+nemoclaw1",
-  "libc6=2.41-12+deb13u5",
-  "libc-bin=2.41-12+deb13u5",
+  "libc6=2.41-12+deb13u6",
+  "libc-bin=2.41-12+deb13u6",
   "bsdutils=1:2.41.5-0+deb13u1",
   "login=1:4.16.0-2+really2.41.5-0+deb13u1",
   "mount=2.41.5-0+deb13u1",
@@ -134,8 +134,8 @@ const PUBLISHED_HERMES_SECURITY_PACKAGE_OVERRIDES = new Map([
     "nemoclaw-python3.13-htmlparser-fix=3.13.5-2+deb13u5+nemoclaw1",
     "nemoclaw-python3.13-htmlparser-fix=3.13.5-2+deb13u4+nemoclaw1",
   ],
-  ["libc6=2.41-12+deb13u5", "libc6=2.41-12+deb13u4"],
-  ["libc-bin=2.41-12+deb13u5", "libc-bin=2.41-12+deb13u4"],
+  ["libc6=2.41-12+deb13u6", "libc6=2.41-12+deb13u4"],
+  ["libc-bin=2.41-12+deb13u6", "libc-bin=2.41-12+deb13u4"],
   ["libssl3t64=3.5.10-1~deb13u1", "libssl3t64=3.5.7-1~deb13u3"],
 ]);
 const PUBLISHED_HERMES_SECURITY_PACKAGE_INVENTORY = EXPECTED_SECURITY_PACKAGE_INVENTORY.map(
@@ -327,8 +327,8 @@ function publishedHermesBaseAptSecurityFunctions(
         'nemoclaw-python3.13-htmlparser-fix) printf "3.13.5-2+deb13u5+nemoclaw1"',
         'nemoclaw-python3.13-htmlparser-fix) printf "3.13.5-2+deb13u4+nemoclaw1"',
       )
-      .replace('libc6) printf "2.41-12+deb13u5"', 'libc6) printf "2.41-12+deb13u4"')
-      .replace('libc-bin) printf "2.41-12+deb13u5"', 'libc-bin) printf "2.41-12+deb13u4"')
+      .replace('libc6) printf "2.41-12+deb13u6"', 'libc6) printf "2.41-12+deb13u4"')
+      .replace('libc-bin) printf "2.41-12+deb13u6"', 'libc-bin) printf "2.41-12+deb13u4"')
       .replace('libssl3t64) printf "3.5.10-1~deb13u1"', 'libssl3t64) printf "3.5.7-1~deb13u3"'),
   );
 }

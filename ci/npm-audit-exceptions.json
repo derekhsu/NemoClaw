@@ -9,11 +9,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-17",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "Vulnerable @modelcontextprotocol/sdk 1.30.0 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is @modelcontextprotocol/sdk 1.32.0 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or a reviewed-archive-graph override.",
+      "rationale": "Vulnerable @modelcontextprotocol/sdk 1.30.0 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is @modelcontextprotocol/sdk 1.32.0 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or the reviewed-archive-graph remediation tracked in derekhsu/NemoClaw#122. Extended to 2027-01-09 because the remediation tracked in derekhsu/NemoClaw#122 is not merged yet; the OpenClaw upgrade is tracked in derekhsu/NemoClaw#120.",
       "compensatingControls": [
         "The OpenClaw runtime image installs openclaw 2026.9.2 from agents/openclaw/openclaw-runtime/package-lock.json, whose overrides pin @modelcontextprotocol/sdk 1.32.0; the lockfile resolves that version.",
+        "The reviewed-archive-graph reflects the published upstream package versions as packed, without NemoClaw overrides; it does not describe the OpenClaw runtime image lockfile.",
+        "agents/openclaw/managed-image-messaging-runtime/package-lock.json resolves @modelcontextprotocol/sdk 1.32.0 only.",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     },
@@ -25,11 +27,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-17",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "Vulnerable @modelcontextprotocol/sdk 1.30.0 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is @modelcontextprotocol/sdk 1.32.0 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or a reviewed-archive-graph override.",
+      "rationale": "Vulnerable @modelcontextprotocol/sdk 1.30.0 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is @modelcontextprotocol/sdk 1.32.0 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or the reviewed-archive-graph remediation tracked in derekhsu/NemoClaw#122. Extended to 2027-01-09 because the remediation tracked in derekhsu/NemoClaw#122 is not merged yet; the OpenClaw upgrade is tracked in derekhsu/NemoClaw#120.",
       "compensatingControls": [
         "The OpenClaw runtime image installs openclaw 2026.9.2 from agents/openclaw/openclaw-runtime/package-lock.json, whose overrides pin @modelcontextprotocol/sdk 1.32.0; the lockfile resolves that version.",
+        "The reviewed-archive-graph reflects the published upstream package versions as packed, without NemoClaw overrides; it does not describe the OpenClaw runtime image lockfile.",
+        "agents/openclaw/managed-image-messaging-runtime/package-lock.json resolves @modelcontextprotocol/sdk 1.32.0 only.",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     },
@@ -41,11 +45,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-17",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "Vulnerable @modelcontextprotocol/sdk 1.30.0 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is @modelcontextprotocol/sdk 1.32.0 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or a reviewed-archive-graph override.",
+      "rationale": "Vulnerable @modelcontextprotocol/sdk 1.30.0 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is @modelcontextprotocol/sdk 1.32.0 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or the reviewed-archive-graph remediation tracked in derekhsu/NemoClaw#122. Extended to 2027-01-09 because the remediation tracked in derekhsu/NemoClaw#122 is not merged yet; the OpenClaw upgrade is tracked in derekhsu/NemoClaw#120.",
       "compensatingControls": [
         "The OpenClaw runtime image installs openclaw 2026.9.2 from agents/openclaw/openclaw-runtime/package-lock.json, whose overrides pin @modelcontextprotocol/sdk 1.32.0; the lockfile resolves that version.",
+        "The reviewed-archive-graph reflects the published upstream package versions as packed, without NemoClaw overrides; it does not describe the OpenClaw runtime image lockfile.",
+        "agents/openclaw/managed-image-messaging-runtime/package-lock.json resolves @modelcontextprotocol/sdk 1.32.0 only.",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     },
@@ -57,11 +63,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-17",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13681",
-      "rationale": "Vulnerable zod 4.4.3 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is zod 4.6.6 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.12.1 or later, because 2026.10.34 declares zod 4.6.5 (declared dependencies only; not yet audited with remediation), or a reviewed-archive-graph override.",
+      "rationale": "Vulnerable zod 4.4.3 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is zod 4.6.6 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.12.1 or later, because 2026.10.34 declares zod 4.6.5 (declared dependencies only; not yet audited with remediation), or the reviewed-archive-graph remediation tracked in derekhsu/NemoClaw#122. Extended to 2027-01-09 because the remediation tracked in derekhsu/NemoClaw#122 is not merged yet; the OpenClaw upgrade is tracked in derekhsu/NemoClaw#120.",
       "compensatingControls": [
         "The OpenClaw runtime image installs openclaw 2026.9.2 from agents/openclaw/openclaw-runtime/package-lock.json, whose overrides pin zod 4.6.6; the lockfile resolves that version.",
+        "The reviewed-archive-graph reflects the published upstream package versions as packed, without NemoClaw overrides; it does not describe the OpenClaw runtime image lockfile.",
+        "Residual risk: agents/openclaw/managed-image-messaging-runtime/package-lock.json still resolves zod 4.4.3 under openclaw and several @openclaw messaging plugins, and the root Dockerfile builds that lockfile into the managed image npm cache. No reviewed audit graph covers that lockfile; derekhsu/NemoClaw#122 tracks its upgrade.",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     },
@@ -89,11 +97,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-17",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/12780",
-      "rationale": "Vulnerable undici 8.10.2 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is undici 8.12.2 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or a reviewed-archive-graph override.",
+      "rationale": "Vulnerable undici 8.10.2 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is undici 8.12.2 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or the reviewed-archive-graph remediation tracked in derekhsu/NemoClaw#122. Extended to 2027-01-09 because the remediation tracked in derekhsu/NemoClaw#122 is not merged yet; the OpenClaw upgrade is tracked in derekhsu/NemoClaw#120.",
       "compensatingControls": [
         "The OpenClaw runtime image installs openclaw 2026.9.2 from agents/openclaw/openclaw-runtime/package-lock.json, whose overrides pin undici 8.12.2; the lockfile resolves that version.",
+        "The reviewed-archive-graph reflects the published upstream package versions as packed, without NemoClaw overrides; it does not describe the OpenClaw runtime image lockfile.",
+        "Residual risk: agents/openclaw/managed-image-messaging-runtime/package-lock.json still resolves undici 8.10.2 under openclaw and @openclaw/discord, and the root Dockerfile builds that lockfile into the managed image npm cache. No reviewed audit graph covers that lockfile; derekhsu/NemoClaw#122 tracks its upgrade.",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     },
@@ -105,11 +115,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-17",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "Vulnerable undici 8.10.2 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is undici 8.12.2 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or a reviewed-archive-graph override.",
+      "rationale": "Vulnerable undici 8.10.2 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is undici 8.12.2 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or the reviewed-archive-graph remediation tracked in derekhsu/NemoClaw#122. Extended to 2027-01-09 because the remediation tracked in derekhsu/NemoClaw#122 is not merged yet; the OpenClaw upgrade is tracked in derekhsu/NemoClaw#120.",
       "compensatingControls": [
         "The OpenClaw runtime image installs openclaw 2026.9.2 from agents/openclaw/openclaw-runtime/package-lock.json, whose overrides pin undici 8.12.2; the lockfile resolves that version.",
+        "The reviewed-archive-graph reflects the published upstream package versions as packed, without NemoClaw overrides; it does not describe the OpenClaw runtime image lockfile.",
+        "Residual risk: agents/openclaw/managed-image-messaging-runtime/package-lock.json still resolves undici 8.10.2 under openclaw and @openclaw/discord, and the root Dockerfile builds that lockfile into the managed image npm cache. No reviewed audit graph covers that lockfile; derekhsu/NemoClaw#122 tracks its upgrade.",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     },
@@ -121,11 +133,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-17",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "Vulnerable undici 8.10.2 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is undici 8.12.2 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or a reviewed-archive-graph override.",
+      "rationale": "Vulnerable undici 8.10.2 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is undici 8.12.2 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or the reviewed-archive-graph remediation tracked in derekhsu/NemoClaw#122. Extended to 2027-01-09 because the remediation tracked in derekhsu/NemoClaw#122 is not merged yet; the OpenClaw upgrade is tracked in derekhsu/NemoClaw#120.",
       "compensatingControls": [
         "The OpenClaw runtime image installs openclaw 2026.9.2 from agents/openclaw/openclaw-runtime/package-lock.json, whose overrides pin undici 8.12.2; the lockfile resolves that version.",
+        "The reviewed-archive-graph reflects the published upstream package versions as packed, without NemoClaw overrides; it does not describe the OpenClaw runtime image lockfile.",
+        "Residual risk: agents/openclaw/managed-image-messaging-runtime/package-lock.json still resolves undici 8.10.2 under openclaw and @openclaw/discord, and the root Dockerfile builds that lockfile into the managed image npm cache. No reviewed audit graph covers that lockfile; derekhsu/NemoClaw#122 tracks its upgrade.",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     },
@@ -137,11 +151,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-17",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "Vulnerable undici 8.10.2 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is undici 8.12.2 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or a reviewed-archive-graph override.",
+      "rationale": "Vulnerable undici 8.10.2 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is undici 8.12.2 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or the reviewed-archive-graph remediation tracked in derekhsu/NemoClaw#122. Extended to 2027-01-09 because the remediation tracked in derekhsu/NemoClaw#122 is not merged yet; the OpenClaw upgrade is tracked in derekhsu/NemoClaw#120.",
       "compensatingControls": [
         "The OpenClaw runtime image installs openclaw 2026.9.2 from agents/openclaw/openclaw-runtime/package-lock.json, whose overrides pin undici 8.12.2; the lockfile resolves that version.",
+        "The reviewed-archive-graph reflects the published upstream package versions as packed, without NemoClaw overrides; it does not describe the OpenClaw runtime image lockfile.",
+        "Residual risk: agents/openclaw/managed-image-messaging-runtime/package-lock.json still resolves undici 8.10.2 under openclaw and @openclaw/discord, and the root Dockerfile builds that lockfile into the managed image npm cache. No reviewed audit graph covers that lockfile; derekhsu/NemoClaw#122 tracks its upgrade.",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     },
@@ -153,11 +169,13 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-17",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "Vulnerable @modelcontextprotocol/sdk 1.30.0 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is @modelcontextprotocol/sdk 1.32.0 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or a reviewed-archive-graph override.",
+      "rationale": "Vulnerable @modelcontextprotocol/sdk 1.30.0 comes from the published OpenClaw 2026.9.2 packages in the reviewed archive graph; the fix is @modelcontextprotocol/sdk 1.32.0 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without the OpenClaw runtime overrides, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. Retiring this entry needs an OpenClaw upgrade to 2026.10.34 or later (declared dependencies only; not yet audited with remediation), or the reviewed-archive-graph remediation tracked in derekhsu/NemoClaw#122. Extended to 2027-01-09 because the remediation tracked in derekhsu/NemoClaw#122 is not merged yet; the OpenClaw upgrade is tracked in derekhsu/NemoClaw#120.",
       "compensatingControls": [
         "The OpenClaw runtime image installs openclaw 2026.9.2 from agents/openclaw/openclaw-runtime/package-lock.json, whose overrides pin @modelcontextprotocol/sdk 1.32.0; the lockfile resolves that version.",
+        "The reviewed-archive-graph reflects the published upstream package versions as packed, without NemoClaw overrides; it does not describe the OpenClaw runtime image lockfile.",
+        "agents/openclaw/managed-image-messaging-runtime/package-lock.json resolves @modelcontextprotocol/sdk 1.32.0 only.",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     },
@@ -204,12 +222,15 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-17",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-37g9-w4hg-h9qr (ws: Memory exhaustion DoS via unbounded automatic pong responses) affects ws 8.21.3; GitHub Advisory Database lists ws 8.23.0 as the first fixed version. openclaw@2026.9.2 declares ws 8.21.3 exactly, and the reviewed archive graph installs the published tarballs without overrides. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 or a reviewed archive remediation entry. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-37g9-w4hg-h9qr (ws: Memory exhaustion DoS via unbounded automatic pong responses) affects ws 8.21.3; GitHub Advisory Database lists ws 8.23.0 as the first fixed version. openclaw@2026.9.2 declares ws 8.21.3 exactly, and the reviewed archive graph installs the published tarballs without overrides. OpenClaw 2026.10.35 and 2026.12.8 still declare ws 8.22.0, which is also below the fixed version, so an OpenClaw upgrade alone does not retire this entry. Retiring it needs the reviewed archive remediation entry tracked in derekhsu/NemoClaw#122. Extended to 2027-01-09 because the remediation tracked in derekhsu/NemoClaw#122 is not merged yet; the OpenClaw upgrade is tracked in derekhsu/NemoClaw#120.",
       "compensatingControls": [
+        "The OpenClaw runtime image installs openclaw 2026.9.2 from agents/openclaw/openclaw-runtime/package-lock.json, whose overrides pin ws 8.23.1; the lockfile resolves that version.",
         "A static grep of the openclaw@2026.9.2 dist finds ws imported by the gateway relay, relay server, daemon, node stream broker, realtime voice bridge, CDP helper, and TTS modules, so the runtime loads it.",
         "Pending verification: exploitation requires a peer that can open a WebSocket connection to one of these services.",
+        "The reviewed-archive-graph reflects the published upstream package versions as packed, without NemoClaw overrides; it does not describe the OpenClaw runtime image lockfile.",
+        "Residual risk: agents/openclaw/managed-image-messaging-runtime/package-lock.json still resolves ws 8.21.3 at the top level and under @openclaw/discord, @openclaw/slack, and baileys, and the root Dockerfile builds that lockfile into the managed image npm cache. No reviewed audit graph covers that lockfile; derekhsu/NemoClaw#122 tracks its upgrade.",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     },
@@ -581,9 +602,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-3wwj-8j6r-q339 (node-tar: Symlink containment bypass via chained symlinks lets tar.x() create links that resolve outside the extraction directory (regression since 7.5.5)) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-3wwj-8j6r-q339 (node-tar: Symlink containment bypass via chained symlinks lets tar.x() create links that resolve outside the extraction directory (regression since 7.5.5)) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
@@ -598,9 +619,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-4pf9-5fpx-xmr6 (node-tar: Symlink target escapes the extraction directory through an in-archive symlink chain) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-4pf9-5fpx-xmr6 (node-tar: Symlink target escapes the extraction directory through an in-archive symlink chain) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
@@ -633,9 +654,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-7c32-79xj-j3jp (node-tar: A small archive exhausts memory or CPU through path-reservation bookkeeping) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.2 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-7c32-79xj-j3jp (node-tar: A small archive exhausts memory or CPU through path-reservation bookkeeping) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.2 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
@@ -668,9 +689,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-9hmx-4f52-v64x (node-tar: Decompression within the ratio limit is buffered in memory without backpressure, and zero-size entries queue without bound) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-9hmx-4f52-v64x (node-tar: Decompression within the ratio limit is buffered in memory without backpressure, and zero-size entries queue without bound) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
@@ -685,9 +706,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-ffhw-4r4q-5cwv (node-tar: Global PAX extended header injects attacker-controlled linkpath into tar.Parser entries, bypassing strict-mode validation) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-ffhw-4r4q-5cwv (node-tar: Global PAX extended header injects attacker-controlled linkpath into tar.Parser entries, bypassing strict-mode validation) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
@@ -702,9 +723,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-gvrf-jx37-rjv5 (node-tar: Symlink linkpath escape check is lexical: '..' after an in-archive symlink creates symlinks outside the extraction directory) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-gvrf-jx37-rjv5 (node-tar: Symlink linkpath escape check is lexical: '..' after an in-archive symlink creates symlinks outside the extraction directory) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
@@ -719,9 +740,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-hqgx-p3r3-2cfg (node-tar: SymbolicLink extraction escapes the extraction directory on non-Windows hosts via a backslash separator differential) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-hqgx-p3r3-2cfg (node-tar: SymbolicLink extraction escapes the extraction directory on non-Windows hosts via a backslash separator differential) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
@@ -736,9 +757,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-jmj2-9c5q-vw73 (node-tar: Symlink linkpath containment bypass via entry paths ending in '/.') affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-jmj2-9c5q-vw73 (node-tar: Symlink linkpath containment bypass via entry paths ending in '/.') affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
@@ -753,9 +774,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-mhqm-9wj8-w7r4 (node-tar: Symlink containment bypass via nested symlink + '..' (lexical linkpath check)) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-mhqm-9wj8-w7r4 (node-tar: Symlink containment bypass via nested symlink + '..' (lexical linkpath check)) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
@@ -770,9 +791,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-mpg7-vg3p-wc3m (node-tar: Newline injection in PAX extended-header records enables entry-attribute forgery (path overwrite → npm postinstall RCE on Windows)) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-mpg7-vg3p-wc3m (node-tar: Newline injection in PAX extended-header records enables entry-attribute forgery (path overwrite → npm postinstall RCE on Windows)) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
@@ -787,9 +808,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-ph3c-p786-j4rp (node-tar: Non-finite PAX size (Infinity) bypasses validation, causing extraction entry loss and an uncaught exception when re-packing) affects tar 7.5.21; GitHub Advisory Database lists tar 7.5.24 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-ph3c-p786-j4rp (node-tar: Non-finite PAX size (Infinity) bypasses validation, causing extraction entry loss and an uncaught exception when re-packing) affects tar 7.5.21; GitHub Advisory Database lists tar 7.5.24 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
@@ -804,9 +825,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-qv2w-fc3h-pm27 (node-tar: Archive framing differential from PAX size still being applied to GNU/PAX meta entries via ReadEntry and related size/precedence inconsistencies) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-qv2w-fc3h-pm27 (node-tar: Archive framing differential from PAX size still being applied to GNU/PAX meta entries via ReadEntry and related size/precedence inconsistencies) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
@@ -821,9 +842,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-rgjp-p5j7-w36x (node-tar parses PAX extended headers by newline-splitting instead of length-delimiting, causing record dropping and forged-field injection) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-rgjp-p5j7-w36x (node-tar parses PAX extended headers by newline-splitting instead of length-delimiting, causing record dropping and forged-field injection) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
@@ -838,9 +859,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-wpwg-r92p-fjjh (node-tar: Incomplete NUL-byte truncation in ustar, GNU, and PAX names causes name differentials and async crashes) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-wpwg-r92p-fjjh (node-tar: Incomplete NUL-byte truncation in ustar, GNU, and PAX names causes name differentials and async crashes) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",
@@ -855,9 +876,9 @@
       "severity": "high",
       "decision": "temporary-risk-acceptance",
       "owner": "derekhsu",
-      "expires": "2026-12-24",
+      "expires": "2027-01-09",
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
-      "rationale": "GHSA-xm6h-2993-3ch9 (node-tar PathReservations.getDirs() quadratic memory amplification via unbounded symlink linkpath depth — uncatchable OOM process kill) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#14 to a release that declares tar 8.0.2 or later, and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101.",
+      "rationale": "GHSA-xm6h-2993-3ch9 (node-tar PathReservations.getDirs() quadratic memory amplification via unbounded symlink linkpath depth — uncatchable OOM process kill) affects tar 7.5.21; GitHub Advisory Database lists tar 8.0.0 as the first fixed version. The OpenClaw runtime lockfile overrides tar to 7.5.21. Clearing every tar advisory reported on 2026-12-03 needs tar 8.0.2 or later; the 7.x line fixes only one of them. Retiring this entry needs the OpenClaw upgrade tracked in derekhsu/NemoClaw#120 to a release that no longer needs tar 7 (OpenClaw 2026.9.2 and @openclaw/fs-safe use tar 7 stream APIs that tar 8 removed, see derekhsu/NemoClaw#121), and a regenerated lockfile; the trusted lock SHA-256 in ci/reviewed-npm-audit.json must first be updated by a base pull request. Tracked in derekhsu/NemoClaw#101. Extended to 2027-01-09 because the OpenClaw upgrade in derekhsu/NemoClaw#120 is not merged yet.",
       "compensatingControls": [
         "A static grep of the openclaw@2026.9.2 dist finds tar imported by nine modules for backup, backup verification, plugin and node-bootstrap artifacts, the worker bundle archive, bootstrap, the command runtime, and the claws project CLI; @openclaw/fs-safe@0.8.1 imports it in archive-tar-runtime.js.",
         "Pending verification: exploitation requires OpenClaw to extract an attacker-supplied archive.",

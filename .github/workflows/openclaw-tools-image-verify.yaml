@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Build the OpenClaw tools image (issue #16) on native amd64 and arm64
-# runners, run its fixtures offline as the sandbox user, and scan it. Each
-# OpenShell line builds on its own base: 0.0 on Dockerfile.tools BASE_IMAGE,
-# 0.1 on tools/openclaw-tools-image/base-image-openshell01x.txt (#33), which
-# also turns on the OpenClaw browser tool (#27).
+# runners, run its fixtures offline as the sandbox user, and scan it. Only
+# the OpenShell 0.1 line is verified: it builds on
+# tools/openclaw-tools-image/base-image-openshell01x.txt (#33), which also
+# turns on the OpenClaw browser tool (#27). The fork does not maintain
+# OpenShell 0.0.x, so the Dockerfile.tools BASE_IMAGE default is not built
+# here. The single-value matrix keeps the existing check names.
 # Fork-only verification: this workflow never pushes an image.
 
 name: Images / OpenClaw Tools Verify
@@ -45,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        line: ["0.0", "0.1"]
+        line: ["0.1"]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -71,7 +73,6 @@ jobs:
         run: |
           set -euo pipefail
           case "${{ matrix.line }}" in
-            0.0) ref=$(sed -n 's/^ARG BASE_IMAGE=//p' Dockerfile.tools) ;;
             0.1) ref=$(grep -v '^#' tools/openclaw-tools-image/base-image-openshell01x.txt | sed '/^[[:space:]]*$/d' | head -n1) ;;
             *) echo "unknown OpenShell line ${{ matrix.line }}" >&2; exit 1 ;;
           esac

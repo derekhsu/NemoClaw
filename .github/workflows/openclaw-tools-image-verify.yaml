@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Build the OpenClaw tools image (issue #16) on native amd64 and arm64
-# runners, run its fixtures offline as the sandbox user, and scan it. Only
-# the OpenShell 0.1 line is verified: it builds on
-# tools/openclaw-tools-image/base-image-openshell01x.txt (#33), which also
-# turns on the OpenClaw browser tool (#27). The fork does not maintain
-# OpenShell 0.0.x, so the Dockerfile.tools BASE_IMAGE default is not built
-# here. The single-value matrix keeps the existing check names.
+# runners, run its fixtures offline as the sandbox user, and scan it. This
+# workflow verifies only the OpenShell 0.1 line, which builds on
+# tools/openclaw-tools-image/base-image-openshell01x.txt (#33) and turns on
+# the OpenClaw browser tool (#27). The fork does not maintain OpenShell
+# 0.0.x, so the Dockerfile.tools BASE_IMAGE default is not built here. The
+# single-value matrix keeps the check names "Verify amd64 (OpenShell 0.1)"
+# and "Verify arm64 (OpenShell 0.1)".
 # Fork-only verification: this workflow never pushes an image.
 
 name: Images / OpenClaw Tools Verify

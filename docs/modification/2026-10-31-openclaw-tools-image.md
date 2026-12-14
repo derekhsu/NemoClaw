@@ -324,7 +324,8 @@ OpenShell 0.1.x 沒有 explicit proxy(`10.200.0.1:3128`)與 `inference.local`,�
 0.1.x 映像的 `openclaw.json` 不含推論 provider、API key 與預設模型(`models.providers` 為空,沒有 `agents.defaults.model`)。
 ClawShell 掛載 provider 後,才寫入 provider 的端點、`${ENV}` placeholder 與預設模型。
 `tools.toolSearch` 維持 `false`,`agents.defaults.compaction` 維持 safeguard(120 秒),與 0.0.x 預設映像相同。
-`nemoclaw-start.sh` 的模型對齊(`openshell inference get`)在 0.1.x 不執行。
+`nemoclaw-start.sh` 的模型對齊(`openshell inference get`)、`NEMOCLAW_MODEL_OVERRIDE` 與 `NEMOCLAW_INFERENCE_API_OVERRIDE`,以及 `auth-profiles.json` 的寫入,在 0.1.x 都不執行。
+建置 0.1.x 映像時,若 `NEMOCLAW_EXTRA_AGENTS_JSON_B64` 指定 agent 或 subagent 的 `model`(含 `main.subagents.model`),建置會失敗;沒有指定 `model` 的 agent 使用 ClawShell 寫入的預設模型。
 ClawShell 仍會刪除指向 `inference.local` 的 provider,以處理舊映像建立的沙箱。
 
 Telegram 設定在 0.1.x 映像不再產生 `proxy`。

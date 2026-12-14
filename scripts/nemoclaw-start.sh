@@ -1062,6 +1062,10 @@ ensure_mutable_openclaw_config_hash() {
 # Ref: https://github.com/NVIDIA/NemoClaw/issues/759
 
 apply_model_override() {
+  # OpenShell 0.1.x: the platform owns the provider and default model in
+  # openclaw.json, and the image ships neither (derekhsu/NemoClaw#33).
+  [ "${NEMOCLAW_OPENSHELL_LINE:-0.0}" != "0.1" ] || return 0
+
   # Only explicit override env vars trigger a config patch. NEMOCLAW_CONTEXT_WINDOW,
   # NEMOCLAW_MAX_TOKENS, NEMOCLAW_REASONING, and NEMOCLAW_REASONING_EFFORT are
   # promoted from Dockerfile build ARGs to ENV and are always set. They should only
@@ -2449,6 +2453,11 @@ prepare_gateway_token_for_current_command() {
 
 # Write an auth profile JSON for the NVIDIA API key so the gateway can authenticate.
 write_auth_profile() {
+  # OpenShell 0.1.x: the image ships no inference provider, and the platform
+  # owns the credentials of the provider it attaches (derekhsu/NemoClaw#33).
+  # Keep the existing auth profiles instead of replacing them.
+  [ "${NEMOCLAW_OPENSHELL_LINE:-0.0}" != "0.1" ] || return 0
+
   if [ -z "${NVIDIA_INFERENCE_API_KEY:-}" ] && [ -n "${NVIDIA_API_KEY:-}" ]; then
     export NVIDIA_INFERENCE_API_KEY="$NVIDIA_API_KEY"
   fi

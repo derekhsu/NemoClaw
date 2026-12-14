@@ -83,6 +83,23 @@ function usesRuntimeProviderAttachment(env: Env): boolean {
   return readOptionalEnumEnv(env, "NEMOCLAW_OPENSHELL_LINE", OPENSHELL_LINE_VALUES) === "0.1";
 }
 
+// A 0.1.x image has no inference provider. An agent or subagent model must name
+// the provider key used at build time, which the platform's attached provider
+// does not use. Agents without a model inherit the platform's default model.
+function rejectExplicitAgentModels(payload: ExtraAgentsPayload): void {
+  const refs: [string, unknown][] = [["main.subagents.model", payload.main.subagents?.model]];
+  for (const agent of payload.agents) {
+    refs.push([`agents[id=${agent.id}].model`, agent.model]);
+    refs.push([`agents[id=${agent.id}].subagents.model`, agent.subagents?.model]);
+  }
+  const explicit = refs.filter(([, ref]) => ref !== undefined).map(([label]) => label);
+  if (explicit.length > 0) {
+    throw new Error(
+      `NEMOCLAW_EXTRA_AGENTS_JSON_B64 sets ${explicit.join(", ")}, but NEMOCLAW_OPENSHELL_LINE=0.1 images ship no inference provider. Remove each model; the agent then uses the default model that the platform writes when it attaches a provider.`,
+    );
+  }
+}
+
 const LOCAL_OLLAMA_UPSTREAM_PROVIDER = "ollama-local";
 const LOCAL_VLLM_UPSTREAM_PROVIDER = "vllm-local";
 const N1X_MANAGED_VLLM_SERVING_PRESET = "vllm.n1x.single.qwen3-6-35b-a3b-nvfp4";
@@ -854,6 +871,9 @@ export function buildConfig(env: Env = process.env): JsonObject {
     providerKey,
   );
   const extraAgents = extraAgentsPayload.agents;
+  if (runtimeProviderAttachment) {
+    rejectExplicitAgentModels(extraAgentsPayload);
+  }
   const openclawPlugins: JsonObject[] = [];
   const openclawPluginIds = new Set<string>();
   const openclawToolOverrides: JsonObject = {};

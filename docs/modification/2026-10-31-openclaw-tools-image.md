@@ -29,7 +29,7 @@ index digest 為
 `sha256:e09ef7b05b3663affab649b0403c09d01ad1cf9858ffc3ede01399ec89b5e9df`。
 `Dockerfile.tools` 以這個 digest 作為預設 `BASE_IMAGE`。
 不使用 `2026.9.2` tag,因為它指向較舊的發布產物。
-0.1.x tools 映像的 base 記在 `tools/openclaw-tools-image/base-image-openshell01x.txt`,目前是 `2026.9.2-openshell01x-r5`。
+0.1.x tools 映像的 base 記在 `tools/openclaw-tools-image/base-image-openshell01x.txt`,目前是 `2026.9.2-openshell01x-r6`。
 
 這是本 fork 的功能,不是 NVIDIA 官方支援的產品。
 fork 維護者負責工具清單、相容性、安全更新與重新建置。
@@ -284,7 +284,7 @@ Debian `0.04-11` 沒有原始碼修補,只多了 hardening 旗標、`dh_perl -d`
 最終映像只複製編譯好的套件,不含編譯器。
 
 編譯需要 `libc6-dev`,版本必須與 base 映像的 `libc6` 完全相同。
-0.1.x tools 映像目前的 base 是 `2026.9.2-openshell01x-r5` 與 `openshell01x-hermes-0.21.3-2026.12.11`,兩者的 `libc6` 都是 `2.41-12+deb13u6`(#119),與 Debian 套件庫目前的 `libc6-dev` 版本相同,所以這個 stage 直接用 apt 安裝 `libc6-dev`。
+0.1.x tools 映像目前的 base 是 `2026.9.2-openshell01x-r6` 與 `openshell01x-hermes-0.21.3-2026.12.11`,兩者的 `libc6` 都是 `2.41-12+deb13u6`(#119),與 Debian 套件庫目前的 `libc6-dev` 版本相同,所以這個 stage 直接用 apt 安裝 `libc6-dev`。
 Debian 發布 `2.41-12+deb13u6` 後,套件庫不再提供 `deb13u5` 的 `libc6-dev`,所以帶 `deb13u5` 的舊 base(`2026.9.2-r5`、`2026.9.2-openshell01x-r3`、`2026.9.2-openshell01x-r4`、`openshell01x-hermes-0.21.3-2026.11.25`、`openshell01x-hermes-0.21.3-2026.12.8`)無法再用來建置 tools 映像。
 0.0.x 的 tools 映像不再維護,根目錄 `Dockerfile.tools` 的預設 `BASE_IMAGE` 仍是 `2026.9.2-r5`。
 更早的 base 映像 `libc6` 是 `2.41-12+deb13u4`,當時改從 `snapshot.debian.org` 下載相同版本的 `libc6-dev`(#85)。
@@ -408,6 +408,9 @@ tools 映像依 base 的 `/usr/local/share/nemoclaw/security-packages.txt` 鎖�
 `2026.9.2-openshell01x-r5`(`sha256:de92c25694f04b78da6cf471378c382f05aed68900da5fe1c7a2e7a1191bf866`;run [48734336447](https://github.com/derekhsu/NemoClaw/actions/runs/48734336447),commit `440e422f8f`)與
 `openshell01x-hermes-0.21.3-2026.12.11`(`sha256:0754ef3e2680f5d6641d1f4d3ff7e97c0c7f25280c04a9eb084d42642eafd192`;run [48737511577](https://github.com/derekhsu/NemoClaw/actions/runs/48737511577),commit `440e422f8f`)。
 `tools/openclaw-tools-image/base-image-openshell01x.txt` 與 `agents/hermes-01x/Dockerfile.tools` 已改用這兩個 base;以它們為 base 的 tools 映像尚未發布,上表的 tools 映像都不帶 `deb13u6`。
+2026-12-14 發布了 `2026.9.2-openshell01x-r6`(`sha256:5d226de3265f8fc5bcb6c853ed3a03f94950ce65bf4997909378a3ec9a229d28`;run [49255205004](https://github.com/derekhsu/NemoClaw/actions/runs/49255205004),commit `31dfaf7f63`)。
+r6 的 `openclaw.json` 不含推論 provider、API key 與預設模型(#33,見 7.1.1 節),glibc 仍是 `2.41-12+deb13u6`。
+`tools/openclaw-tools-image/base-image-openshell01x.txt` 改用 r6。
 Hermes 列的 repository 是 `openshell-hermes`,其餘為 `openshell-openclaw`。
 `2026.9.2-openshell01x-tools.1` 到 `2026.9.2-openshell01x-tools.3` 沒有記錄在上表。Hermes tools 映像的說明見 [Hermes tools 映像說明](2026-11-17-hermes-tools-image.md)。
 

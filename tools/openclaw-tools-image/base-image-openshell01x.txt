@@ -1,5 +1,6 @@
 # Base image for the OpenShell 0.1.x tools image (<version>-openshell01x-tools.<n>).
-# Index digest of docker.io/derekhsu/openshell-openclaw:2026.9.2-openshell01x-r5,
-# published by openclaw-sandbox-image run 48734336447 from 440e422f8f (#119 merge).
-# r5 carries glibc 2.41-12+deb13u6 (#119) and keeps the sandbox nproc limit of 8192 (#111).
-docker.io/derekhsu/openshell-openclaw@sha256:de92c25694f04b78da6cf471378c382f05aed68900da5fe1c7a2e7a1191bf866
+# Index digest of docker.io/derekhsu/openshell-openclaw:2026.9.2-openshell01x-r6,
+# published by openclaw-sandbox-image run 49255205004 from 31dfaf7f63 (#132 merge).
+# r6 ships no inference provider or default model in openclaw.json (#33) and keeps
+# glibc 2.41-12+deb13u6 (#119) and the sandbox nproc limit of 8192 (#111).
+docker.io/derekhsu/openshell-openclaw@sha256:5d226de3265f8fc5bcb6c853ed3a03f94950ce65bf4997909378a3ec9a229d28

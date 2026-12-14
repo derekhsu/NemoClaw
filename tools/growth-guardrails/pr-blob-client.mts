@@ -7,8 +7,8 @@
 // transient-failure retry. This module owns that once instead of duplicating it
 // in two workflow heredocs.
 //
-// Trust boundary: this runs from the trusted base checkout under
-// pull_request_target. It only reads GitHub's diff metadata and blob text as
+// Trust boundary: this runs from the trusted base checkout in the
+// pull_request guardrail workflow. It only reads GitHub's diff metadata and blob text as
 // DATA. It never executes pull-request-controlled code.
 
 const GRAPHQL_URL = "https://api.github.com/graphql";

@@ -3,12 +3,16 @@
 
 name: CI / Codebase Growth Guardrails
 
-# pull_request_target runs in the base repo context, so this policy cannot be
-# bypassed by editing workflow files or scripts in the PR. Keep this workflow
-# data-only: do not check out or execute PR code. It only reads GitHub's
-# file-level diff metadata.
+# GitHub blocks pull_request_target in public repositories by default, so this
+# fork runs the guardrails on pull_request. The workflow file comes from the PR
+# merge commit, so a PR can change or skip this check; it guards against
+# accidental growth, not a hostile PR. The job token has read-only permissions,
+# the job uses no secrets, and it runs the guardrail tools from the base commit.
+# Keep it data-only:
+# do not check out or execute PR code. It only reads GitHub's file-level diff
+# metadata.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
 
 permissions:

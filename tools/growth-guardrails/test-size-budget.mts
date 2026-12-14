@@ -3,7 +3,8 @@
 //
 // Trusted policy evaluator: changed test files must stay within the size budget,
 // and the budget itself must stay monotonic (a PR may not weaken it). Runs from
-// the base checkout under pull_request_target and reads PR blobs as DATA only.
+// the base checkout in the pull_request guardrail workflow and reads PR blobs as
+// DATA only.
 //
 // Line counting and budget parsing are reused from the local scanner
 // (scripts/check-test-file-size-budget.mts) so the workflow and the local check

@@ -448,26 +448,18 @@ describe("complete managed-image publication workflow", () => {
     expect(prBuilder.permissions).toEqual({ contents: "read", packages: "write" });
     expect(step(prBuilder, "Checkout").with?.["persist-credentials"]).toBe(false);
     expect(step(prBuilder, "Checkout").with?.ref).toBe("${{ github.event.pull_request.head.sha }}");
-    expect(matrix.map(({ agent }) => agent)).toEqual([
-      "openclaw",
-      "hermes",
-      "langchain-deepagents-code",
-    ]);
+    expect(matrix.map(({ agent }) => agent)).toEqual(["openclaw", "hermes"]);
     expect(matrix.find(({ agent }) => agent === "hermes")?.base_dockerfile).toBe(
       "agents/hermes/Dockerfile.base",
     );
-    expect(matrix.find(({ agent }) => agent === "hermes")?.base_alias).toBeUndefined();
+    expect(matrix.find(({ agent }) => agent === "hermes")?.base_alias).toBe("");
     // OpenClaw builds its PR base from Dockerfile.base because
     // ghcr.io/nvidia/nemoclaw/sandbox-base:latest does not match the fork's
     // OpenClaw security inventory (#19).
     expect(matrix.find(({ agent }) => agent === "openclaw")?.base_dockerfile).toBe(
       "Dockerfile.base",
     );
-    expect(matrix.find(({ agent }) => agent === "openclaw")?.base_alias).toBeUndefined();
-    // Pinned to the last upstream base index that passes pip check with the fork's Deep Agents Code version (#22).
-    expect(matrix.find(({ agent }) => agent === "langchain-deepagents-code")?.base_alias).toBe(
-      "ghcr.io/nvidia/nemoclaw/langchain-deepagents-code-sandbox-base@sha256:35ec718bc6a86c3b38b599a77239c5e917b20dbbbe20cc36e1f05262509d89b5",
-    );
+    expect(matrix.find(({ agent }) => agent === "openclaw")?.base_alias).toBe("");
     expect(step(prBuilder, "Build PR source base").if).toBe("matrix.base_dockerfile");
     expect(step(prBuilder, "Build PR source base").with).toMatchObject({
       file: "${{ matrix.base_dockerfile }}",

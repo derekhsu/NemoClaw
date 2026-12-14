@@ -145,6 +145,29 @@ describe("agent identity reconciliation with provider (#3175)", () => {
     expect(hash).toContain("openclaw.json");
   });
 
+  it("leaves the platform-written provider and model alone on OpenShell 0.1.x (derekhsu/NemoClaw#33)", () => {
+    const initial = {
+      agents: { defaults: { model: { primary: "inference/old-model" } } },
+      models: {
+        providers: {
+          inference: {
+            api: "openai-completions",
+            models: [{ id: "nvidia/new-model", name: "inference/nvidia/new-model" }],
+          },
+        },
+      },
+    };
+    const { result, config, hash } = runReconcile(initial, {
+      gatewayModel: "nvidia/gateway-model",
+      env: { NEMOCLAW_OPENSHELL_LINE: "0.1" },
+    });
+
+    expect(result.status).toBe(0);
+    expect(result.stderr).not.toContain("Reconciling agent identity");
+    expect(config).toEqual(initial);
+    expect(hash).toBe("oldhash\n");
+  });
+
   it("is a no-op when primary already matches the provider's model", () => {
     const { result, config, hash } = runReconcile({
       agents: { defaults: { model: { primary: "inference/nvidia/same-model" } } },

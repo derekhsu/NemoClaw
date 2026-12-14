@@ -33,7 +33,7 @@ const EXACT_CUSTOM_POST_GENERATOR_RUN_RE = [
 // Dockerfile append `&& <rewrite openclaw.json>` to an otherwise safe command.
 // A lifecycle test verifies these digests against the checked-in Dockerfile.
 const CANONICAL_POST_GENERATOR_RUN_SHA256 = new Set([
-  "9300de0b56a7d8a1498fd36cb9c05313b6691d6756b455f91628ed989221afc2",
+  "c0eef02bf6d398243a7dfadb2b5d8fbc671410b63d1ea91da1b94d1f494b8dd4",
   "6f457f365f5c0d128e5e3b549a630b5bd9ebd223919f2c2c8e6a31235d763781",
   "dca7d3dbc030e4efa77c850b9d21a826358c69c7d2062f3eee2f5a57eeb07aa2",
   "b01b5f5d2cba5778cd8eb87139f2c6a8174082a7f6775e443a1dbdc0629ce7e5",

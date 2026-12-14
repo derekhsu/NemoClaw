@@ -314,14 +314,18 @@ OpenShell 0.1.x 沒有 explicit proxy(`10.200.0.1:3128`)與 `inference.local`,�
 
 | 映像 | tag 格式 | 差異 |
 |------|----------|------|
-| standard | `<version>-openshell01x-r<n>`,例如 `2026.9.2-openshell01x-r1` | 以 `NEMOCLAW_OPENSHELL_LINE=0.1` 建置:`openclaw.json` 的 managed proxy 關閉;entrypoint 清除 proxy 環境變數,`/tmp/nemoclaw-proxy-env.sh` 改為 `unset`。不移動 `latest` 與 `openclaw-<version>` |
+| standard | `<version>-openshell01x-r<n>`,例如 `2026.9.2-openshell01x-r1` | 以 `NEMOCLAW_OPENSHELL_LINE=0.1` 建置:`openclaw.json` 的 managed proxy 關閉,不含推論 provider 與預設模型;entrypoint 清除 proxy 環境變數,`/tmp/nemoclaw-proxy-env.sh` 改為 `unset`。不移動 `latest` 與 `openclaw-<version>` |
 | tools | `<version>-openshell01x-tools.<n>`,例如 `2026.9.2-openshell01x-tools.1` | base 改用 `tools/openclaw-tools-image/base-image-openshell01x.txt` 固定的 digest,不讀 `Dockerfile.tools` 的 `BASE_IMAGE` |
 
 發布順序:先發布 standard,再把它的 index digest 寫進 `base-image-openshell01x.txt`(以 PR 合併),最後發布 tools。
 檔案不存在時,0.1.x tools 的發布在規劃階段就會失敗。
 
 `NEMOCLAW_PROXY_HOST` 為 0.0.x 預設值 `10.200.0.1` 以外的值時,0.1.x 映像仍會使用該 explicit proxy。
-`inference.local` 的預設 provider 仍保留,由 ClawShell 寫入 provider 設定時移除。
+0.1.x 映像的 `openclaw.json` 不含推論 provider、API key 與預設模型(`models.providers` 為空,沒有 `agents.defaults.model`)。
+ClawShell 掛載 provider 後,才寫入 provider 的端點、`${ENV}` placeholder 與預設模型。
+`tools.toolSearch` 維持 `false`,`agents.defaults.compaction` 維持 safeguard(120 秒),與 0.0.x 預設映像相同。
+`nemoclaw-start.sh` 的模型對齊(`openshell inference get`)在 0.1.x 不執行。
+ClawShell 仍會刪除指向 `inference.local` 的 provider,以處理舊映像建立的沙箱。
 
 Telegram 設定在 0.1.x 映像不再產生 `proxy`。
 messaging applier 是把新設定合併進既有的 `channels.telegram`,新設定沒有的欄位不會刪除。

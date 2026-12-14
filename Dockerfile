@@ -2008,6 +2008,8 @@ RUN NEMOCLAW_MANAGED_IMAGE_CAPABILITY_UNION=0 \
 # Validate the patched OpenClaw tool-search contract against real generated
 # configs for both supported disclosure modes. This runs at image build time so
 # OpenClaw dist drift or a generator/schema mismatch fails the build closed.
+# The check generates managed-route configs (NEMOCLAW_OPENSHELL_LINE=0.0): a
+# 0.1.x image config has no provider and keeps Tool Search off (#33).
 # hadolint ignore=DL3059
 RUN set -eu; \
     validation_root="$(mktemp -d /tmp/nemoclaw-openclaw-tool-search.XXXXXX)"; \
@@ -2019,6 +2021,7 @@ RUN set -eu; \
             NEMOCLAW_MODEL=test-model \
             NEMOCLAW_PRIMARY_MODEL_REF=inference/test-model \
             NEMOCLAW_TOOL_DISCLOSURE="$mode" \
+            NEMOCLAW_OPENSHELL_LINE=0.0 \
             NEMOCLAW_MANAGED_IMAGE_CAPABILITY_UNION=0 \
             NEMOCLAW_OPENCLAW_MANAGED_PROXY=0 \
             node --experimental-strip-types /scripts/generate-openclaw-config.mts; \

@@ -21,7 +21,8 @@
 //   NEMOCLAW_DEVICE_AUTH_OPT_OUT_SOURCE,
 //   NEMOCLAW_EXTRA_AGENTS_JSON_B64,
 //   NEMOCLAW_PROXY_HOST, NEMOCLAW_PROXY_PORT,
-//   NEMOCLAW_OPENCLAW_MANAGED_PROXY, NEMOCLAW_WEB_SEARCH_ENABLED,
+//   NEMOCLAW_OPENCLAW_MANAGED_PROXY, NEMOCLAW_OPENSHELL_LINE,
+//   NEMOCLAW_WEB_SEARCH_ENABLED,
 //   NEMOCLAW_WEB_SEARCH_PROVIDER,
 //   NEMOCLAW_OPENCLAW_OTEL, NEMOCLAW_OPENCLAW_OTEL_ENDPOINT,
 //   NEMOCLAW_OPENCLAW_OTEL_SERVICE_NAME, NEMOCLAW_OPENCLAW_OTEL_SAMPLE_RATE,
@@ -70,6 +71,16 @@ function readOptionalEnumEnv(env: Env, name: string, allowedValues: ReadonlySet<
 
 function readBooleanBuildFlag(env: Env, name: string): boolean {
   return readOptionalEnumEnv(env, name, BOOLEAN_BUILD_FLAG_VALUES) === "1";
+}
+
+const OPENSHELL_LINE_VALUES = new Set(["0.0", "0.1"]);
+
+// OpenShell 0.1.x has no inference.local route: the platform attaches a
+// provider to the sandbox and writes its native endpoint and credential
+// placeholder into openclaw.json at runtime (derekhsu/NemoClaw#33). An image
+// for that line ships no inference provider, API key, or default model.
+function usesRuntimeProviderAttachment(env: Env): boolean {
+  return readOptionalEnumEnv(env, "NEMOCLAW_OPENSHELL_LINE", OPENSHELL_LINE_VALUES) === "0.1";
 }
 
 const LOCAL_OLLAMA_UPSTREAM_PROVIDER = "ollama-local";
@@ -819,16 +830,21 @@ export function buildConfig(env: Env = process.env): JsonObject {
     agentHeartbeat = "";
   }
 
-  const modelSpecificSetups = matchingModelSpecificSetups(
-    "openclaw",
-    {
-      model,
-      providerKey,
-      baseUrl: inferenceBaseUrl,
-      inferenceApi,
-    },
-    env,
-  );
+  const runtimeProviderAttachment = usesRuntimeProviderAttachment(env);
+  // Model-specific setups match the build-time provider route, which a
+  // runtime-attached provider does not have.
+  const modelSpecificSetups = runtimeProviderAttachment
+    ? []
+    : matchingModelSpecificSetups(
+        "openclaw",
+        {
+          model,
+          providerKey,
+          baseUrl: inferenceBaseUrl,
+          inferenceApi,
+        },
+        env,
+      );
 
   const inferenceCompat = coerceCompatDict(
     decodeJsonEnv(env, "NEMOCLAW_INFERENCE_COMPAT_B64", "e30="),
@@ -870,8 +886,12 @@ export function buildConfig(env: Env = process.env): JsonObject {
     // request schema, so keep its progressive route on the compact structured
     // search/describe/call surface even for models whose hosted route still
     // needs the legacy direct-tool compatibility override.
+    //
+    // A runtime-attached provider keeps Tool Search off, the value the
+    // standard image's default Nemotron setup produced before #33, until a
+    // live trajectory shows the attached models need another mode.
     toolSearch:
-      toolDisclosure === "direct"
+      toolDisclosure === "direct" || runtimeProviderAttachment
         ? false
         : upstreamProvider === "llama-cpp-local"
           ? structuredToolSearch
@@ -968,15 +988,17 @@ export function buildConfig(env: Env = process.env): JsonObject {
       maxTokens,
     });
   }
-  const providers = {
-    [providerKey]: {
-      baseUrl: inferenceBaseUrl,
-      apiKey: "unused",
-      api: inferenceApi,
-      timeoutSeconds: agentTimeout,
-      models: providerModels,
-    },
-  };
+  const providers: JsonObject = runtimeProviderAttachment
+    ? {}
+    : {
+        [providerKey]: {
+          baseUrl: inferenceBaseUrl,
+          apiKey: "unused",
+          api: inferenceApi,
+          timeoutSeconds: agentTimeout,
+          models: providerModels,
+        },
+      };
 
   const pluginEntries: JsonObject = {
     bonjour: { enabled: false },
@@ -1013,7 +1035,7 @@ export function buildConfig(env: Env = process.env): JsonObject {
   }
 
   const agentDefaults: JsonObject = {
-    model: { primary: primaryModelRef },
+    ...(runtimeProviderAttachment ? {} : { model: { primary: primaryModelRef } }),
     timeoutSeconds: agentTimeout,
     ...(agentHeartbeat ? { heartbeat: { every: agentHeartbeat, isolatedSession: true } } : {}),
     skipBootstrap: true,
@@ -1028,14 +1050,18 @@ export function buildConfig(env: Env = process.env): JsonObject {
   // reserve against the selected model's context budget, preserving at least
   // half the window (up to 8k tokens) for prompts. Do not emit the old Local
   // Ollama override: the pinned runtime owns the same small-context safeguard.
-  const managedInferenceCompaction = buildManagedInferenceSafeguardCompaction(
-    providerKey,
-    upstreamProvider,
-    inferenceBaseUrl,
-    env.NEMOCLAW_SERVING_PRESET,
-    contextWindow,
-    maxTokens,
-  );
+  // A runtime-attached provider keeps the standard safeguard compaction that
+  // the managed route used before #33.
+  const managedInferenceCompaction = runtimeProviderAttachment
+    ? structuredClone(MANAGED_INFERENCE_SAFEGUARD_COMPACTION)
+    : buildManagedInferenceSafeguardCompaction(
+        providerKey,
+        upstreamProvider,
+        inferenceBaseUrl,
+        env.NEMOCLAW_SERVING_PRESET,
+        contextWindow,
+        maxTokens,
+      );
   if (managedInferenceCompaction) {
     agentDefaults.compaction = managedInferenceCompaction;
   }

@@ -1247,8 +1247,15 @@ PYOVERRIDE
 # Runs after apply_model_override so explicit NEMOCLAW_MODEL_OVERRIDE
 # values still win. No-op when already in sync.
 # Ref: https://github.com/NVIDIA/NemoClaw/issues/3175
+#
+# OpenShell 0.1.x (NEMOCLAW_OPENSHELL_LINE=0.1) has no gateway inference
+# route to probe: the platform attaches a provider and owns the provider and
+# default model in openclaw.json, so this reconciliation must not rewrite
+# them (derekhsu/NemoClaw#33).
 
 reconcile_agent_model_with_provider() {
+  [ "${NEMOCLAW_OPENSHELL_LINE:-0.0}" != "0.1" ] || return 0
+
   # apply_model_override already won; reconciling against the gateway would
   # overwrite the user's explicit choice with an inference/-prefixed variant.
   [ -z "${NEMOCLAW_MODEL_OVERRIDE:-}" ] || return 0

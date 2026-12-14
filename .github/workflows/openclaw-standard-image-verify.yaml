@@ -23,6 +23,8 @@ on:
       - scripts/security/**
       - scripts/check-brew-nested-landlock.sh
       - scripts/lib/landlock-no-root-readdir.pl
+      - scripts/generate-openclaw-config.mts
+      - scripts/nemoclaw-start.sh
       - ci/trivy-standard-image-exceptions.json
   workflow_dispatch:
 
@@ -93,10 +95,38 @@ jobs:
           context: .
           file: Dockerfile
           platforms: linux/${{ matrix.arch }}
+          # Only the OpenShell 0.1.x line is maintained (#24), so this
+          # workflow verifies the 0.1.x build; it no longer builds 0.0.x.
           build-args: |
             BASE_IMAGE=${{ env.BASE_IMAGE }}
+            NEMOCLAW_OPENSHELL_LINE=0.1
           tags: ${{ env.STANDARD_IMAGE }}
           load: true
+
+      # A 0.1.x image ships no inference provider, API key, or default model;
+      # the platform writes them after it attaches a provider (#33).
+      - name: Check the OpenShell 0.1.x openclaw.json
+        run: |
+          set -euo pipefail
+          docker run --rm --user root --entrypoint cat "$STANDARD_IMAGE" \
+            /sandbox/.openclaw/openclaw.json >"$OUT/openclaw.json"
+          python3 - "$OUT/openclaw.json" <<'PY'
+          import json, sys
+          config = json.load(open(sys.argv[1]))
+          defaults = config["agents"]["defaults"]
+          checks = {
+              "models.providers is empty": config["models"]["providers"] == {},
+              "no default model": "model" not in defaults,
+              "Tool Search is off": config["tools"]["toolSearch"] is False,
+              "safeguard compaction": defaults["compaction"]["mode"] == "safeguard"
+              and defaults["compaction"]["timeoutSeconds"] == 120,
+              "managed proxy is off": config["proxy"]["enabled"] is False,
+              "no placeholder API key": '"unused"' not in json.dumps(config),
+          }
+          for name, ok in checks.items():
+              print(("PASS " if ok else "FAIL ") + name)
+          sys.exit(0 if all(checks.values()) else 1)
+          PY
 
       - name: Scan with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0

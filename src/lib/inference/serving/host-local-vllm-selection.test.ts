@@ -17,10 +17,21 @@ import type {
 
 const mocks = vi.hoisted(() => ({
   resolveManagedInferenceServing: vi.fn<() => ManagedInferenceResolution>(),
+  hostReadinessReport: { fixture: "host-readiness-report" },
 }));
 
 vi.mock("./resolver.js", () => ({
   resolveManagedInferenceServing: mocks.resolveManagedInferenceServing,
+}));
+
+// The resolver is mocked, so the real host probe (docker info, GPU and
+// command checks) and git build identity only add subprocess time (#124).
+vi.mock("../../readiness/host.js", () => ({
+  createHostReadinessReport: () => mocks.hostReadinessReport,
+}));
+
+vi.mock("../../core/version.js", () => ({
+  getBuildIdentity: () => ({ nemoclawVersion: "0.0.0-test", sourceRevision: "test" }),
 }));
 
 function hostLocalSelection(): ResolvedHostLocalInferenceSelection {
@@ -82,6 +93,7 @@ describe("host-local vLLM selection", () => {
     expect(mocks.resolveManagedInferenceServing).toHaveBeenCalledOnce();
     expect(mocks.resolveManagedInferenceServing).toHaveBeenCalledWith(
       expect.objectContaining({
+        readinessReports: [expect.objectContaining({ report: mocks.hostReadinessReport })],
         topologyQualifications: [],
         intent: { preset: selection.preset.metadata.id },
       }),

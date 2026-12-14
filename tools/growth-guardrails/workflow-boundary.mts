@@ -3,10 +3,14 @@
 //
 // Trust-boundary assertions for the codebase growth guardrails workflow.
 //
-// The workflow runs under pull_request_target, so it executes in the base-repo
-// context with a token. It must therefore stay data-only with respect to the
-// pull request: inspect PR metadata and blob text, but never check out or
-// execute pull-request-controlled code. This module parses the workflow and
+// GitHub blocks pull_request_target in public repositories by default, so the
+// workflow runs under pull_request with a read-only token and no secrets. It
+// must still stay data-only with respect to the pull request: inspect PR
+// metadata and blob text, run the guardrail tools from the base commit, and
+// never check out or execute pull-request-controlled code. Under pull_request
+// the workflow file itself comes from the PR merge commit, so these checks
+// catch accidental drift; they cannot stop a PR that edits the workflow and
+// this module together. This module parses the workflow and
 // returns a violation string for every broken invariant (empty array = OK), so
 // a regression that weakens the boundary fails a unit test rather than shipping.
 
@@ -32,7 +36,7 @@ const HEAD_REF_MARKERS = [
 
 const TRUSTED_JOB_ID = "codebase-growth-guardrails";
 const APPROVED_WORKFLOW_ENVELOPE_SHA256 =
-  "d3dcbf1a277f7d41fa3ff0357935027be900d866c5b808bb9b31e851d5719968";
+  "ab31b346a310a85ffa261a84399b3e1f997883c4f1c79bbbc84de7c02a82c515";
 const APPROVED_JOB_ENVELOPE_SHA256 =
   "a674580895f5761361f13fc49eecab030694c28a403c98cba38ee24fdfac15f1";
 
@@ -122,15 +126,16 @@ export function validateGrowthGuardrailsWorkflowBoundary(workflowPath: string): 
   const violations: string[] = [];
   const wf = YAML.parse(readFileSync(workflowPath, "utf8")) as WorkflowDoc;
 
-  // 1. Trigger must be pull_request_target (base context) and never the
-  //    untrusted pull_request head context.
+  // 1. Trigger must be pull_request and never pull_request_target, which
+  //    GitHub blocks by default in public repositories and which exposes
+  //    repository secrets to the job.
   const on = wf.on ?? {};
-  if (!("pull_request_target" in on)) {
-    violations.push("workflow must trigger on pull_request_target");
+  if (!("pull_request" in on)) {
+    violations.push("workflow must trigger on pull_request");
   }
-  if ("pull_request" in on) {
+  if ("pull_request_target" in on) {
     violations.push(
-      "workflow must not trigger on pull_request (runs untrusted head code with a token)",
+      "workflow must not trigger on pull_request_target (GitHub blocks it by default in public repositories, and it exposes repository secrets to the job)",
     );
   }
 

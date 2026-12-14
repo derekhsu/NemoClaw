@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Trusted policy evaluator: a changed test file may not add `if` statements to
-// its body. Runs from the base checkout under pull_request_target and reads PR
-// blobs as DATA only — blob text is PARSED with the TypeScript AST, never
+// its body. Runs from the base checkout in the pull_request guardrail workflow and
+// reads PR blobs as DATA only — blob text is PARSED with the TypeScript AST, never
 // executed.
 //
 // The `if`-statement count reuses scanTextForTestConditionals from the local

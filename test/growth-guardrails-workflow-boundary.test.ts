@@ -32,12 +32,12 @@ describe("growth-guardrails workflow trust boundary", () => {
     expect(validateGrowthGuardrailsWorkflowBoundary(WORKFLOW_PATH)).toEqual([]);
   });
 
-  // source-shape-contract: security -- The pull_request_target guardrail must bind the exact trusted execution shape and reject unsafe trigger, permission, checkout, install, action, and shell mutations
+  // source-shape-contract: security -- The pull_request guardrail workflow must bind the exact trusted execution shape and reject unsafe trigger, permission, checkout, install, action, and shell mutations
   it.each([
     [
-      "an untrusted pull_request trigger",
-      (s: string) => s.replace("  pull_request_target:", "  pull_request:"),
-      /must not trigger on pull_request/,
+      "a privileged pull_request_target trigger",
+      (s: string) => s.replace("  pull_request:", "  pull_request_target:"),
+      /must not trigger on pull_request_target/,
     ],
     [
       "a write permission scope",

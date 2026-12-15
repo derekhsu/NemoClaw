@@ -12,8 +12,8 @@ export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --no-zygote --disable-gpu"
 # Chromium keeps its crash database under the default user data directory,
 # $HOME/.config/chromium, even when --user-data-dir is given. The API profile's
 # HOME is read-only under its Landlock launcher, so Chromium's crash handler
-# gets no database and Chromium exits (#82). When HOME cannot take a new
-# directory, point CHROME_CONFIG_HOME at a new private directory instead.
+# gets no database and Chromium exits (#82). When Chromium cannot create a
+# directory in HOME, point CHROME_CONFIG_HOME at a new mode-0700 directory.
 # - Probe with mktemp -d and remove the probe: under Landlock, [ -w ] reports
 #   a read-only HOME as writable.
 # - A new mktemp -d directory (mode 0700) per start, never a fixed path that

@@ -22,7 +22,8 @@
 #   enables the browser tools for the API profile. The standard image's
 #   launcher does not grant it. The API profile's HOME is read-only, so the
 #   same flags file points Chromium's configuration directory at a new
-#   private directory under TMPDIR when HOME cannot take one.
+#   mode-0700 directory under TMPDIR when Chromium cannot create a directory
+#   in HOME.
 #
 # The final image keeps the base image's user, entrypoint, command, working
 # directory, environment, healthcheck, and controlled package versions. It
@@ -232,8 +233,9 @@ RUN set -eu; \
     # zygote, so Chromium needs --no-sandbox and --no-zygote there (#27). The
     # OpenShell sandbox (seccomp, Landlock, network policy) still isolates the
     # browser. Hermes adds --no-sandbox itself only under root or Docker.
-    # The same file points Chromium at a new private directory when HOME
-    # cannot take one, as for the API profile (#82); see chromium-openshell.sh.
+    # The same file points Chromium at a new mode-0700 directory when Chromium
+    # cannot create a directory in HOME, as for the API profile (#82); see
+    # chromium-openshell.sh.
     test -x /usr/lib/chromium/chromium; \
     install -o root -g root -m 0644 /tmp/nemoclaw-tools/chromium-openshell.sh \
         /etc/chromium.d/nemoclaw-openshell; \

@@ -263,7 +263,7 @@
     },
     {
       "file": "test/hermes-01x-chromium-openshell.test.ts",
-      "test": "is installed root-owned and read-only only in the tools image",
+      "test": "is installed root-owned with mode 0644 only in the tools image",
       "category": "security"
     },
     {

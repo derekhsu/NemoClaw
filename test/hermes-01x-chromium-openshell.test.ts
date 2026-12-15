@@ -15,7 +15,7 @@ const AGENT = path.resolve(import.meta.dirname, "../agents/hermes-01x");
 // Chromium keeps its crash database under $HOME/.config/chromium even with
 // --user-data-dir. The API profile's HOME is read-only, so Chromium exited
 // when a sandbox administrator enabled the browser tools for the API profile.
-// The flags file points CHROME_CONFIG_HOME at a new private directory instead.
+// The flags file points CHROME_CONFIG_HOME at a new mode-0700 directory instead.
 // The harness sources the file the way the Debian /usr/bin/chromium wrapper
 // does, but under `set -eu`.
 describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
@@ -95,7 +95,7 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect(out.leaked).toEqual([]);
     });
 
-    it("changes nothing when HOME or its .config can take a new directory", () => {
+    it("sets no config directory when Chromium can create a directory in HOME or its .config", () => {
       const home = mkdir("home");
       expect(source({ HOME: home, TMPDIR: mkdir("tmp") }).configHome).toBe("");
       expect(fs.readdirSync(home)).toEqual([]);
@@ -159,7 +159,7 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect(fs.readdirSync(tmp)).toEqual([]);
     });
 
-    it("does not follow a symbolic link planted in TMPDIR", () => {
+    it("ignores a symbolic link planted at a fixed name in TMPDIR", () => {
       const tmp = mkdir("tmp");
       const home = mkdir("home", 0o500);
       const target = mkdir("victim");
@@ -169,8 +169,8 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect(fs.readdirSync(target)).toEqual([]);
     });
 
-    // source-shape-contract: security -- The flags file runs in every Chromium start, so only the tools image may install it, and only root-owned and read-only
-    it("is installed root-owned and read-only only in the tools image", () => {
+    // source-shape-contract: security -- The flags file runs in every Chromium start, so only the tools image may install it, and only root-owned with mode 0644
+    it("is installed root-owned with mode 0644 only in the tools image", () => {
       const tools = fs.readFileSync(path.join(AGENT, "Dockerfile.tools"), "utf8");
       expect(tools).toContain("agents/hermes-01x/chromium-openshell.sh");
       expect(tools).toContain(

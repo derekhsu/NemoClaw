@@ -53,7 +53,10 @@ model.
   others, such as `browser`; the API side cannot change its own config.
   `Dockerfile.tools` runs `patch-tools-api-landlock.py` so the API launcher
   can read `/etc/chromium.d` (#82); the standard image's launcher is
-  unchanged. See `docs/modification/2026-11-17-hermes-tools-image.md`.
+  unchanged. The API profile's HOME is read-only, so
+  `/etc/chromium.d/nemoclaw-openshell` (from `chromium-openshell.sh`) sets
+  `CHROME_CONFIG_HOME` to a new mode-0700 directory under TMPDIR when
+  Chromium cannot create a directory in HOME. See `docs/modification/2026-11-17-hermes-tools-image.md`.
 - There is no `manifest.yaml` here on purpose: the NemoClaw CLI discovers
   agents from `agents/*/manifest.yaml`, and the CLI's Hermes agent remains
   `agents/hermes/`. This image is consumed by ClawShell only.

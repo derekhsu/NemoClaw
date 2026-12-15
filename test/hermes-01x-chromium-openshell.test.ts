@@ -67,7 +67,6 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       const value = (key: string) =>
         result.stdout.match(new RegExp(`^${key}=(.*)$`, "m"))?.[1] ?? "";
       const configHome = value("chrome_config_home");
-      if (configHome && !configHome.startsWith(dir)) outsideTmp.push(configHome);
       return {
         file: value("file"),
         flags: value("flags"),
@@ -142,6 +141,8 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 
       fs.chmodSync(homeCache, 0o500);
       const last = source({ HOME: home, TMPDIR: readOnlyTmp });
+      // The last fallback creates a directory in the host's /tmp; afterEach removes it.
+      outsideTmp.push(last.configHome);
       expect(path.dirname(last.configHome)).toBe("/tmp");
       expect(fs.lstatSync(last.configHome).isDirectory()).toBe(true);
       expect(fs.lstatSync(last.configHome).mode & 0o777).toBe(0o700);

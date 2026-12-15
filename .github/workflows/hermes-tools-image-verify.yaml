@@ -17,6 +17,7 @@ on:
       - agents/hermes-01x/Dockerfile.tools
       - agents/hermes-01x/check-tools-start.sh
       - agents/hermes-01x/patch-tools-api-landlock.py
+      - agents/hermes-01x/chromium-openshell.sh
       - tools/openclaw-tools-image/**
       - scripts/hermes-tools-image-release.sh
       - .github/workflows/hermes-tools-image-verify.yaml

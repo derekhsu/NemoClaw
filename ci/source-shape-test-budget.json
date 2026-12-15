@@ -262,6 +262,11 @@
       "category": "security"
     },
     {
+      "file": "test/hermes-01x-chromium-openshell.test.ts",
+      "test": "is installed root-owned and read-only only in the tools image",
+      "category": "security"
+    },
+    {
       "file": "test/hermes-final-image-layout.test.ts",
       "test": "keeps security entrypoint hashes synchronized with the copied files",
       "category": "security"

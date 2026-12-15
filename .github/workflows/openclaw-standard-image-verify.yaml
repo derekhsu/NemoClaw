@@ -128,6 +128,18 @@ jobs:
           sys.exit(0 if all(checks.values()) else 1)
           PY
 
+      # The Dockerfile validates openclaw.json only when NEMOCLAW_MANAGED_IMAGE_CAPABILITY_UNION=1,
+      # and a later RUN rewrites the gateway token and proxy entries. Validate the
+      # openclaw.json in the built image with the image's OpenClaw CLI (#33).
+      - name: Validate the final openclaw.json with the image's OpenClaw
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint openclaw -e HOME=/sandbox "$STANDARD_IMAGE" \
+            config validate --json >"$OUT/openclaw-config-validate.json"
+          cat "$OUT/openclaw-config-validate.json"
+          python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1])).get("valid") is True else 1)' \
+            "$OUT/openclaw-config-validate.json"
+
       - name: Scan with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

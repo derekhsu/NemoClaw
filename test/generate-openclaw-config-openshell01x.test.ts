@@ -33,6 +33,20 @@ function imageDefaultEnv(overrides: Record<string, string> = {}): Record<string,
   };
 }
 
+function extraAgent(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: "research",
+    workspace: "/sandbox/.openclaw/workspace-research",
+    agentDir: "/sandbox/.openclaw/agents/research",
+    tools: { profile: "minimal", allow: ["read"], deny: ["exec"] },
+    ...overrides,
+  };
+}
+
+function extraAgentsB64(payload: unknown): string {
+  return Buffer.from(JSON.stringify(payload)).toString("base64");
+}
+
 describe("OpenClaw config for OpenShell 0.1.x provider attachment (#33)", () => {
   it("keeps the inference.local provider and default model on the 0.0.x line", () => {
     const config = buildConfig(imageDefaultEnv());
@@ -86,6 +100,37 @@ describe("OpenClaw config for OpenShell 0.1.x provider attachment (#33)", () => 
       );
       expect(config.tools.toolSearch).toBe(false);
       expect(config.tools.toolSearch).not.toEqual(STRUCTURED_TOOL_SEARCH);
+    }
+  });
+
+  it("builds extra agents without a model on the 0.1.x line", () => {
+    const config = buildConfig(
+      imageDefaultEnv({
+        NEMOCLAW_OPENSHELL_LINE: "0.1",
+        NEMOCLAW_EXTRA_AGENTS_JSON_B64: extraAgentsB64({ agents: [extraAgent()] }),
+      }),
+    );
+
+    expect(config.agents.entries.research).toBeDefined();
+    expect(config.agents.entries.research).not.toHaveProperty("model");
+    expect(config.models.providers).toEqual({});
+  });
+
+  it("rejects explicit extra agent and subagent models on the 0.1.x line", () => {
+    const payloads = [
+      { agents: [extraAgent({ model: "inference/research-model" })] },
+      { agents: [extraAgent({ subagents: { model: "inference/worker-model" } })] },
+      { agents: [extraAgent()], main: { subagents: { model: "inference/worker-model" } } },
+    ];
+    for (const payload of payloads) {
+      expect(() =>
+        buildConfig(
+          imageDefaultEnv({
+            NEMOCLAW_OPENSHELL_LINE: "0.1",
+            NEMOCLAW_EXTRA_AGENTS_JSON_B64: extraAgentsB64(payload),
+          }),
+        ),
+      ).toThrow(/NEMOCLAW_OPENSHELL_LINE=0\.1 images ship no inference provider/);
     }
   });
 

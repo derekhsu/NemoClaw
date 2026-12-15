@@ -26,6 +26,11 @@ on:
       - scripts/generate-openclaw-config.mts
       - scripts/nemoclaw-start.sh
       - ci/trivy-standard-image-exceptions.json
+      - agents/openclaw/openclaw-runtime/package.json
+      - agents/openclaw/openclaw-runtime/package-lock.json
+      - agents/openclaw/mcporter-runtime/package.json
+      - agents/openclaw/mcporter-runtime/package-lock.json
+      - nemoclaw/package-lock.json
   workflow_dispatch:
 
 permissions:

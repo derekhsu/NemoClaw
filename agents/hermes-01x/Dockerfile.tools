@@ -17,6 +17,13 @@
 #   Hermes default for named profiles set browser.backend "off", and
 #   /etc/chromium.d/nemoclaw-openshell adds the Chromium flags that an
 #   OpenShell sandbox requires.
+# - The API profile's Landlock launcher may also read /etc/chromium.d (#82),
+#   so the Chromium wrapper can read its flags when a sandbox administrator
+#   enables the browser tools for the API profile. The standard image's
+#   launcher does not grant it. The API profile's HOME is read-only, so the
+#   same flags file points Chromium's configuration directory at a new
+#   mode-0700 directory under TMPDIR when Chromium cannot create a directory
+#   in HOME.
 #
 # The final image keeps the base image's user, entrypoint, command, working
 # directory, environment, healthcheck, and controlled package versions. It
@@ -111,6 +118,7 @@ COPY --from=perl-modules /out/libtext-charwidth-perl.deb /tmp/nemoclaw-tools/
 COPY tools/openclaw-tools-image/apt-packages.txt tools/openclaw-tools-image/apt-packages-browser.txt \
     tools/openclaw-tools-image/python/requirements.lock \
     agents/hermes-01x/configure-tools-browser.py agents/hermes-01x/image-build-probes.py \
+    agents/hermes-01x/patch-tools-api-landlock.py agents/hermes-01x/chromium-openshell.sh \
     /tmp/nemoclaw-tools/
 COPY --from=yq-build --chmod=0755 /out/yq /usr/local/bin/yq
 COPY tools/openclaw-tools-image/node/package.json tools/openclaw-tools-image/node/package-lock.json \
@@ -225,12 +233,26 @@ RUN set -eu; \
     # zygote, so Chromium needs --no-sandbox and --no-zygote there (#27). The
     # OpenShell sandbox (seccomp, Landlock, network policy) still isolates the
     # browser. Hermes adds --no-sandbox itself only under root or Docker.
+    # The same file points Chromium at a new mode-0700 directory when Chromium
+    # cannot create a directory in HOME, as for the API profile (#82); see
+    # chromium-openshell.sh.
     test -x /usr/lib/chromium/chromium; \
-    printf '%s\n' \
-        '# OpenShell sandbox flags; see agents/hermes-01x/Dockerfile.tools (#74).' \
-        'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --no-zygote --disable-gpu"' \
-        >/etc/chromium.d/nemoclaw-openshell; \
-    chmod 0644 /etc/chromium.d/nemoclaw-openshell; \
+    install -o root -g root -m 0644 /tmp/nemoclaw-tools/chromium-openshell.sh \
+        /etc/chromium.d/nemoclaw-openshell; \
+    sh -n /etc/chromium.d/nemoclaw-openshell; \
+    test "$(stat -c '%U:%G %a' /etc/chromium.d/nemoclaw-openshell)" = "root:root 644"; \
+    # The API profile runs under hermes-api-landlock-exec.py, which grants /etc
+    # entry by entry. Add /etc/chromium.d, or the wrapper above exits with
+    # code 2 before it runs Chromium when a sandbox administrator enables the
+    # browser tools for the API profile (#82). The script accepts
+    # only the BASE_IMAGE launcher's SHA-256 and checks the result's SHA-256.
+    launcher=/usr/local/lib/nemoclaw/hermes-api-landlock-exec.py; \
+    test "$(stat -c '%U:%G %a' "$launcher")" = "root:root 444"; \
+    /usr/bin/python3 -I /tmp/nemoclaw-tools/patch-tools-api-landlock.py "$launcher"; \
+    chown root:root "$launcher"; \
+    chmod 0444 "$launcher"; \
+    test "$(stat -c '%U:%G %a' "$launcher")" = "root:root 444"; \
+    grep -Fqx '    "/etc/chromium.d",' "$launcher"; \
     # Hermes' ensure_hermes_home() chmods HERMES_HOME and cron/ to 0700 unless
     # it detects a container, and a build step does not match its markers.
     # The root Hermes process that reads /sandbox/.hermes therefore sets

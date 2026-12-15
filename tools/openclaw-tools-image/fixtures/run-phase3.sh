@@ -149,6 +149,30 @@ agent_browser() {
   [ "$rc" -eq 0 ] && [ "$procs" -gt 0 ] && grep -q 'agent-browser fixture' <<<"$out"
 }
 
+# The Hermes API profile runs Chromium with a HOME it cannot write (#82).
+# Chromium keeps its crash database under $HOME/.config/chromium even with
+# --user-data-dir, and headless Chromium without --user-data-dir creates its
+# profile there too. /etc/chromium.d/nemoclaw-openshell must point Chromium at
+# a new private directory under TMPDIR in both cases.
+chromium_readonly_home() {
+  local home=$WORK/readonly-home tmp=$WORK/readonly-home-tmp out
+  mkdir -p "$home" "$tmp"
+  chmod 0500 "$home"
+  printf '<!doctype html><title>readonly</title><h1>read-only home fixture</h1>\n' >readonly-home.html
+  out=$(env -u CHROME_CONFIG_HOME -u XDG_CONFIG_HOME HOME="$home" TMPDIR="$tmp" \
+    timeout 60 chromium --headless=new --dump-dom "file://$WORK/readonly-home.html")
+  grep -q 'read-only home fixture' <<<"$out"
+  out=$(env -u CHROME_CONFIG_HOME -u XDG_CONFIG_HOME HOME="$home" TMPDIR="$tmp" \
+    timeout 60 chromium --headless=new --user-data-dir="$WORK/readonly-home-profile" \
+    --dump-dom "file://$WORK/readonly-home.html")
+  grep -q 'read-only home fixture' <<<"$out"
+  test ! -e "$home/.config"
+  # One new mode-0700 directory per start.
+  find "$tmp" -mindepth 1 -maxdepth 1 -printf '%f %m\n'
+  [ "$(find "$tmp" -mindepth 1 -maxdepth 1 -type d -name 'chromium-config.*' -perm 0700 | wc -l)" -eq 2 ]
+  [ "$(find "$tmp" -mindepth 1 -maxdepth 1 | wc -l)" -eq 2 ]
+}
+
 # A named profile has no config.yaml. It must still get the built-in browser
 # tools, not the Browser Use CLI, and opening a page must not run uvx (#83). A
 # uvx that records its calls comes first on PATH.
@@ -199,6 +223,7 @@ check frontend_offline frontend_offline
 check p5js p5js
 if [ "$AGENT" = hermes ]; then
   check agent_browser agent_browser
+  check chromium_readonly_home chromium_readonly_home
   check hermes_profile_browser hermes_profile_browser
 fi
 

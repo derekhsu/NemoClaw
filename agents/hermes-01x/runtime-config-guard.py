@@ -5220,6 +5220,14 @@ HERMES_API_STATE_FILE = "/run/nemoclaw/hermes-api-restart-seal.json"
 HERMES_API_INTERNAL_PORT = 18699
 HERMES_API_OWNER_UID = 0
 HERMES_API_OWNER_GID = 0
+# The policy bytes below are sealed into OpenShell 0.0.x api profiles, so they
+# stay unchanged: any byte change breaks the digest check of existing profiles.
+# "deny" lists tools that are off by default, not tools that code refuses.
+# Hermes enables exactly the api profile's platform_toolsets.api_server, and a
+# sandbox administrator may add any tool there; the api side cannot change its
+# own config. On 0.0.x, register-api-uploader resets that list to file,
+# skills and the uploader. OpenShell 0.1.x api profiles (hermes-api-profile.py)
+# have no policy file at all (derekhsu/NemoClaw#82).
 HERMES_API_POLICY_VERSION = "clawshell-api-minimal-v1"
 HERMES_API_POLICY_BYTES = (
     json.dumps(

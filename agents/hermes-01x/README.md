@@ -46,7 +46,17 @@ model.
   every managed section matches the managed policy
   (`/usr/local/share/nemoclaw/hermes-managed-policy.json`). `tools.2` changed
   only `config.yaml`, so the Dashboard got no model (#79). From `tools.3`,
-  the policy also sets and manages `browser.backend`. See `docs/modification/2026-11-17-hermes-tools-image.md`.
+  the policy also sets and manages `browser.backend`. Hermes enables only the
+  tools in the API profile's `platform_toolsets.api_server`: `file` and
+  `skills` by default, plus `mcp-sandbox-file-uploader` after ClawShell
+  registers the uploader. A sandbox administrator may add
+  others, such as `browser`; the API side cannot change its own config.
+  `Dockerfile.tools` runs `patch-tools-api-landlock.py` so the API launcher
+  can read `/etc/chromium.d` (#82); the standard image's launcher is
+  unchanged. The API profile's HOME is read-only, so
+  `/etc/chromium.d/nemoclaw-openshell` (from `chromium-openshell.sh`) sets
+  `CHROME_CONFIG_HOME` to a new mode-0700 directory under TMPDIR when
+  Chromium cannot create a directory in HOME. See `docs/modification/2026-11-17-hermes-tools-image.md`.
 - There is no `manifest.yaml` here on purpose: the NemoClaw CLI discovers
   agents from `agents/*/manifest.yaml`, and the CLI's Hermes agent remains
   `agents/hermes/`. This image is consumed by ClawShell only.

@@ -398,6 +398,12 @@ print(json.dumps({"rules": rules, "state": launcher.STATE_TREE, "ro": launcher.R
     expect(writable.filter((p) => p !== "/dev/null" && !p.startsWith(`${home}/`))).toEqual([]);
   });
 
+  it("does not grant /etc/chromium.d in the standard image's launcher (#82)", () => {
+    const result = launcher(`print(json.dumps(launcher.ETC_READ_ONLY))`);
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).not.toContain("/etc/chromium.d");
+  });
+
   it("passes only allowlisted environment variables plus fixed values", () => {
     const result = launcher(
       `print(json.dumps(launcher._sanitized_env("/h", ["EXTRA_OK", "NEMOCLAW_HERMES_PIN_AGENT_HOME"])))`,
@@ -1233,6 +1239,119 @@ describe("patch-agent-home-state-symlink.py", () => {
     );
     expect(changed.result.status).not.toBe(0);
     expect(changed.result.stderr).toContain("source shape changed");
+  });
+});
+
+// ── patch-tools-api-landlock.py (#82) ───────────────────────────────────
+// The Debian Chromium wrapper reads /etc/chromium.d, which the API profile's
+// Landlock launcher did not grant, so the browser tools failed when a sandbox
+// administrator enabled them for the API profile. Only the tools image adds it.
+describe.skipIf(process.platform === "win32")("patch-tools-api-landlock.py (#82)", () => {
+  const PATCHER = path.join(AGENT, "patch-tools-api-landlock.py");
+  const TOOLS_DOCKERFILE = path.join(AGENT, "Dockerfile.tools");
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "api-landlock-patch-"));
+  });
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  function patchCopy(source: string, name = "hermes-api-landlock-exec.py") {
+    const target = path.join(dir, name);
+    fs.writeFileSync(target, source);
+    fs.chmodSync(target, 0o444);
+    const result = spawnSync("python3", ["-I", PATCHER, target], { encoding: "utf8" });
+    return { result, target };
+  }
+
+  function pinned(name: string): string {
+    const match = fs
+      .readFileSync(PATCHER, "utf8")
+      .match(new RegExp(`^${name} = "([0-9a-f]{64})"$`, "m"));
+    expect(match, `${name} must be pinned`).not.toBeNull();
+    return match![1];
+  }
+
+  it("pins the SHA-256 of the launcher the standard image copies", () => {
+    expect(pinned("BASE_SHA256")).toBe(sha256(LAUNCHER));
+  });
+
+  it("adds only a read-only /etc/chromium.d grant and keeps the file mode", () => {
+    const { result, target } = patchCopy(fs.readFileSync(LAUNCHER, "utf8"));
+    expect(result.status, result.stderr).toBe(0);
+    expect(sha256(target)).toBe(pinned("PATCHED_SHA256"));
+    expect(fs.statSync(target).mode & 0o7777).toBe(0o444);
+    expect(fs.readdirSync(dir)).toEqual(["hermes-api-landlock-exec.py"]);
+
+    const before = fs.readFileSync(LAUNCHER, "utf8").split("\n");
+    const after = fs.readFileSync(target, "utf8").split("\n");
+    expect(after.filter((line) => !before.includes(line))).toEqual([
+      "    # Hermes tools image (#82): Chromium's OpenShell flags.",
+      '    "/etc/chromium.d",',
+    ]);
+
+    const rules = spawnSync(
+      "python3",
+      [
+        "-c",
+        `
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("fx_launcher", sys.argv[1])
+launcher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(launcher)
+rules = []
+launcher._add_path_rule = lambda sys_add, ruleset, path, access, required: rules.append((path, access))
+devnull = os.open(os.devnull, os.O_RDONLY)
+launcher._libc.syscall = lambda nr, *args: launcher.REQUIRED_ABI if args and args[0] is None else (devnull if nr == launcher.SYS_LANDLOCK["x86_64"][0] else 0)
+launcher._libc.prctl = lambda *args: 0
+launcher._apply_landlock("x86_64", "/sandbox/.hermes-api/profiles/api")
+print(json.dumps({"rules": rules, "ro": launcher.READ_ONLY}))
+`,
+        target,
+      ],
+      { encoding: "utf8", timeout: 20000 },
+    );
+    expect(rules.status, rules.stderr).toBe(0);
+    const out = JSON.parse(rules.stdout) as { rules: [string, number][]; ro: number };
+    const access = new Map(out.rules);
+    expect(access.get("/etc/chromium.d")).toBe(out.ro);
+    for (const forbidden of ["/etc", "/etc/nemoclaw", "/sandbox/.hermes"]) {
+      expect(access.has(forbidden), forbidden).toBe(false);
+    }
+  });
+
+  it("fails and leaves the file unchanged when the launcher is not the pinned one", () => {
+    const changed = `${fs.readFileSync(LAUNCHER, "utf8")}# changed\n`;
+    const { result, target } = patchCopy(changed);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("differs from the BASE_IMAGE launcher");
+    expect(fs.readFileSync(target, "utf8")).toBe(changed);
+    expect(fs.readdirSync(dir)).toEqual(["hermes-api-landlock-exec.py"]);
+
+    const { target: patchedTarget } = patchCopy(fs.readFileSync(LAUNCHER, "utf8"), "patched.py");
+    const once = fs.readFileSync(patchedTarget, "utf8");
+    const again = spawnSync("python3", ["-I", PATCHER, patchedTarget], { encoding: "utf8" });
+    expect(again.status).not.toBe(0);
+    expect(fs.readFileSync(patchedTarget, "utf8")).toBe(once);
+  });
+
+  // source-shape-contract: security -- Only the tools image widens the API Landlock domain, and the build fails unless the patched launcher stays root-owned and read-only
+  it("runs only in Dockerfile.tools, on the launcher the API runtime uses", () => {
+    const tools = fs.readFileSync(TOOLS_DOCKERFILE, "utf8");
+    expect(tools).toContain("agents/hermes-01x/patch-tools-api-landlock.py");
+    expect(tools).toContain("launcher=/usr/local/lib/nemoclaw/hermes-api-landlock-exec.py");
+    const patchAt = tools.indexOf(
+      '/usr/bin/python3 -I /tmp/nemoclaw-tools/patch-tools-api-landlock.py "$launcher"',
+    );
+    expect(patchAt).toBeGreaterThan(0);
+    const modeCheck = `test "$(stat -c '%U:%G %a' "$launcher")" = "root:root 444"`;
+    expect(tools.lastIndexOf(modeCheck, patchAt)).toBeGreaterThan(0);
+    expect(tools.indexOf(modeCheck, patchAt)).toBeGreaterThan(patchAt);
+
+    const standard = fs.readFileSync(path.join(AGENT, "Dockerfile"), "utf8");
+    expect(standard).not.toContain("patch-tools-api-landlock");
+    expect(standard).toContain(
+      "COPY agents/hermes-01x/api-landlock-exec.py /usr/local/lib/nemoclaw/hermes-api-landlock-exec.py",
+    );
   });
 });
 

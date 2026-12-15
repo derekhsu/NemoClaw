@@ -257,6 +257,11 @@
       "category": "security"
     },
     {
+      "file": "test/hermes-01x-image.test.ts",
+      "test": "runs only in Dockerfile.tools, on the launcher the API runtime uses",
+      "category": "security"
+    },
+    {
       "file": "test/hermes-final-image-layout.test.ts",
       "test": "keeps security entrypoint hashes synchronized with the copied files",
       "category": "security"

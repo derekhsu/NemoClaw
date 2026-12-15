@@ -68,6 +68,10 @@ export const vitestWatchTriggerPatterns: VitestWatchTriggerPattern[] = [
     testsToRun: runTests("test/hermes-tools-image-release.test.ts"),
   },
   {
+    pattern: /(?:^|\/)agents\/hermes-01x\/(?:patch-tools-api-landlock\.py|Dockerfile\.tools)$/,
+    testsToRun: runTests("test/hermes-01x-image.test.ts"),
+  },
+  {
     pattern: /(?:^|\/)agents\/hermes-01x\/configure-tools-browser\.py$/,
     testsToRun: runTests("test/hermes-tools-browser-config.test.ts"),
   },

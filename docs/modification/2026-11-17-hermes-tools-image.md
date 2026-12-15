@@ -5,8 +5,8 @@
 
 > **日期**: 2026-11-17
 > **Fork**: `derekhsu/NemoClaw`
-> **Issue**: [#74](https://github.com/derekhsu/NemoClaw/issues/74)、[#79](https://github.com/derekhsu/NemoClaw/issues/79)、[#83](https://github.com/derekhsu/NemoClaw/issues/83)
-> **狀態**: `tools.1` 已發布並在 OpenShell 0.1.7 sandbox 驗收。第二階段(`tools.2` 起)開啟 Hermes browser 工具。`tools.2` 的 Dashboard 拿不到模型設定,`tools.3` 修正(#79)。`tools.4` 沒有發布。讓沒有 `config.yaml` 的具名 profile 也使用內建 browser 工具的修正(#83)收錄在 `openshell01x-hermes-0.21.3-2026.11.25-tools.1`。
+> **Issue**: [#74](https://github.com/derekhsu/NemoClaw/issues/74)、[#79](https://github.com/derekhsu/NemoClaw/issues/79)、[#82](https://github.com/derekhsu/NemoClaw/issues/82)、[#83](https://github.com/derekhsu/NemoClaw/issues/83)
+> **狀態**: `tools.1` 已發布並在 OpenShell 0.1.7 sandbox 驗收。第二階段(`tools.2` 起)開啟 Hermes browser 工具。`tools.2` 的 Dashboard 拿不到模型設定,`tools.3` 修正(#79)。`tools.4` 沒有發布。讓沒有 `config.yaml` 的具名 profile 也使用內建 browser 工具的修正(#83)收錄在 `openshell01x-hermes-0.21.3-2026.11.25-tools.1`。API profile 開啟 browser 所需的 launcher 修改(#82)尚未發布,也尚未實機驗收。
 
 ## 1. 摘要
 
@@ -116,9 +116,30 @@ Hermes Agent v0.21.3 以本機 Chromium 執行時不做私有位址檢查(`tools
 
 沒有規則的網站會得到 `net::ERR_NETWORK_ACCESS_DENIED`。
 
-關閉 Chromium 自己的 sandbox 代表:網頁的 renderer 被攻破時,攻擊者取得的是 sandbox 使用者(uid 998)在這個 sandbox 內的權限。外層仍由 OpenShell 的 seccomp、Landlock、`no_new_privs` 與 network policy 隔離,API profile 也一律拒絕 browser 工具。
+關閉 Chromium 自己的 sandbox 代表:網頁的 renderer 被攻破時,攻擊者取得的是 sandbox 使用者(uid 998)在這個 sandbox 內的權限。外層仍由 OpenShell 的 seccomp、Landlock、`no_new_privs` 與 network policy 隔離。API profile 預設沒有 browser 工具;sandbox 管理者開啟後,API 的 Chromium 也在 API 的 Landlock 範圍內執行(見 3.4 節)。
 
 `tools.1` 沒有這兩項設定:映像有 `uvx`,Hermes 因此走 Browser Use CLI,模型拿到的是 `browser_exec`,第一次使用時要以 `uvx browser-use` 從 PyPI 下載套件;即使改用內建 browser 工具,Chromium 沒有上述參數也無法啟動。需要 browser 工具時請改用 `tools.2` 以後的版本。
+
+### 3.4 API profile 的工具
+
+ClawShell API 對話使用 Hermes 的 API profile(`/p/api`,`HERMES_HOME` 為 `/sandbox/.hermes-api/profiles/api`)。Hermes 只開啟 API profile `config.yaml` 中 `platform_toolsets.api_server` 列出的工具:
+
+- 預設是 `file` 與 `skills`;ClawShell 註冊上傳工具後再加上 `mcp-sandbox-file-uploader`。
+- sandbox 管理者可以透過 ClawShell 在這份清單加入其他工具,例如 `browser`。ClawShell 以 `hermes-api-profile.py write-config` 寫入設定;API runtime 偵測到設定變更後重啟 API gateway,新設定隨之生效。開啟哪些工具由管理者負責。
+- API profile 不能修改自己的設定:API 程序在 Landlock 下執行,`HERMES_HOME` 頂層(包含 `config.yaml` 與 `.env`)只能讀;預設 profile 的 `/sandbox/.hermes` 完全不能讀寫。
+
+舊的 API 工具政策 `clawshell-api-minimal-v1` 把 `terminal`、`browser` 等列在 `deny`。這份清單表示「預設關閉」,沒有程式依它拒絕工具。它只存在 OpenShell 0.0.x 的 API profile:guard 把政策內容與 hash 封存在 profile 中,改動任何位元組都會讓既有 profile 的檢查失敗,所以政策內容與版本不變。OpenShell 0.1.x 的 API profile 沒有這份政策檔。
+
+API 程序的 Landlock(`hermes-api-landlock-exec.py`)逐項開放 `/etc`,原本沒有 `/etc/chromium.d`。管理者替 API 開啟 browser 後,Debian 的 `/usr/bin/chromium` 包裝腳本讀不到 3.3 節的參數,包裝腳本以 exit code 2 結束(`cannot open /etc/chromium.d/*`),Chromium 沒有啟動。tools 映像在建置時以 `patch-tools-api-landlock.py` 修改 launcher(#82):
+
+- 只接受 `BASE_IMAGE` 中 launcher 的 SHA-256,結果也必須符合記錄的 SHA-256;任一不符時建置失敗,檔案不變。
+- 只把 `/etc/chromium.d` 加入唯讀清單,不加其他路徑。
+- 修改後 launcher 仍是 `root:root 0444`,建置步驟會檢查。
+- 標準 Hermes 映像的 launcher 不變。
+
+更新 `BASE_IMAGE` 時,若新 base 的 launcher 不同,維護者必須先確認修改仍適用,再更新 `patch-tools-api-landlock.py` 的 `BASE_SHA256` 與 `PATCHED_SHA256`。
+
+API 的 Chromium 仍受 sandbox 的 network policy 限制,policy 沒有放行的網站會被擋;Hermes 也一律拒絕雲端 metadata 位址(例如 `169.254.169.254`)。Chromium 是否還需要其他路徑(例如 `/etc/fonts`、`/dev/shm`)尚未在 OpenShell sandbox 驗證(見第 6 節)。
 
 ## 4. 驗證
 
@@ -151,14 +172,20 @@ gateway 與 API runtime 由 OpenShell 啟動,要在 OpenShell 0.1.7 sandbox 中�
 - `BASE_IMAGE` 必須是 `docker.io/derekhsu/openshell-hermes` 的 `openshell01x-hermes-*` tag,並以 digest 固定。
 - tag 已存在時拒絕,不覆寫。
 
-更新 base:Hermes 映像發布新版後,把新的 tag 與 index digest 寫進 `Dockerfile.tools` 的 `BASE_IMAGE`,合併後再發布 tools 映像,`n` 從 1 開始。更新 `BASE_IMAGE` 時,維護者必須先確認 `configure-tools-browser.py` 的兩項修改仍適用於新 base 的 `tools/browser_use_cli.py` 與 `hermes_cli/config_defaults.py`,再更新 `Dockerfile.tools` 中這兩個檔案的 hash。hash 不符時建置失敗。
+更新 base:Hermes 映像發布新版後,把新的 tag 與 index digest 寫進 `Dockerfile.tools` 的 `BASE_IMAGE`,合併後再發布 tools 映像,`n` 從 1 開始。更新 `BASE_IMAGE` 時,維護者必須先確認 `configure-tools-browser.py` 的兩項修改仍適用於新 base 的 `tools/browser_use_cli.py` 與 `hermes_cli/config_defaults.py`,再更新 `Dockerfile.tools` 中這兩個檔案的 hash。新 base 的 API launcher(`hermes-api-landlock-exec.py`)不同時,也要依 3.4 節更新 `patch-tools-api-landlock.py` 的兩個 hash。hash 不符時建置失敗。
 
 部署端(例如 ClawShell)要以 digest 選用 tools 映像。
 
 ## 6. 安全考量與尚未完成的驗收
 
 - **新增的特權檔案**:LibreOffice 的相依套件帶入 `dbus-daemon-launch-helper`(setuid)與 `gst-ptp-helper`(file capability)。process 設定 `no_new_privs` 時兩者都不會取得額外權限;fixture 與啟動比對都在這個條件下執行,OpenShell sandbox 內的 process 也實測為 `NoNewPrivs: 1`(見下方實機驗收)。其他新增的特權檔案會讓 `check-image.sh` 失敗。
-- **API profile 不受影響**:API profile 的政策拒絕 terminal 與 browser 工具,Landlock 也只開放部分路徑,新工具只在預設 profile 使用。API profile 的 `config.yaml` 由 managed policy 的受管區段產生,`tools.3` 起 `browser` 區段也帶有 `backend: "off"`,但 browser 工具仍被拒絕。
+- **API profile**:API profile 預設只有 `file`、`skills` 與註冊後的上傳工具,新工具預設只在預設 profile 使用。sandbox 管理者可以替 API profile 開啟其他工具(見 3.4 節);開啟後這些工具在 API 的 Landlock 範圍內執行,API 仍不能修改自己的設定。API profile 的 `config.yaml` 由 managed policy 的受管區段產生,`tools.3` 起 `browser` 區段也帶有 `backend: "off"`,所以開啟 browser 時使用內建 browser 工具。
+- **API profile 的 browser 尚未實機驗收(#82)**:launcher 修改只有單元測試與建置檢查,還沒有在 OpenShell 0.1.7 sandbox 驗收以下項目:
+  - 管理者開啟 browser 後,API 能開 policy 放行的網站。
+  - 未放行的網站與 `169.254.169.254` 被擋。
+  - API 改不了自己的 `config.yaml`。
+  - API 讀不到預設 profile 的 `.env`。
+  - Chromium 是否還需要其他路徑(例如 `/etc/fonts`、`/dev/shm`)。
 - **沒有 `config.yaml` 的具名 profile**:`tools.2` 與 `tools.3` 中,這類 profile 的 `browser.backend` 是未設定,Hermes 改用 Browser Use CLI;base 映像的 `profile-policy` 檢查若在這兩版重跑,會因此不通過。`tools.4` 起,Hermes 原始碼的預設值是 `off`(見 3.3 節),建置步驟在 tools 映像重跑 `profile-policy` 檢查,fixture 的 `hermes_profile_browser` 也確認不會呼叫 `uvx`。profile 自己設定的 `browser.backend` 仍然優先,設成 `""` 或 `browser-use` 時 Hermes 仍會改用 Browser Use CLI。base 映像(`openshell-hermes`)沒有這項修改。
 - **base 的安全檢查**:Hermes base 沒有 tmux,`2026.11.25` base 的受控 expat 版本(`libexpat1=2.8.3-1`)也與 OpenClaw base(2.9.0)不同,所以 `base_security_checks` 只對 OpenClaw 檢查這兩項;Hermes 的 expat 版本由 `controlled_packages` 依 base 的 `security-packages.txt` 檢查。#95 之後的 Hermes base 改用 `2.9.0-1~deb13u1`。
 - **實機驗收**(`tools.1`,OpenShell 0.1.7、Podman、arm64,經 ClawShell 建立):sandbox 到 `running`,API 對話與 `upload_file` 上傳下載正常;`nemoclaw-start`、Hermes gateway、API runtime 與 MCP supervisor 的 `NoNewPrivs` 皆為 1;4 個 LibreOffice 同時轉檔時 sandbox 內 process 峰值 31(#32 的上限 512)。

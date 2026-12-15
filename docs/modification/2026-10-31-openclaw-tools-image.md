@@ -392,6 +392,8 @@ docker buildx imagetools inspect docker.io/derekhsu/openshell-openclaw:2026.9.2-
 | `openshell01x-hermes-0.21.3-2026.11.25-tools.1`(`openshell-hermes`) | 2026-11-25,run [45560393191](https://github.com/derekhsu/NemoClaw/actions/runs/45560393191),commit `7fba5e43cc` | `sha256:04d0f7dc17222ce33cd11cd0ab2a191f7f22abb5f64cbba9b905d8c50cab4535` | `openshell01x-hermes-0.21.3-2026.11.25`(`sha256:89aad1dc08c0c8d7fafc49089f7351b44ed4dec6b5027df6b8d8b193af04a577`;2026-11-25,run [45540566645](https://github.com/derekhsu/NemoClaw/actions/runs/45540566645),commit `42a4c47a40`) |
 | `2026.9.2-openshell01x-tools.5` | 2026-12-08,run [48018439408](https://github.com/derekhsu/NemoClaw/actions/runs/48018439408),commit `a69dd21518` | `sha256:cc4355450b3cd27c0e05af1bbbd90065ea431b035c69676f0821c3714d626077` | `2026.9.2-openshell01x-r4`(`sha256:63426cf59f6fe6d0212380a2c1ff290148c57ba6669ed026447de831b79ca988`;2026-12-08,run [48006554856](https://github.com/derekhsu/NemoClaw/actions/runs/48006554856),commit `2a0693e62f`) |
 | `openshell01x-hermes-0.21.3-2026.12.8-tools.1`(`openshell-hermes`) | 2026-12-08,run [48004979947](https://github.com/derekhsu/NemoClaw/actions/runs/48004979947),commit `8ab7195a15` | `sha256:bd2dbe6ebc229708518041f3ed267c4b7b690a953008f19dac6d47ea6e0e8bb2` | `openshell01x-hermes-0.21.3-2026.12.8`(`sha256:2b9757202c98f75d6ce7e10e076067e9801088cf825c960b5d2a98418c6f58ef`;2026-12-08,run [47861101175](https://github.com/derekhsu/NemoClaw/actions/runs/47861101175),commit `3e0d47ea01`) |
+| `openshell01x-hermes-0.21.3-2026.12.11-tools.1`(`openshell-hermes`) | 2026-12-12,run [48910295302](https://github.com/derekhsu/NemoClaw/actions/runs/48910295302),commit `1b10c333c8` | `sha256:ffad08645b16c169693e98c1df26da9cc69e4c89c2cb70dd865625eedbd8b022` | `openshell01x-hermes-0.21.3-2026.12.11`(`sha256:0754ef3e2680f5d6641d1f4d3ff7e97c0c7f25280c04a9eb084d42642eafd192`;2026-12-11,run [48737511577](https://github.com/derekhsu/NemoClaw/actions/runs/48737511577),commit `440e422f8f`) |
+| `openshell01x-hermes-0.21.3-2026.12.11-tools.2`(`openshell-hermes`) | 2026-12-15,run [49520582831](https://github.com/derekhsu/NemoClaw/actions/runs/49520582831),commit `f3f3a60de4` | `sha256:543443a3989fed3258b94e6a66306c28c33204edf08bd141a739f68b426e3a74` | `openshell01x-hermes-0.21.3-2026.12.11`(`sha256:0754ef3e2680f5d6641d1f4d3ff7e97c0c7f25280c04a9eb084d42642eafd192`;2026-12-11,run [48737511577](https://github.com/derekhsu/NemoClaw/actions/runs/48737511577),commit `440e422f8f`) |
 
 `2026.9.2-openshell01x-tools.5` 與 `openshell01x-hermes-0.21.3-2026.12.8-tools.1` 的 base 把 sandbox nproc 上限從 512 提高到 8192(#111);更早的 0.1.x tools 映像仍是 512。
 以 `openshell01x-hermes-0.21.3-2026.12.7` 為 base 的 `2026.12.7-tools.1` 也是 512,不列入本表。
@@ -408,11 +410,12 @@ tools 映像依 base 的 `/usr/local/share/nemoclaw/security-packages.txt` 鎖�
 2026-12-11 重新發布了兩個 0.1.x base,帶 glibc `2.41-12+deb13u6`(#119):
 `2026.9.2-openshell01x-r5`(`sha256:de92c25694f04b78da6cf471378c382f05aed68900da5fe1c7a2e7a1191bf866`;run [48734336447](https://github.com/derekhsu/NemoClaw/actions/runs/48734336447),commit `440e422f8f`)與
 `openshell01x-hermes-0.21.3-2026.12.11`(`sha256:0754ef3e2680f5d6641d1f4d3ff7e97c0c7f25280c04a9eb084d42642eafd192`;run [48737511577](https://github.com/derekhsu/NemoClaw/actions/runs/48737511577),commit `440e422f8f`)。
-`tools/openclaw-tools-image/base-image-openshell01x.txt` 與 `agents/hermes-01x/Dockerfile.tools` 已改用這兩個 base;以它們為 base 的 tools 映像尚未發布,上表的 tools 映像都不帶 `deb13u6`。
+`tools/openclaw-tools-image/base-image-openshell01x.txt` 與 `agents/hermes-01x/Dockerfile.tools` 已改用這兩個 base;以 `openshell01x-hermes-0.21.3-2026.12.11` 為 base 的 Hermes tools 映像(`2026.12.11-tools.1` 與 `2026.12.11-tools.2`)已發布;`2026.9.2-openshell01x-r5` 與 r6 為 base 的 OpenClaw tools 映像尚未發布(r6 見下)。上表其他 tools 映像都不帶 `deb13u6`。
 2026-12-14 發布了 `2026.9.2-openshell01x-r6`(`sha256:5d226de3265f8fc5bcb6c853ed3a03f94950ce65bf4997909378a3ec9a229d28`;run [49255205004](https://github.com/derekhsu/NemoClaw/actions/runs/49255205004),commit `31dfaf7f63`)。
 r6 的 `openclaw.json` 不含推論 provider、API key 與預設模型(#33,見 7.1.1 節),glibc 仍是 `2.41-12+deb13u6`。
 `tools/openclaw-tools-image/base-image-openshell01x.txt` 改用 r6。
 Hermes 列的 repository 是 `openshell-hermes`,其餘為 `openshell-openclaw`。
+`openshell01x-hermes-0.21.3-2026.12.11-tools.2` 是第一個讓 API profile 開啟 browser 的 Hermes tools 映像(#82);`2026.12.11-tools.1` 沒有這項修正。
 `2026.9.2-openshell01x-tools.1` 到 `2026.9.2-openshell01x-tools.3` 沒有記錄在上表。Hermes tools 映像的說明見 [Hermes tools 映像說明](2026-11-17-hermes-tools-image.md)。
 
 ## 8. 弱點掃描

@@ -36,9 +36,12 @@ model.
   image pinned by `BASE_IMAGE`. It is verified by
   `.github/workflows/hermes-tools-image-verify.yaml` and published as
   `<base tag>-tools.<n>` by `.github/workflows/hermes-01x-tools-image.yaml`.
+  `n` starts at 1 for each base tag, so the `tools.2`, `tools.3`, and `tools.4`
+  below mean the releases on the `2026.11.13` base. The API profile browser
+  fix (#82) first ships in `openshell01x-hermes-0.21.3-2026.12.11-tools.2`.
   Its Python packages are in the system interpreter: run them with
   `/usr/bin/python3`, because `python3` on `PATH` is Hermes' own virtual
-  environment. From `tools.2`, the Hermes browser tools run the pinned
+  environment. From `2026.11.13-tools.2`, the Hermes browser tools run the pinned
   agent-browser on the image's Chromium: `config.yaml` sets
   `browser.backend: "off"` (no Browser Use CLI fetched by `uvx`) and
   `/etc/chromium.d/nemoclaw-openshell` adds the flags OpenShell's seccomp
@@ -56,7 +59,10 @@ model.
   unchanged. The API profile's HOME is read-only, so
   `/etc/chromium.d/nemoclaw-openshell` (from `chromium-openshell.sh`) sets
   `CHROME_CONFIG_HOME` to a new mode-0700 directory under TMPDIR when
-  Chromium cannot create a directory in HOME. See `docs/modification/2026-11-17-hermes-tools-image.md`.
+  Chromium cannot create a directory in HOME. Each browser start leaves one
+  `chromium-config.*` directory in the API profile's `tmp/`; nothing removes
+  them. Opening a website also needs a network policy rule with `tls: skip`
+  for the Chromium binary. See `docs/modification/2026-11-17-hermes-tools-image.md`.
 - There is no `manifest.yaml` here on purpose: the NemoClaw CLI discovers
   agents from `agents/*/manifest.yaml`, and the CLI's Hermes agent remains
   `agents/hermes/`. This image is consumed by ClawShell only.

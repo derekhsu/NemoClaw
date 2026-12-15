@@ -1278,12 +1278,21 @@ describe.skipIf(process.platform === "win32")("patch-tools-api-landlock.py (#82)
   it("adds only a read-only /etc/chromium.d grant and keeps the file mode", () => {
     const { result, target } = patchCopy(fs.readFileSync(LAUNCHER, "utf8"));
     expect(result.status, result.stderr).toBe(0);
-    expect(sha256(target)).toBe(pinned("PATCHED_SHA256"));
-    expect(fs.statSync(target).mode & 0o7777).toBe(0o444);
+    const fd = fs.openSync(target, "r");
+    let patched: Buffer;
+    try {
+      expect(fs.fstatSync(fd).mode & 0o7777).toBe(0o444);
+      patched = fs.readFileSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    expect(crypto.createHash("sha256").update(patched).digest("hex")).toBe(
+      pinned("PATCHED_SHA256"),
+    );
     expect(fs.readdirSync(dir)).toEqual(["hermes-api-landlock-exec.py"]);
 
     const before = fs.readFileSync(LAUNCHER, "utf8").split("\n");
-    const after = fs.readFileSync(target, "utf8").split("\n");
+    const after = patched.toString("utf8").split("\n");
     expect(after.filter((line) => !before.includes(line))).toEqual([
       "    # Hermes tools image (#82): Chromium's OpenShell flags.",
       '    "/etc/chromium.d",',

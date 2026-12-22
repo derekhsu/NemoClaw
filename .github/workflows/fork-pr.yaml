@@ -72,9 +72,10 @@ jobs:
       # out-of-memory abort), because the expected list is then not matched exactly.
       - name: Type-check the CLI (allow only the two SDK imports)
         run: |
+          # GitHub runs this under bash -e, so record the exit status instead of stopping on it.
           set -uo pipefail
-          npm run typecheck:cli > "$RUNNER_TEMP/tsc-cli.log" 2>&1
-          status=$?
+          status=0
+          npm run typecheck:cli > "$RUNNER_TEMP/tsc-cli.log" 2>&1 || status=$?
           errors="$(grep -E 'error TS[0-9]+' "$RUNNER_TEMP/tsc-cli.log" || true)"
           expected="$(printf '%s\n' \
             "scripts/lib/openshell-sdk-install.mts(118,46): error TS2307: Cannot find module '@nvidia/openshell-sdk' or its corresponding type declarations." \
@@ -192,11 +193,18 @@ jobs:
           while IFS= read -r excluded; do
             test -f "$excluded" || { echo "::error::Excluded test file does not exist: $excluded"; exit 1; }
           done < "$RUNNER_TEMP/excluded.txt"
-          npx vitest list --filesOnly "${projects[@]}" | sed -E 's/^\[[^]]+\] //' | sort -u > "$RUNNER_TEMP/all-tests.txt"
+          # Call Vitest directly: npx would join the roughly 2,900 file names into one
+          # sh -c argument that is larger than the 131,072-byte Linux limit for one argument.
+          vitest="node node_modules/vitest/vitest.mjs"
+          $vitest list --filesOnly "${projects[@]}" | sed -E 's/^\[[^]]+\] //' | sort -u > "$RUNNER_TEMP/all-tests.txt"
           grep -vxFf "$RUNNER_TEMP/excluded.txt" "$RUNNER_TEMP/all-tests.txt" > "$RUNNER_TEMP/run-tests.txt"
           test "$(( $(wc -l < "$RUNNER_TEMP/all-tests.txt") - $(wc -l < "$RUNNER_TEMP/run-tests.txt") ))" -eq "$(wc -l < "$RUNNER_TEMP/excluded.txt")"
+          test -s "$RUNNER_TEMP/run-tests.txt"
           mapfile -t files < "$RUNNER_TEMP/run-tests.txt"
-          npx vitest run "${projects[@]}" --shard=${{ matrix.shard }}/4 "${files[@]}"
+          $vitest run "${projects[@]}" --shard=${{ matrix.shard }}/4 \
+            --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/vitest.json" "${files[@]}"
+          # A run that starts no test files must not pass.
+          jq -e '.numTotalTestSuites > 0 and .numTotalTests > 0' "$RUNNER_TEMP/vitest.json" > /dev/null
 
   installer-integration:
     if: github.repository == 'derekhsu/NemoClaw' && github.event.pull_request.head.repo.full_name == github.repository

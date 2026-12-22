@@ -438,7 +438,7 @@ ARG NEMOCLAW_HERMES_CRON_RESTORE_CONTROLLER_SHA256=e8593cf1580bffa4663e91c079ba0
 # following permissions block is replayed on the host by regression tests.
 # hadolint ignore=DL4006
 RUN ( discovery_contract="$(node /usr/local/lib/nemoclaw/mcp-tool-discovery-runtime/mcp-tool-discovery.mjs)" \
-    && node -e 'const result = JSON.parse(process.argv[1]); if (result.protocol !== 1 || result.ok !== false || result.detail !== "tool discovery received invalid runtime arguments") process.exit(1);' "$discovery_contract" \
+    && node -e 'const expected={protocol:2,ok:false,count:0,tools:[],truncated:false,detail:"tool discovery received invalid runtime arguments",failedStage:"preflight",failureClass:"precondition"}; const actual=JSON.parse(process.argv[1]); const canonical=(value)=>JSON.stringify(Object.entries(value).sort(([left],[right])=>left<right?-1:1)); if (canonical(actual)!==canonical(expected)) process.exit(1);' "$discovery_contract" \
     && discovery_unsafe="$(find -L /usr/local/lib/nemoclaw/mcp-tool-discovery-runtime \( ! -user root -o -perm /022 \) -print -quit)" \
     && test -z "$discovery_unsafe" \
     && test -f /usr/local/lib/nemoclaw/managed-startup-image-runtime.cjs \

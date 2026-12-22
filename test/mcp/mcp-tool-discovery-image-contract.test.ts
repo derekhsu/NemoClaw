@@ -214,6 +214,65 @@ describe("MCP tool discovery image contract", () => {
     );
   });
 
+  // The Hermes 0.1.x recipe checks the discovery output with its own `node -e` gate
+  // instead of the managed-runtime assertion block, so it gets its own case.
+  describe("agents/hermes-01x/Dockerfile discovery gate", () => {
+    const bundlePath = path.join(
+      repoRoot,
+      "tools/mcp-tool-discovery-runtime/reviewed-runtime-bundle/mcp-tool-discovery/mcp-tool-discovery.bundle",
+    );
+
+    function discoveryGateExpression(): string {
+      const dockerfile = fs.readFileSync(
+        path.join(repoRoot, "agents/hermes-01x/Dockerfile"),
+        "utf8",
+      );
+      const instruction = dockerfile
+        .split(/\r?\n(?=[A-Z]+ )/u)
+        .find((candidate) => candidate.includes(`discovery_contract="$(node ${runtimeRoot}/`));
+      const expression = /node -e '([^']*)' "\$discovery_contract"/u.exec(instruction ?? "")?.[1];
+      expect(expression).toBeTruthy();
+      return expression ?? "";
+    }
+
+    function runGate(contract: string): number | null {
+      return spawnSync("node", ["-e", discoveryGateExpression(), contract], {
+        encoding: "utf8",
+      }).status;
+    }
+
+    function realBundleOutput(): string {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-discovery-gate-"));
+      onTestFinished(() => fs.rmSync(directory, { recursive: true, force: true }));
+      const entry = path.join(directory, "mcp-tool-discovery.mjs");
+      fs.copyFileSync(bundlePath, entry);
+      const result = spawnSync("node", [entry], { encoding: "utf8" });
+      expect(result.status).toBe(0);
+      return result.stdout.trim();
+    }
+
+    it("accepts the output of the reviewed discovery bundle", () => {
+      expect(runGate(realBundleOutput())).toBe(0);
+    });
+
+    it.each([
+      ["an older protocol", (contract: Record<string, unknown>) => ({ ...contract, protocol: 1 })],
+      [
+        "a missing failure stage",
+        (contract: Record<string, unknown>) => ({ ...contract, failedStage: undefined }),
+      ],
+      [
+        "a different failure class",
+        (contract: Record<string, unknown>) => ({ ...contract, failureClass: "runtime" }),
+      ],
+      ["a successful result", (contract: Record<string, unknown>) => ({ ...contract, ok: true })],
+      ["an extra field", (contract: Record<string, unknown>) => ({ ...contract, extra: true })],
+    ])("rejects %s", (_name, mutate) => {
+      const contract = JSON.parse(realBundleOutput()) as Record<string, unknown>;
+      expect(runGate(JSON.stringify(mutate(contract)))).toBe(1);
+    });
+  });
+
   it.skipIf(process.platform === "win32")(
     "installs the complete pinned cache seed offline before registry access",
     async () => {

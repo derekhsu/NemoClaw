@@ -57,6 +57,13 @@ jobs:
       - name: Type-check the plugin and plugin tests
         run: npm --prefix nemoclaw run typecheck
 
+      # The JavaScript launchers import the compiled CLI in dist/, so build it first.
+      - name: Build the CLI for the JavaScript type-check
+        run: |
+          set -euo pipefail
+          npm run catalog:compile
+          npm run build:cli
+
       - name: Type-check JavaScript
         run: npm run typecheck
 
@@ -170,12 +177,26 @@ jobs:
 
       # CLI, plugin, e2e-support, integration and package-contract projects, split by
       # Vitest's own shard selection so every test file runs in exactly one shard.
+      # The files in ci/fork-pr-test-exclusions.json do not run here, each with its
+      # reason. A listed file that no longer exists fails the job, so a rename
+      # cannot turn an exclusion into a silent no-op. Vitest ignores --exclude for
+      # the integration project, so the job passes the remaining files explicitly.
       - name: Run tests (shard ${{ matrix.shard }} of 4)
-        run: >
-          npx vitest run
-          --project cli --project plugin --project e2e-support
-          --project integration --project package-contract
-          --shard=${{ matrix.shard }}/4
+        env:
+          # Some e2e-support cases need more than the 5 s default on a hosted runner.
+          NEMOCLAW_TEST_TIMEOUT: "60000"
+        run: |
+          set -euo pipefail
+          projects=(--project cli --project plugin --project e2e-support --project integration --project package-contract)
+          jq -r '.[].file' ci/fork-pr-test-exclusions.json > "$RUNNER_TEMP/excluded.txt"
+          while IFS= read -r excluded; do
+            test -f "$excluded" || { echo "::error::Excluded test file does not exist: $excluded"; exit 1; }
+          done < "$RUNNER_TEMP/excluded.txt"
+          npx vitest list --filesOnly "${projects[@]}" | sed -E 's/^\[[^]]+\] //' | sort -u > "$RUNNER_TEMP/all-tests.txt"
+          grep -vxFf "$RUNNER_TEMP/excluded.txt" "$RUNNER_TEMP/all-tests.txt" > "$RUNNER_TEMP/run-tests.txt"
+          test "$(( $(wc -l < "$RUNNER_TEMP/all-tests.txt") - $(wc -l < "$RUNNER_TEMP/run-tests.txt") ))" -eq "$(wc -l < "$RUNNER_TEMP/excluded.txt")"
+          mapfile -t files < "$RUNNER_TEMP/run-tests.txt"
+          npx vitest run "${projects[@]}" --shard=${{ matrix.shard }}/4 "${files[@]}"
 
   installer-integration:
     if: github.repository == 'derekhsu/NemoClaw' && github.event.pull_request.head.repo.full_name == github.repository

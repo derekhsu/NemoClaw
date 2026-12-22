@@ -600,6 +600,11 @@
       "file": "test/openclaw-child-oom-score-adj.test.ts",
       "test": "sets the opt-out in the image and before the start script launches the gateway",
       "category": "compatibility"
+    },
+    {
+      "file": "test/repository/fork-pr-test-exclusions.test.ts",
+      "test": "makes the workflow read the list and fail when a listed file is missing",
+      "category": "compatibility"
     }
   ]
 }

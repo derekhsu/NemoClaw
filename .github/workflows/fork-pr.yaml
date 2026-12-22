@@ -185,9 +185,18 @@ jobs:
       - name: Run tests (shard ${{ matrix.shard }} of 4)
         env:
           # Some e2e-support cases need more than the 5 s default on a hosted runner.
+          # Subprocess waits read NEMOCLAW_EXEC_TIMEOUT, not NEMOCLAW_TEST_TIMEOUT; set both
+          # as platform-vitest-main.yaml does.
+          NEMOCLAW_EXEC_TIMEOUT: "60000"
           NEMOCLAW_TEST_TIMEOUT: "60000"
         run: |
           set -euo pipefail
+          # Several tests start npm scripts through npm_execpath, which npm sets only for
+          # its own scripts. Calling Vitest directly leaves it unset, so point it at the
+          # npm CLI of the npm this job installed, and fail if that file is missing.
+          npm_execpath="$(npm root --global)/npm/bin/npm-cli.js"
+          test -f "$npm_execpath" || { echo "::error::npm CLI not found at $npm_execpath"; exit 1; }
+          export npm_execpath
           projects=(--project cli --project plugin --project e2e-support --project integration --project package-contract)
           jq -r '.[].file' ci/fork-pr-test-exclusions.json > "$RUNNER_TEMP/excluded.txt"
           while IFS= read -r excluded; do

@@ -117,7 +117,7 @@ const CANONICAL_POST_GENERATOR_INSTRUCTION_SHA256 = new Set([
   // Read-only metadata checks including both reviewed dependency remediation helpers.
   "023af5e7ce435663cd10bb8f3e4cd465b82b094fcb00c6b8c5e481cbbe323514",
   // The same read-only checks with the shared native gateway ownership helper.
-  "0b1c2f17c7a79b253d86f443e3229be8ae17669317eca08382344fa1c2a91aca",
+  "5ff533724e7f901051b14b1c8b707be60f2ca8a98ff21b3632895bc3468f0deb",
   // Reviewed local NemoClaw plugin installation with explicit capability
   // acceptance; the following inspect and pruning steps are unchanged.
   "464abc5ff104c8bdeae57e6fdb775b7bda7dd756cba0dd1a7752b7d03e8f8372",

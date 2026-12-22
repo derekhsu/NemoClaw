@@ -605,6 +605,26 @@
       "file": "test/repository/fork-pr-test-exclusions.test.ts",
       "test": "makes the workflow read the list and fail when a listed file is missing",
       "category": "compatibility"
+    },
+    {
+      "file": "test/platform/images/bundled-npm-http-cache-semantics-dockerfile-contract.test.ts",
+      "test": "copies the shared patch into the base and the final image",
+      "category": "security"
+    },
+    {
+      "file": "test/platform/images/bundled-npm-http-cache-semantics-dockerfile-contract.test.ts",
+      "test": "runs the patch after the npm upgrade, in the existing ip-address step",
+      "category": "security"
+    },
+    {
+      "file": "test/platform/images/bundled-npm-http-cache-semantics-dockerfile-contract.test.ts",
+      "test": "reasserts the patch in the final image after the ip-address fix",
+      "category": "security"
+    },
+    {
+      "file": "test/platform/images/bundled-npm-http-cache-semantics-dockerfile-contract.test.ts",
+      "test": "pins the three Debian security updates in the base apt install",
+      "category": "security"
     }
   ]
 }

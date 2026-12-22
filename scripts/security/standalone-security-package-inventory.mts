@@ -23,6 +23,15 @@ const OPENCLAW_SECURITY_PACKAGE_OVERRIDES: ReadonlyMap<string, string> = new Map
   [SHARED_ZLIB_PACKAGE, OPENCLAW_ZLIB_PACKAGE],
 ]);
 
+// Debian trixie-security updates for CVE-2026-124851 (libzstd1) and
+// CVE-2026-150246 (login.defs, passwd). The OpenClaw and Hermes 0.1.x bases
+// install them; remove the pins when the base image carries these versions or newer.
+const DEBIAN_SECURITY_UPDATE_PACKAGES = [
+  "libzstd1=1.5.7+dfsg-1+deb13u1",
+  "login.defs=1:4.17.5-0+deb13u1",
+  "passwd=1:4.17.5-0+deb13u1",
+] as const;
+
 const SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY = [
   SHARED_ZLIB_PACKAGE,
   "libc6=2.41-12+deb13u6",
@@ -63,18 +72,16 @@ const OPENCLAW_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY = [
   "libevent-core-2.1-7t64=2.1.13-stable-1",
   "apt=3.0.4",
   "libapt-pkg7.0=3.0.4",
-  // Debian security updates for CVE-2026-124851 (libzstd1) and CVE-2026-150246
-  // (login.defs, passwd) that the OpenClaw base installs from trixie-security.
-  "libzstd1=1.5.7+dfsg-1+deb13u1",
-  "login.defs=1:4.17.5-0+deb13u1",
-  "passwd=1:4.17.5-0+deb13u1",
+  ...DEBIAN_SECURITY_UPDATE_PACKAGES,
 ] as const;
 
 /** Hermes 0.1.x base: the shared inventory with the Debian expat update (#95). */
-const HERMES_01X_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY =
-  SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY.map((packageSpec) =>
+const HERMES_01X_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY = [
+  ...SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY.map((packageSpec) =>
     packageSpec === SHARED_LIBEXPAT_PACKAGE ? OPENCLAW_LIBEXPAT_PACKAGE : packageSpec,
-  );
+  ),
+  ...DEBIAN_SECURITY_UPDATE_PACKAGES,
+];
 
 const SECURITY_INVENTORY_PROBE_OK = "nemoclaw-security-inventory-ok";
 const SANDBOX_BASE_NODE_VERSION = "24.22.1";

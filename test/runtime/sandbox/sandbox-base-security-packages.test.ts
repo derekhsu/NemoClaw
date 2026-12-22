@@ -178,9 +178,14 @@ const EXPECTED_OPENCLAW_SECURITY_PACKAGE_INVENTORY = [
   "passwd=1:4.17.5-0+deb13u1",
 ] as const;
 // Hermes 0.1.x installs the Debian expat update that LibreOffice 26.8 needs.
-const EXPECTED_HERMES_01X_SECURITY_PACKAGE_INVENTORY = EXPECTED_SECURITY_PACKAGE_INVENTORY.map(
-  (entry) => (entry === "libexpat1=2.8.3-1" ? "libexpat1=2.9.0-1~deb13u1" : entry),
-);
+const EXPECTED_HERMES_01X_SECURITY_PACKAGE_INVENTORY = [
+  ...EXPECTED_SECURITY_PACKAGE_INVENTORY.map((entry) =>
+    entry === "libexpat1=2.8.3-1" ? "libexpat1=2.9.0-1~deb13u1" : entry,
+  ),
+  "libzstd1=1.5.7+dfsg-1+deb13u1",
+  "login.defs=1:4.17.5-0+deb13u1",
+  "passwd=1:4.17.5-0+deb13u1",
+];
 const PUBLISHED_HERMES_SECURITY_PACKAGE_INVENTORY = [
   "zlib1g=1:1.3.dfsg+really1.3.1-1+b1+nemoclaw1",
   "libc6=2.41-12+deb13u4",

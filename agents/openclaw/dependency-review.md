@@ -442,4 +442,5 @@ npm 12.0.2's private `http-cache-semantics@4.2.0` is affected by CVE-2026-93750.
 Remove the package patch when the reviewed npm release ships `4.3.0` or later.
 
 The image scan exception list gains no entry for these findings.
-Not verified: a full image build and scan with these changes.
+The amd64 standard image build and scan at `19c84b94c1` reported no fixable CRITICAL or HIGH finding.
+Not verified: the arm64 image.

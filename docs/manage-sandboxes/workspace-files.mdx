@@ -145,13 +145,14 @@ Use `$OPENCLAW_WORKSPACE_DIR/USER.md` and `$OPENCLAW_WORKSPACE_DIR/SOUL.md` inst
 
 ## Exec Approval State
 
-OpenClaw 2026.10.5 stores exec approval policy in `/sandbox/.openclaw/state/openclaw.sqlite`.
+OpenClaw stores exec approval policy in `/sandbox/.openclaw/state/openclaw.sqlite`.
 OpenClaw manages this database and any required migration of legacy policy.
 NemoClaw images do not create the legacy `/sandbox/.openclaw/exec-approvals.json` placeholder.
 The image build removes an inherited empty legacy file.
 The build stops if that file is nonempty, a symlink, a hard link, or not a regular file.
 The build preserves existing SQLite state.
 At sandbox startup, NemoClaw removes an empty legacy file and keeps a nonempty file for OpenClaw to migrate.
+Startup stops if the legacy file is a symlink, a hard link, or not a regular file.
 These steps do not invoke OpenClaw Doctor or change approval defaults.
 
 ## SQLite Temporary Files

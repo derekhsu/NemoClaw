@@ -14,7 +14,8 @@ Later upstream Hermes releases (`v2026.9.21`, `v2026.9.24`, and the `v0.22.x` li
 This record dates from 2026-10-30 and applies only to `agents/hermes-01x`. `agents/hermes` now follows upstream NemoClaw `v0` and is not covered here.
 
 At the time, this fork kept its own Hermes integration layer.
-The upgrade retargeted the fork's patches to the 0.21.3 source and selectively adopted upstream NemoClaw's 0.21.3 compatibility changes; it did not replace the fork's Hermes tree with upstream.
+The upgrade retargeted the fork's patches to the 0.21.3 source and selectively adopted upstream NemoClaw's 0.21.3 compatibility changes.
+It did not replace the fork's Hermes tree with upstream.
 NemoClaw continues to preserve manual command approval, the fail-closed browser evaluation denylist, the complete outgoing session-reset policy, hidden reasoning and commentary channels, disabled in-place update side effects, and its managed curator retention, and now emits configuration schema 44.
 
 The selected Python graph is hardened before installation with a reviewed, exact-source patch that updates the published dependency metadata and frozen lock together.
@@ -115,7 +116,7 @@ The remaining identifiers affect `aiohttp`, `anyio`, `brotlicffi`, `certifi`, `m
 
 | ID | Severity | Disposition | Evidence and remaining gate |
 | --- | --- | --- | --- |
-| `HERMES-1` | High | Pin and test | The verified target tag object, peeled commit, source SHA-256, CalVer-to-semver mapping, npm registry cross-check, and publication state are recorded in this file. No test binds them: `test/hermes-dependency-review.test.ts` was removed when this fork took upstream `v0` (#141). Re-check the tag, source hash, and publication state by hand before the next Hermes upgrade. |
+| `HERMES-1` | High | Pin and check by hand | The verified target tag object, peeled commit, source SHA-256, CalVer-to-semver mapping, npm registry cross-check, and publication state are recorded in this file. No test binds them: `test/hermes-dependency-review.test.ts` was removed when this fork took upstream `v0` (#141). Re-check the tag, source hash, and publication state by hand before the next Hermes upgrade. |
 | `HERMES-4` | High | Migrate and test | The versioned adapter now owns only separate provider and model composition and targets Hermes 0.21.3; the validator passes against the installed 0.21.3 parser. |
 | `HERMES-5` | Medium | Guard and test | Every retained compatibility patch was compared with target source, retargeted across the second decomposition wave, hash-bound, and exercised by focused regression and image build probes. |
 | `HERMES-6` | High | Migrate, guard, test, and runtime-proof | Default-profile cron and Discord ledgers keep online SQLite backup. The cron execution ledger and the shared incident fallback remain relocated to `runtime/cron-executions.db`; the cron tick lock now also lives in writable runtime state. |

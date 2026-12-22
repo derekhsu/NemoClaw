@@ -329,10 +329,11 @@ The image build stops when a file or the version differs.
 Scope: the patch covers Chat Completions streaming only.
 It does not cover `/v1/responses` streaming, which writes `response.output_text.delta` events from the same assistant stream.
 That endpoint is off by default (`gateway.http.endpoints.responses`); do not enable it in a NemoClaw image until the same filter covers it.
-The unpatched `/v1/responses` stream is tracked for follow-up after #141.
+The unpatched `/v1/responses` stream is tracked in #143.
 
 Evidence: `test/openclaw-internal-context-sse-patch.test.ts` covers replacement and split-delimiter events, tool calls, lifecycle errors, chunking, CRLF, and integrity.
 The tests use synthetic events and the 2026.10.5 fixture. They do not run a Gateway or a provider.
+`test/agents/openclaw/openclaw-real-patched-dist-harness.test.ts` runs the patched handler against the real 2026.10.5 `dist`. It runs only when `NEMOCLAW_REAL_OPENCLAW_PROOF_DIST` names that directory.
 
 Not verified: a live Gateway stream against a provider, and the non-streaming and `/v1/responses` paths.
 
@@ -347,6 +348,7 @@ An operator value set before start is kept.
 The MCP bridge writes `mcp.servers.<name>` by dotpath and removes only that path, so the baked TTL stays.
 Validation: `openclaw config validate --json` from the reviewed 2026.10.5 runtime accepts the generated configs, and a negative value is rejected.
 Not verified: the effect on a live gateway and the memory behavior under pressure, which needs the acceptance run in #142.
+Not verified: whether ClawShell keeps the baked `mcp.sessionIdleTtlMs`. ClawShell registers each MCP server with `openclaw mcp set`, and the VM acceptance run has not checked the result.
 
 ## Bundled schema and request-body repairs
 
@@ -428,3 +430,15 @@ Their vulnerable versions remain in upstream archive inventory entries; those en
 The final image scan also found npm 12.0.2’s private `undici@6.27.0`, affected by CVE-2026-87018.
 All managed base and final images now invoke the existing registry- and SRI-verified `patch-bundled-npm-undici.mts` helper after the npm upgrade to install `6.29.1`.
 Final images repeat the check so older bases cannot restore the affected package.
+
+## December 2026 image scan remediation
+
+The standard image scan found four fixable high-severity findings.
+`Dockerfile.base` now installs the Debian trixie-security updates `libzstd1` `1.5.7+dfsg-1+deb13u1` for CVE-2026-124851 and `login.defs` and `passwd` `1:4.17.5-0+deb13u1` for CVE-2026-150246.
+The OpenClaw security package inventory and `test/runtime/sandbox/sandbox-base-security-packages.test.ts` list the same versions.
+npm 12.0.2's private `http-cache-semantics@4.2.0` is affected by CVE-2026-93750.
+`patch-bundled-npm-http-cache-semantics.mts` replaces it with the registry- and SRI-verified `4.3.0` archive after the npm upgrade, and the final image repeats the check.
+Remove the package patch when the reviewed npm release ships `4.3.0` or later.
+
+The image scan exception list gains no entry for these findings.
+Not verified: a full image build and scan with these changes.

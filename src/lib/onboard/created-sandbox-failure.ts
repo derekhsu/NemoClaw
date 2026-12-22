@@ -1,8 +1,92 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { redact } from "../security/redact";
+import { stripVTControlCharacters } from "node:util";
+
+import { redact, redactFullWithUrls } from "../security/redact";
+import type { CreateOpenShellSandboxRequest } from "../adapters/openshell/sandbox-lifecycle";
+import { cliName } from "./branding";
 import type { CreatedSandboxReadinessResult } from "./sandbox-readiness-tracing";
+
+/** Format recovery without authorizing mutable-name deletion or an unsafe onboarding retry. */
+export function formatRetainedSandboxRecoveryMessage(input: {
+  sandboxName: string;
+  gatewayName: string;
+  createAttemptLabel: string;
+  sandboxIdentityFingerprint: string | null;
+  createStatus?: number | null;
+}): string {
+  const createAttemptEvidence = `Create-attempt label: ${input.createAttemptLabel}. `;
+  if (!input.sandboxIdentityFingerprint) {
+    const createStatusDetail =
+      typeof input.createStatus === "number" &&
+      Number.isSafeInteger(input.createStatus) &&
+      input.createStatus !== 0
+        ? `OpenShell sandbox create exited with code ${input.createStatus}. `
+        : "";
+    return (
+      createAttemptEvidence +
+      createStatusDetail +
+      `NemoClaw could not confirm one exact durable sandbox identity for this create attempt's label on '${input.sandboxName}' through gateway '${input.gatewayName}', ` +
+      "so it cannot confirm that this attempt created the sandbox. " +
+      `Do not delete the sandbox by mutable name. Run '${cliName()} ${input.sandboxName} destroy'; it can clear retained recovery only after OpenShell confirms absence.`
+    );
+  }
+  return (
+    createAttemptEvidence +
+    `Durable sandbox identity fingerprint: ${input.sandboxIdentityFingerprint}. ` +
+    `NemoClaw stopped before owning-gateway publication and identity verification completed for sandbox '${input.sandboxName}' through gateway '${input.gatewayName}'. ` +
+    `Do not delete the sandbox by mutable name. Run '${cliName()} ${input.sandboxName} destroy'. ` +
+    "If OpenShell reports the sandbox present or cannot determine presence, the command removes nothing and preserves the recovery record. " +
+    "Inspection is diagnostic only and does not authorize mutable-name deletion. " +
+    `Recovery remains blocked while the sandbox is present or presence is unknown. Rerun '${cliName()} ${input.sandboxName} destroy --yes' after the owning gateway reports absence.`
+  );
+}
+
+const CREATE_OUTPUT_TAIL_LINES = 12;
+const CREATE_OUTPUT_LINE_MAX_CHARS = 500;
+
+/**
+ * Redacted tail of the OpenShell create stream, for failures that happen after
+ * the stream ended without a confirmed sandbox identity (#14323). Returns null
+ * when there is nothing to show, so callers print nothing instead of a blank.
+ */
+export function formatCreateOutputTail(output: string | null | undefined): string | null {
+  if (!output) return null;
+  // Normalize display controls before redaction so they cannot split credential names.
+  const visibleOutput = stripVTControlCharacters(output).replace(
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029\p{Cf}]/gu,
+    "",
+  );
+  const lines = redactFullWithUrls(visibleOutput, { unquotedValues: "line" })
+    .replace(/\r\n?/gu, "\n")
+    .split(/\r?\n/u)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return null;
+  return lines.slice(-CREATE_OUTPUT_TAIL_LINES).map(boundCreateOutputLine).join("\n");
+}
+
+/** Keep the newest end of an overlong line, which is where a failure reason usually sits. */
+function boundCreateOutputLine(line: string): string {
+  if (line.length <= CREATE_OUTPUT_LINE_MAX_CHARS) return line;
+  return `[truncated] ...${line.slice(-CREATE_OUTPUT_LINE_MAX_CHARS)}`;
+}
+
+export function unconfirmedCreateMessage(
+  sandboxName: string,
+  diagnostic: string | null,
+  createStatus?: number | null,
+): string {
+  const prefix =
+    typeof createStatus === "number" && Number.isSafeInteger(createStatus) && createStatus !== 0
+      ? `OpenShell sandbox create failed (exit ${createStatus}) and did not return one exact durable identity`
+      : "OpenShell did not return one exact durable identity";
+  return (
+    `${prefix} for sandbox '${sandboxName}' from this create attempt, ` +
+    `so NemoClaw cannot confirm the sandbox was created${diagnostic ? ` (${diagnostic})` : ""}.`
+  );
+}
 
 export type SandboxCreateFailureReportOptions = {
   sandboxName: string;
@@ -12,14 +96,51 @@ export type SandboxCreateFailureReportOptions = {
   createOutput: string;
   /** Pre-recreate/pre-upgrade state backup path to surface in diagnostics, if any. */
   restoreBackupPath: string | null;
-  /** Resolved `openshell sandbox create` args, so recovery hints stay aligned with --from. */
-  createArgs: readonly string[];
+  /** Deferred Portable create args, when the caller still owns a raw create representation. */
+  createArgs?: readonly string[];
+  /** Safe ordinary create context. Runtime environment and startup values are excluded. */
+  createContext?: SandboxCreateRecoveryContext;
+  /** Sandbox container output captured before rollback; `null` when none was found. */
+  sandboxContainerOutput?: string | null;
 };
+
+export type SandboxCreateRecoveryContext = {
+  readonly sourceReference: string;
+  readonly policyAttached: boolean;
+  readonly providers: readonly string[];
+  readonly gpuRequested: boolean;
+  readonly gpuDevice: string | null;
+  readonly cpu: string | null;
+  readonly memory: string | null;
+};
+
+export function createSandboxRecoveryContext(
+  request: CreateOpenShellSandboxRequest,
+): SandboxCreateRecoveryContext {
+  return Object.freeze({
+    sourceReference: request.source.reference,
+    policyAttached: Boolean(request.policyPath),
+    providers: Object.freeze([...(request.providers ?? [])]),
+    gpuRequested: request.gpu !== undefined,
+    gpuDevice: request.gpu?.device ?? null,
+    cpu: request.resources?.cpu ?? null,
+    memory: request.resources?.memory ?? null,
+  });
+}
 
 export type SandboxCreateFailureReportDeps = {
   classifyCreateFailure(output: string): { kind: string };
-  printCreateFailureDiagnostics(sandboxName: string, options: { backupPath: string | null }): void;
-  printRecoveryHints(output: string, options: { createArgs: readonly string[] }): void;
+  printCreateFailureDiagnostics(
+    sandboxName: string,
+    options: { backupPath: string | null; sandboxContainerOutput?: string | null },
+  ): void;
+  printRecoveryHints(
+    output: string,
+    options: {
+      createArgs?: readonly string[];
+      createContext?: SandboxCreateRecoveryContext;
+    },
+  ): void;
   warn(message: string): void;
   error(message: string): void;
   exitProcess(code: number): never;
@@ -56,9 +177,17 @@ export function reportSandboxCreateFailure(
   }
   deps.printCreateFailureDiagnostics(options.sandboxName, {
     backupPath: options.restoreBackupPath,
+    ...(options.sandboxContainerOutput !== undefined
+      ? { sandboxContainerOutput: options.sandboxContainerOutput }
+      : {}),
   });
   deps.error("  Try:  openshell sandbox list        # check gateway state");
-  deps.printRecoveryHints(redactedCreateOutput, { createArgs: options.createArgs });
+  if (options.createArgs || options.createContext) {
+    deps.printRecoveryHints(redactedCreateOutput, {
+      ...(options.createArgs ? { createArgs: options.createArgs } : {}),
+      ...(options.createContext ? { createContext: options.createContext } : {}),
+    });
+  }
   return deps.exitProcess(options.createStatus === 0 ? 1 : options.createStatus);
 }
 
@@ -81,7 +210,6 @@ export type SandboxReadinessFailureReportDeps = {
   ): void;
   printCreateFailureDiagnostics(sandboxName: string, options: { backupPath: string | null }): void;
   printDockerGpuReadinessFailure(): void;
-  deleteSandbox(sandboxName: string): { status: number | null };
   cliName(): string;
   error(message: string): void;
   exitProcess(code: number): never;
@@ -89,20 +217,16 @@ export type SandboxReadinessFailureReportDeps = {
 
 export type SandboxReadinessTerminalResolution =
   | "deferred_to_docker_gpu_patch"
-  | "terminal_failure_deleted"
   | "terminal_failure_retained"
-  | "timed_out_deleted"
   | "timed_out_retained";
 
-/** Map the readiness reason and cleanup outcome into the receipt terminal state. */
+/** Map the readiness reason into the retained receipt terminal state. */
 function readinessTerminalResolution(
   readiness: CreatedSandboxReadinessResult,
-  deleted: boolean,
 ): SandboxReadinessTerminalResolution {
-  if (readiness.reason === "terminal_failure_phase") {
-    return deleted ? "terminal_failure_deleted" : "terminal_failure_retained";
-  }
-  return deleted ? "timed_out_deleted" : "timed_out_retained";
+  return readiness.reason === "terminal_failure_phase"
+    ? "terminal_failure_retained"
+    : "timed_out_retained";
 }
 
 /** Name the readiness gate that blocked the created sandbox from becoming Ready. */
@@ -143,8 +267,8 @@ function formatCreatedSandboxReadinessReceipt(options: {
 
 /**
  * Report a sandbox that never reached Ready: print the readiness failure and
- * create diagnostics, then either defer cleanup to the Docker-GPU patch or
- * delete the failed sandbox so a same-name retry does not collide, and exit.
+ * create diagnostics, then preserve the failed sandbox for retained recovery
+ * unless the Docker-GPU patch owns its identity-bound cleanup, and exit.
  */
 export function reportSandboxReadinessFailure(
   options: SandboxReadinessFailureReportOptions,
@@ -167,37 +291,22 @@ export function reportSandboxReadinessFailure(
     }
     deps.printDockerGpuReadinessFailure();
   } else {
-    // Clean up non-GPU failures after preserving local diagnostics so the
-    // next onboard retry with the same name does not fail on "sandbox already exists".
-    const delResult = deps.deleteSandbox(options.sandboxName);
-    if (delResult.status === 0) {
-      for (const line of formatCreatedSandboxReadinessReceipt({
-        sandboxName: options.sandboxName,
-        readiness: options.readiness,
-        createStatus: options.createStatus,
-        timeoutSecs: options.timeoutSecs,
-        terminalResolution: readinessTerminalResolution(options.readiness, true),
-      })) {
-        deps.error(line);
-      }
-      deps.error(
-        `  Deleted sandbox '${options.sandboxName}' after the readiness gate failed; retry will recreate it.`,
-      );
-    } else {
-      for (const line of formatCreatedSandboxReadinessReceipt({
-        sandboxName: options.sandboxName,
-        readiness: options.readiness,
-        createStatus: options.createStatus,
-        timeoutSecs: options.timeoutSecs,
-        terminalResolution: readinessTerminalResolution(options.readiness, false),
-      })) {
-        deps.error(line);
-      }
-      deps.error("  Could not remove the failed sandbox. Manual cleanup:");
-      deps.error(`    openshell sandbox delete "${options.sandboxName}"`);
+    for (const line of formatCreatedSandboxReadinessReceipt({
+      sandboxName: options.sandboxName,
+      readiness: options.readiness,
+      createStatus: options.createStatus,
+      timeoutSecs: options.timeoutSecs,
+      terminalResolution: readinessTerminalResolution(options.readiness),
+    })) {
+      deps.error(line);
     }
+    deps.error(
+      `  Recovery remains blocked while sandbox '${options.sandboxName}' exists. Do not delete it by mutable name; run '${deps.cliName()} ${options.sandboxName} destroy' to check for authoritative absence.`,
+    );
   }
-  deps.error(`  Retry: ${deps.cliName()} onboard`);
+  if (options.useDockerGpuPatch) {
+    deps.error(`  Retry: ${deps.cliName()} onboard`);
+  }
   const exitCode = options.createStatus === 0 ? 1 : options.createStatus;
   return deps.exitProcess(exitCode);
 }

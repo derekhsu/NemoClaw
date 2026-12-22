@@ -5,13 +5,21 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const execMock = vi.hoisted(() => vi.fn(async () => {}));
 const ensureLiveMock = vi.hoisted(() =>
-  vi.fn(async () => ({ state: "present", output: "Phase: Ready" }) as { output?: string }),
+  vi.fn(
+    async () =>
+      ({ state: "present", phase: "Ready", output: "Phase: Ready" }) as {
+        state: string;
+        phase: string | null;
+        output: string;
+      },
+  ),
 );
 const getSandboxMock = vi.hoisted(() =>
   vi.fn(
     () =>
       null as {
         agent?: string | null;
+        hermesApiPort?: number | null;
         provider?: string | null;
         model?: string | null;
         endpointUrl?: string | null;
@@ -33,15 +41,11 @@ const loadAgentMock = vi.hoisted(() =>
 const isTerminalAgentMock = vi.hoisted(() =>
   vi.fn((agent: { runtime?: { kind?: string } }) => agent.runtime?.kind === "terminal"),
 );
-
-vi.mock("../exec", () => ({
+vi.mock("../exec", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../exec")>()),
   execSandbox: execMock,
-  buildOpenshellExecArgs: vi.fn((_sb: string, cmd: readonly string[]) => cmd),
   wrapExecCommandWithRuntimeEnv: vi.fn((cmd: readonly string[]) => cmd),
-  computeExitCode: vi.fn((result: { status: number | null }) => ({
-    code: result.status ?? 1,
-    errorMessage: null,
-  })),
+  wrapOpenClawAgentCommandWithRuntimeEnv: vi.fn((cmd: readonly string[]) => cmd),
 }));
 vi.mock("../gateway-state", () => ({ ensureLiveSandboxOrExit: ensureLiveMock }));
 vi.mock("../../../state/registry", () => ({ getSandbox: getSandboxMock }));
@@ -50,45 +54,18 @@ vi.mock("../../../agent/defs", () => ({
   listAgents: listAgentsMock,
   loadAgent: loadAgentMock,
 }));
-// Default to no recent shields auto-restore so tests that don't inject
-// getRecentShieldsAutoRestore don't read ~/.nemoclaw/state/shields-audit.jsonl.
-vi.mock("../../../shields/audit", () => ({
-  readRecentShieldsAutoRestore: vi.fn(() => ({ kind: "none" })),
-}));
 vi.mock("../../../../../nemoclaw/src/onboard/config.js", () => ({
   loadOnboardConfig: vi.fn(() => null),
   describeOnboardEndpoint: vi.fn(() => "build.nvidia.com"),
   describeOnboardProvider: vi.fn(() => "NVIDIA Endpoint API"),
 }));
 
-import registerPlugin, { type OpenClawPluginApi } from "../../../../../nemoclaw/src/index";
 import {
   type AgentNonJsonPassthroughDeps,
   type AgentPassthroughDeps,
   runAgentNonJsonPassthrough,
   runAgentPassthrough,
 } from "./passthrough";
-
-function createPluginApi(): OpenClawPluginApi {
-  return {
-    id: "nemoclaw",
-    name: "NemoClaw",
-    version: "0.1.0",
-    config: {},
-    pluginConfig: {},
-    logger: {
-      info: vi.fn(),
-      warn: vi.fn(),
-      error: vi.fn(),
-      debug: vi.fn(),
-    },
-    registerCommand: vi.fn(),
-    registerProvider: vi.fn(),
-    registerService: vi.fn(),
-    resolvePath: vi.fn((value: string) => value),
-    on: vi.fn(),
-  };
-}
 
 describe("runAgentPassthrough", () => {
   beforeEach(() => {
@@ -121,6 +98,45 @@ describe("runAgentPassthrough", () => {
     expect(exit).toHaveBeenCalledWith(2);
     expect(writes.join("")).toMatch(/cannot dispatch to sandbox 'alpha' because it runs 'hermes'/);
     expect(writes.join("")).toMatch(/port 8642/);
+  });
+
+  it("redirects to the sandbox's own API port rather than the default (#8543)", async () => {
+    getSandboxMock.mockReturnValue({ agent: "hermes", hermesApiPort: 8643 });
+    const { writes, proc } = makeProcMock();
+    await expect(
+      runAgentPassthrough("beta", { extraArgs: ["-m", "hi"] }, { process: proc }),
+    ).rejects.toThrow("__exit:2");
+    const stderr = writes.join("");
+    expect(stderr).toMatch(/port 8643/);
+    expect(stderr).toMatch(/nemoclaw beta recover/);
+    expect(stderr).toMatch(/http:\/\/127\.0\.0\.1:8643\/v1\/chat\/completions/);
+    expect(stderr).not.toMatch(/8642/);
+  });
+
+  it("dispatches NemoCUA through the ordinary terminal-agent headless command (#9649)", async () => {
+    const entry = { name: "alpha", agent: "nemocua" };
+    getSandboxMock.mockReturnValueOnce(entry as never);
+    listAgentsMock.mockReturnValueOnce([
+      "custom-terminal",
+      "hermes",
+      "langchain-deepagents-code",
+      "nemocua",
+      "openclaw",
+    ]);
+    loadAgentMock.mockReturnValueOnce({
+      name: "nemocua",
+      runtime: {
+        kind: "terminal",
+        interactive_command: "/bin/bash",
+        headless_command: "python3 /app/run_with_harness.py",
+      },
+    });
+    await runAgentPassthrough("alpha", { extraArgs: ["start", "--task-id", "demo"] });
+    expect(execMock).toHaveBeenCalledWith(
+      "alpha",
+      ["python3", "/app/run_with_harness.py", "start", "--task-id", "demo"],
+      { tty: false },
+    );
   });
 
   it("forwards extraArgs verbatim to `openclaw agent` for OpenClaw sandboxes with --no-tty enforced", async () => {
@@ -185,7 +201,7 @@ describe("runAgentPassthrough", () => {
       runAgentPassthrough(
         "alpha",
         { extraArgs: ["--agent", "main", "-m", "ping"] },
-        { execNonJson, process: proc, getRecentShieldsAutoRestore: () => ({ kind: "none" }) },
+        { execNonJson, process: proc },
       ),
     ).rejects.toThrow("__exit:0");
 
@@ -220,86 +236,69 @@ describe("runAgentPassthrough", () => {
     );
   });
 
-  it("keeps --json as a message value on the normal passthrough path", async () => {
-    const execJson = vi.fn(((): never => {
+  it.each([
+    { label: "a message value", args: ["--agent", "work", "-m", "--json"] },
+    { label: "arguments after --", args: ["--agent", "work", "--", "--json"] },
+    { label: "an unknown option", args: ["--agent", "work", "--json-something", "--json"] },
+    {
+      label: "an unknown option before the selector",
+      args: ["--future-option", "value", "--agent", "work", "--json", "-m", "ping"],
+    },
+    ...[
+      "-a",
+      "--agent",
+      "-m",
+      "--message",
+      "--model",
+      "--provider",
+      "--message-file",
+      "--verbose",
+      "--channel",
+      "--reply-to",
+      "--reply-account",
+      "-t",
+      "--profile",
+      "--log-level",
+      "--container",
+      "--reply-channel",
+      "--session-id",
+      "--session-key",
+      "--thinking",
+      "--timeout",
+      "--to",
+    ].map((flag) => ({
+      label: `a value of ${flag}`,
+      args: ["--session-id", "s-1", flag, "--json"],
+    })),
+  ])("uses normal output for $label", async ({ args }) => {
+    const execJson = vi.fn(() => {
       throw new Error("__unexpected-json");
-    }) as NonNullable<AgentPassthroughDeps["execJson"]>);
-    const execNonJson = vi.fn(((): never => {
+    });
+    const execNonJson = vi.fn(() => {
       throw new Error("__exit:0");
-    }) as NonNullable<AgentPassthroughDeps["execNonJson"]>);
+    });
     getSandboxMock.mockReturnValueOnce({ agent: "openclaw" });
-
     await expect(
-      runAgentPassthrough(
-        "alpha",
-        { extraArgs: ["--agent", "work", "-m", "--json"] },
-        { execJson, execNonJson },
-      ),
+      runAgentPassthrough("alpha", { extraArgs: args }, { execJson, execNonJson }),
     ).rejects.toThrow("__exit:0");
-
     expect(execJson).not.toHaveBeenCalled();
     expect(execMock).not.toHaveBeenCalled();
     expect(execNonJson).toHaveBeenCalledWith(
       "alpha",
-      ["openclaw", "agent", "--agent", "work", "-m", "--json"],
+      ["openclaw", "agent", ...args],
       expect.anything(),
     );
   });
 
-  it("keeps --json after the argv terminator on the normal passthrough path", async () => {
-    const execJson = vi.fn(((): never => {
-      throw new Error("__unexpected-json");
-    }) as NonNullable<AgentPassthroughDeps["execJson"]>);
-    const execNonJson = vi.fn(((): never => {
-      throw new Error("__exit:0");
-    }) as NonNullable<AgentPassthroughDeps["execNonJson"]>);
-    getSandboxMock.mockReturnValueOnce({ agent: "openclaw" });
-
-    await expect(
-      runAgentPassthrough(
-        "alpha",
-        { extraArgs: ["--agent", "work", "--", "--json"] },
-        { execJson, execNonJson },
-      ),
-    ).rejects.toThrow("__exit:0");
-
-    expect(execJson).not.toHaveBeenCalled();
-    expect(execMock).not.toHaveBeenCalled();
-    expect(execNonJson).toHaveBeenCalledWith(
-      "alpha",
-      ["openclaw", "agent", "--agent", "work", "--", "--json"],
-      expect.anything(),
-    );
-  });
-
-  it("keeps --json-something --json on the normal passthrough path", async () => {
-    const execJson = vi.fn(((): never => {
-      throw new Error("__unexpected-json");
-    }) as NonNullable<AgentPassthroughDeps["execJson"]>);
-    const execNonJson = vi.fn(((): never => {
-      throw new Error("__exit:0");
-    }) as NonNullable<AgentPassthroughDeps["execNonJson"]>);
-    getSandboxMock.mockReturnValueOnce({ agent: "openclaw" });
-
-    // The first unknown flag selects conservative passthrough before the later --json token.
-    await expect(
-      runAgentPassthrough(
-        "alpha",
-        { extraArgs: ["--agent", "work", "--json-something", "--json"] },
-        { execJson, execNonJson },
-      ),
-    ).rejects.toThrow("__exit:0");
-
-    expect(execJson).not.toHaveBeenCalled();
-    expect(execMock).not.toHaveBeenCalled();
-    expect(execNonJson).toHaveBeenCalledWith(
-      "alpha",
-      ["openclaw", "agent", "--agent", "work", "--json-something", "--json"],
-      expect.anything(),
-    );
-  });
-
-  it("uses the captured JSON path after documented OpenClaw boolean flags", async () => {
+  it.each([
+    ["--deliver", "-m", "ping"],
+    ["--verbose", "off", "--channel", "slack", "-m", "ping"],
+    ["--local", "--reply-to", "#reports", "--reply-account", "work", "-m", "ping"],
+    ["--message-file=/sandbox/task.md"],
+    ["-t+15555550123", "-m", "ping"],
+    ["-mping"],
+    ["--profile", "work", "--log-level=debug", "--no-color", "-m", "ping"],
+  ])("uses the captured JSON path after agent options %j", async (...prefix) => {
     const execJson = vi.fn(() => {
       throw new Error("__exit:0");
     });
@@ -309,7 +308,7 @@ describe("runAgentPassthrough", () => {
     await expect(
       runAgentPassthrough(
         "alpha",
-        { extraArgs: ["--agent", "work", "--deliver", "--json", "-m", "ping"] },
+        { extraArgs: ["--agent", "work", ...prefix, "--json"] },
         { execJson, process: proc },
       ),
     ).rejects.toThrow("__exit:0");
@@ -317,7 +316,7 @@ describe("runAgentPassthrough", () => {
     expect(execMock).not.toHaveBeenCalled();
     expect(execJson).toHaveBeenCalledWith(
       "alpha",
-      ["openclaw", "agent", "--agent", "work", "--deliver", "--json", "-m", "ping"],
+      ["openclaw", "agent", "--agent", "work", ...prefix, "--json"],
       expect.objectContaining({ stderr: proc.stderr }),
     );
   });
@@ -342,45 +341,6 @@ describe("runAgentPassthrough", () => {
       "alpha",
       ["openclaw", "agent", "--session-id=s1", "--json", "-m", "ping"],
       expect.objectContaining({ stderr: proc.stderr }),
-    );
-  });
-
-  it.each([
-    ["-a", "--json"],
-    ["--agent", "--json"],
-    ["-m", "--json"],
-    ["--message", "--json"],
-    ["--model", "--json"],
-    ["--provider", "--json"],
-    ["--reply-channel", "--json"],
-    ["--session-id", "--json"],
-    ["--session-key", "--json"],
-    ["--thinking", "--json"],
-    ["--timeout", "--json"],
-    ["--to", "--json"],
-  ])("keeps --json consumed by %s on the normal passthrough path", async (flag, value) => {
-    const execJson = vi.fn(((): never => {
-      throw new Error("__unexpected-json");
-    }) as NonNullable<AgentPassthroughDeps["execJson"]>);
-    const execNonJson = vi.fn(((): never => {
-      throw new Error("__exit:0");
-    }) as NonNullable<AgentPassthroughDeps["execNonJson"]>);
-    getSandboxMock.mockReturnValueOnce({ agent: "openclaw" });
-
-    await expect(
-      runAgentPassthrough(
-        "alpha",
-        { extraArgs: ["--session-id", "s-1", flag, value] },
-        { execJson, execNonJson },
-      ),
-    ).rejects.toThrow("__exit:0");
-
-    expect(execJson).not.toHaveBeenCalled();
-    expect(execMock).not.toHaveBeenCalled();
-    expect(execNonJson).toHaveBeenCalledWith(
-      "alpha",
-      ["openclaw", "agent", "--session-id", "s-1", flag, value],
-      expect.anything(),
     );
   });
 
@@ -547,7 +507,11 @@ describe("runAgentPassthrough", () => {
   });
 
   it("prints recovery hints with exit 1 before selector rejection for the literal stopped-sandbox repro `agent -m ping` (#5655)", async () => {
-    ensureLiveMock.mockResolvedValueOnce({ output: "Phase: Error" });
+    ensureLiveMock.mockResolvedValueOnce({
+      state: "present",
+      phase: "Error",
+      output: "Phase: Error",
+    });
     getSandboxMock.mockReturnValueOnce({ agent: "openclaw" });
     const { writes, exit, proc } = makeProcMock();
     await expect(
@@ -600,7 +564,11 @@ describe("runAgentPassthrough", () => {
   });
 
   it("rejects with exit 1 + recovery hints when sandbox phase is non-Ready", async () => {
-    ensureLiveMock.mockResolvedValueOnce({ output: "Phase: Error" });
+    ensureLiveMock.mockResolvedValueOnce({
+      state: "present",
+      phase: "Error",
+      output: "Phase: Error",
+    });
     getSandboxMock.mockReturnValueOnce({ agent: "openclaw" });
     const { writes, exit, proc } = makeProcMock();
     await expect(
@@ -621,8 +589,12 @@ describe("runAgentPassthrough", () => {
     expect(all).toMatch(/onboard --resume/);
   });
 
-  it("fails closed with exit 2 when ensureLive returns output without a parseable Phase line, never invoking exec", async () => {
-    ensureLiveMock.mockResolvedValueOnce({ output: "Name: alpha\n(no phase line here)\n" });
+  it("fails closed with exit 2 when ensureLive returns no observed phase, never invoking exec", async () => {
+    ensureLiveMock.mockResolvedValueOnce({
+      state: "present",
+      phase: null,
+      output: "Name: alpha\n(no phase line here)\n",
+    });
     getSandboxMock.mockReturnValueOnce({ agent: "openclaw" });
     const { writes, exit, proc } = makeProcMock();
     await expect(
@@ -661,6 +633,27 @@ describe("runAgentPassthrough", () => {
 });
 
 describe("runAgentNonJsonPassthrough", () => {
+  it.each([
+    { args: ["--local", "-m", "ping"], code: 0 },
+    { args: ["-m", "--local"], code: 1 },
+  ])(
+    "distinguishes requested local execution from fallback for $args (#11371)",
+    async ({ args, code }) => {
+      const { proc } = makeNonJsonProcMock();
+      await expect(
+        runAgentNonJsonPassthrough(
+          "my-sb",
+          ["openclaw", "agent", "--agent", "main", ...args],
+          proc,
+          {
+            getOpenshellBinary: stubBinary,
+            getGatewayName: () => null,
+            runDispatch: makeDispatchMock("[agent/embedded] local turn\nPONG\n", "", 0),
+          },
+        ),
+      ).rejects.toThrow(`__exit:${code}`);
+    },
+  );
   function makeNonJsonProcMock() {
     const stdoutWrites: string[] = [];
     const stderrWrites: string[] = [];
@@ -689,33 +682,69 @@ describe("runAgentNonJsonPassthrough", () => {
     };
   }
 
-  function makeSpawnMock(
+  function makeDispatchMock(
     stdout: string,
     stderr: string,
     status: number | null = 0,
-  ): NonNullable<AgentNonJsonPassthroughDeps["spawnSync"]> {
-    return vi.fn(() => ({
+  ): NonNullable<AgentNonJsonPassthroughDeps["runDispatch"]> {
+    return vi.fn(async () => ({
       stdout,
       stderr,
-      status,
-      pid: 1,
-      signal: null,
-      output: [],
-      error: undefined,
+      outcome: { kind: "exited" as const, exitCode: status ?? 1 },
     }));
   }
 
   const stubBinary = () => "/usr/local/bin/openshell";
 
-  it("emits a clean embedded-fallback error and exits 1 when EMBEDDED FALLBACK appears in stdout", () => {
+  it("bounds the host transport when the turn requests a deadline (#8723)", async () => {
+    const { proc } = makeNonJsonProcMock();
+    const runDispatchMock = makeDispatchMock("PONG\n", "", 0);
+    await expect(
+      runAgentNonJsonPassthrough(
+        "my-sb",
+        ["openclaw", "agent", "--agent", "main", "--timeout", "30", "-m", "ping"],
+        proc,
+        { getOpenshellBinary: stubBinary, runDispatch: runDispatchMock },
+      ),
+    ).rejects.toThrow("__exit:0");
+    // Outlasts the requested deadline so the in-sandbox turn still reports its
+    // own timeout; the host bound only catches a turn that stops answering.
+    expect(vi.mocked(runDispatchMock).mock.calls[0]?.[0]).toMatchObject({ timeoutSeconds: 60 });
+    // The turn still receives the deadline it asked for.
+    expect(vi.mocked(runDispatchMock).mock.calls[0]?.[0]).toMatchObject({
+      command: expect.arrayContaining(["30"]),
+    });
+  });
+
+  it("leaves the host transport unbounded when the turn requests no deadline (#8723)", async () => {
+    const { proc } = makeNonJsonProcMock();
+    const runDispatchMock = makeDispatchMock("PONG\n", "", 0);
+    await expect(
+      runAgentNonJsonPassthrough(
+        "my-sb",
+        ["openclaw", "agent", "--agent", "main", "-m", "ping"],
+        proc,
+        {
+          getOpenshellBinary: stubBinary,
+          runDispatch: runDispatchMock,
+        },
+      ),
+    ).rejects.toThrow("__exit:0");
+    expect(vi.mocked(runDispatchMock).mock.calls[0]?.[0]).toHaveProperty(
+      "timeoutSeconds",
+      undefined,
+    );
+  });
+
+  it("emits a clean embedded-fallback error and exits 1 when EMBEDDED FALLBACK appears in stdout", async () => {
     const { stderrWrites, stdoutWrites, exit, proc } = makeNonJsonProcMock();
-    const spawnSyncMock = makeSpawnMock("EMBEDDED FALLBACK: using local model\nPONG\n", "", 0);
-    expect(() =>
+    const runDispatchMock = makeDispatchMock("EMBEDDED FALLBACK: using local model\nPONG\n", "", 0);
+    await expect(
       runAgentNonJsonPassthrough("my-sb", ["openclaw", "agent", "--agent", "main"], proc, {
         getOpenshellBinary: stubBinary,
-        spawnSync: spawnSyncMock,
+        runDispatch: runDispatchMock,
       }),
-    ).toThrow("__exit:1");
+    ).rejects.toThrow("__exit:1");
     expect(exit).toHaveBeenCalledWith(1);
     const errText = stderrWrites.join("");
     expect(errText).toMatch(/embedded-fallback mode in sandbox 'my-sb'/);
@@ -725,52 +754,197 @@ describe("runAgentNonJsonPassthrough", () => {
     expect(stdoutWrites.join("")).toBe("");
   });
 
-  it("emits a clean embedded-fallback error and exits 1 when [agent/embedded] appears in stderr", () => {
+  it("emits a clean embedded-fallback error and exits 1 when [agent/embedded] appears in stderr", async () => {
     const { stderrWrites, exit, proc } = makeNonJsonProcMock();
-    const spawnSyncMock = makeSpawnMock(
+    const runDispatchMock = makeDispatchMock(
       "",
       "[agent/embedded] transport active\nsome response\n",
       0,
     );
-    expect(() =>
+    await expect(
       runAgentNonJsonPassthrough("my-sb", ["openclaw", "agent", "--agent", "main"], proc, {
         getOpenshellBinary: stubBinary,
-        spawnSync: spawnSyncMock,
+        runDispatch: runDispatchMock,
       }),
-    ).toThrow("__exit:1");
+    ).rejects.toThrow("__exit:1");
     expect(exit).toHaveBeenCalledWith(1);
     expect(stderrWrites.join("")).toMatch(/embedded-fallback mode/);
   });
 
-  it("passes through clean stdout and exits with the real exit code when no embedded-fallback pattern is found", () => {
+  it("passes through clean stdout and exits with the real exit code when no embedded-fallback pattern is found", async () => {
     const { stdoutWrites, stderrWrites, exit, proc } = makeNonJsonProcMock();
-    const spawnSyncMock = makeSpawnMock("PONG\n", "", 0);
-    expect(() =>
+    const runDispatchMock = makeDispatchMock("PONG\n", "", 0);
+    await expect(
       runAgentNonJsonPassthrough(
         "my-sb",
         ["openclaw", "agent", "--agent", "main", "-m", "ping"],
         proc,
         {
           getOpenshellBinary: stubBinary,
-          spawnSync: spawnSyncMock,
+          runDispatch: runDispatchMock,
         },
       ),
-    ).toThrow("__exit:0");
+    ).rejects.toThrow("__exit:0");
     expect(exit).toHaveBeenCalledWith(0);
     expect(stdoutWrites.join("")).toBe("PONG\n");
     expect(stderrWrites.join("")).toBe("");
   });
 
-  it("passes through non-zero exit code on clean failure without embedded-fallback", () => {
+  it("fails loud instead of reporting success when the turn's deadline fired (#8723)", async () => {
+    const { stdoutWrites, stderrWrites, exit, proc } = makeNonJsonProcMock();
+    const timedOut =
+      "LLM request failed.\nRequest timed out before a response was generated. Please try again, or increase `agents.defaults.timeoutSeconds` in your config.\n";
+    const runDispatchMock = makeDispatchMock(timedOut, "", 0);
+    await expect(
+      runAgentNonJsonPassthrough("my-sb", ["openclaw", "agent", "-m", "ping"], proc, {
+        getOpenshellBinary: stubBinary,
+        runDispatch: runDispatchMock,
+      }),
+    ).rejects.toThrow("__exit:1");
+    expect(exit).toHaveBeenCalledWith(1);
+    // The partial trace still reaches the caller ahead of the verdict.
+    expect(stdoutWrites.join("")).toBe(timedOut);
+    const errText = stderrWrites.join("");
+    expect(errText).toMatch(/timed out before producing a result/);
+    expect(errText).toContain("nemoclaw 'my-sb' sessions export <key>");
+    expect(errText).toContain("models.providers.<id>.timeoutSeconds");
+    expect(errText).toMatch(/may have already applied side effects/);
+  });
+
+  it("keeps a completed reply that quotes the timeout sentence successful (#8723)", async () => {
+    const { stdoutWrites, stderrWrites, exit, proc } = makeNonJsonProcMock();
+    const reply =
+      'The message "Request timed out before a response was generated" means the deadline fired.\n';
+    const runDispatchMock = makeDispatchMock(reply, "", 0);
+
+    await expect(
+      runAgentNonJsonPassthrough("my-sb", ["openclaw", "agent", "-m", "explain"], proc, {
+        getOpenshellBinary: stubBinary,
+        runDispatch: runDispatchMock,
+      }),
+    ).rejects.toThrow("__exit:0");
+
+    expect(exit).toHaveBeenCalledWith(0);
+    expect(stdoutWrites.join("")).toBe(reply);
+    expect(stderrWrites.join("")).toBe("");
+  });
+
+  it("keeps an upstream non-zero code for a turn that also reported a timeout (#8723)", async () => {
+    const { exit, proc } = makeNonJsonProcMock();
+    const runDispatchMock = makeDispatchMock(
+      "Request timed out before a response was generated.\n",
+      "",
+      3,
+    );
+    await expect(
+      runAgentNonJsonPassthrough("my-sb", ["openclaw", "agent", "-m", "ping"], proc, {
+        getOpenshellBinary: stubBinary,
+        runDispatch: runDispatchMock,
+      }),
+    ).rejects.toThrow("__exit:3");
+    expect(exit).toHaveBeenCalledWith(3);
+  });
+
+  it("passes through non-zero exit code on clean failure without embedded-fallback", async () => {
     const { stderrWrites, exit, proc } = makeNonJsonProcMock();
-    const spawnSyncMock = makeSpawnMock("", "Error: agent session not found\n", 1);
-    expect(() =>
+    const runDispatchMock = makeDispatchMock("", "Error: agent session not found\n", 1);
+    await expect(
       runAgentNonJsonPassthrough("my-sb", ["openclaw", "agent", "--agent", "main"], proc, {
         getOpenshellBinary: stubBinary,
-        spawnSync: spawnSyncMock,
+        runDispatch: runDispatchMock,
       }),
-    ).toThrow("__exit:1");
+    ).rejects.toThrow("__exit:1");
     expect(exit).toHaveBeenCalledWith(1);
     expect(stderrWrites.join("")).toContain("Error: agent session not found");
+  });
+
+  it("returns exit 143 after the supervised OpenShell child receives SIGTERM (#8723)", async () => {
+    const { stderrWrites, exit, proc } = makeNonJsonProcMock();
+    const runDispatchMock = vi.fn(async () => ({
+      outcome: { kind: "signalled" as const, signal: "SIGTERM" as const, exitCode: 143 },
+      stdout: "",
+      stderr: "agent turn interrupted\n",
+    }));
+
+    await expect(
+      runAgentNonJsonPassthrough("my-sb", ["openclaw", "agent", "--agent", "main"], proc, {
+        getOpenshellBinary: stubBinary,
+        runDispatch: runDispatchMock,
+      }),
+    ).rejects.toThrow("__exit:143");
+
+    expect(exit).toHaveBeenCalledWith(143);
+    expect(stderrWrites.join("")).toContain("agent turn interrupted");
+  });
+
+  it("fails loud instead of reporting success when the dispatch delivers nothing", async () => {
+    const { stdoutWrites, stderrWrites, exit, proc } = makeNonJsonProcMock();
+    const runDispatchMock = makeDispatchMock("", "", 0);
+    await expect(
+      runAgentNonJsonPassthrough(
+        "my-sb",
+        ["openclaw", "agent", "--session-key", "agent:main:main", "-m", "ping"],
+        proc,
+        {
+          getGatewayName: () => null,
+          getOpenshellBinary: stubBinary,
+          runDispatch: runDispatchMock,
+          stdinIsTty: () => false,
+        },
+      ),
+    ).rejects.toThrow("__exit:1");
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(stdoutWrites).toEqual([]);
+    expect(stderrWrites.join("")).toContain("without producing any output");
+  });
+
+  it("keeps a stderr-only turn a success so quiet turns do not misfire", async () => {
+    const { exit, proc } = makeNonJsonProcMock();
+    const runDispatchMock = makeDispatchMock("", "openclaw warning\n", 0);
+    await expect(
+      runAgentNonJsonPassthrough("my-sb", ["openclaw", "agent", "--agent", "main"], proc, {
+        getGatewayName: () => null,
+        getOpenshellBinary: stubBinary,
+        runDispatch: runDispatchMock,
+        stdinIsTty: () => false,
+      }),
+    ).rejects.toThrow("__exit:0");
+    expect(exit).toHaveBeenCalledWith(0);
+  });
+
+  it("pins the sandbox's owning gateway when building the dispatch argv", async () => {
+    const { proc } = makeNonJsonProcMock();
+    const runDispatchMock = makeDispatchMock("PONG\n", "", 0);
+    await expect(
+      runAgentNonJsonPassthrough("my-sb", ["openclaw", "agent", "--agent", "main"], proc, {
+        getGatewayName: () => "nemoclaw-8081",
+        getOpenshellBinary: stubBinary,
+        runDispatch: runDispatchMock,
+        stdinIsTty: () => false,
+      }),
+    ).rejects.toThrow("__exit:0");
+    expect(runDispatchMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sandboxName: "my-sb",
+        target: { kind: "named", gatewayName: "nemoclaw-8081" },
+      }),
+    );
+  });
+
+  it("withholds an interactive terminal from the non-interactive dispatch", async () => {
+    const { proc } = makeNonJsonProcMock();
+    const runDispatchMock = makeDispatchMock("PONG\n", "", 0);
+    await expect(
+      runAgentNonJsonPassthrough("my-sb", ["openclaw", "agent", "--agent", "main"], proc, {
+        getGatewayName: () => null,
+        getOpenshellBinary: stubBinary,
+        runDispatch: runDispatchMock,
+        stdinIsTty: () => true,
+      }),
+    ).rejects.toThrow("__exit:0");
+    expect(vi.mocked(runDispatchMock).mock.calls[0]?.[0]).toMatchObject({
+      output: "capture",
+      tty: false,
+    });
   });
 });

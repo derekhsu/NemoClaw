@@ -8,15 +8,25 @@ import {
   type GpuDetection,
   type NvidiaPlatform,
 } from "../inference/nim.js";
+import type { ContainerGpuProofStatus } from "../container-gpu-proof.js";
+import { isDgxStationGb300GpuName } from "../inference/dgx-station-identity.js";
 import type { HostAssessment } from "../onboard/preflight.js";
 import { assessHost } from "../onboard/preflight.js";
-import { redactFull } from "../security/redact.js";
+import { collectWslNvidiaProduct } from "../inference/platform-identity/n1x-wsl.js";
+import { resolveOpenshell } from "./openshell-resolver.js";
 import {
   type CollectPlatformIdentityOptions,
   collectPlatformIdentity,
   type PlatformIdentity,
   projectPlatformQualification,
 } from "./platform-qualification.js";
+import { measureObservationAge, staleEvidence } from "./observation-age.js";
+import {
+  buildSystemReadinessProbeEnv,
+  createSystemReadinessCapture,
+  createSystemReadinessCaptureEx,
+} from "./probe-env.js";
+import { sanitizeReadinessText } from "./sanitize.js";
 import {
   type EvidenceScalar,
   type FindingSeverity,
@@ -39,11 +49,14 @@ export interface HostObservations {
   isHeadlessLikely: boolean;
   dockerInstalled: boolean;
   dockerReachable: boolean;
+  dockerProbeIssue?: HostAssessment["dockerProbeIssue"];
+  dockerHostInvalid: boolean;
   runtime: string;
   dockerCgroupVersion?: string;
   dockerDefaultCgroupnsMode?: string;
   dockerStorageDriver?: string;
   dockerUsesContainerdSnapshotter?: boolean;
+  dockerNvidiaRuntimeAvailable?: boolean;
   dockerCpus?: number;
   dockerMemTotalBytes?: number;
   isContainerRuntimeUnderProvisioned: boolean;
@@ -54,29 +67,60 @@ export interface HostObservations {
   hasNvidiaGpu: boolean;
   nvidiaGpuCount?: number;
   nvidiaDriverVersion?: string;
+  nvidiaGpuMemoryTotalBytes?: number;
+  nvidiaGpuMemoryAvailableBytes?: number;
+  nvidiaGpuMemoryPerDeviceBytes?: number;
+  nvidiaGpus?: Readonly<GpuDetection["gpus"]>;
+  nvidiaGpuUnifiedMemory?: boolean;
+  nvidiaGpuComputeConstrained?: boolean;
   hostGpuPlatform?: NvidiaPlatform;
   nvidiaContainerToolkitInstalled: boolean;
   dockerCdiSpecDirs: readonly string[];
   cdiNvidiaGpuSpecMissing: boolean;
   cdiNvidiaGpuSpecStale?: boolean;
   cdiNvidiaGpuSpecNeedsRepair?: boolean;
+  runtimeProviderId?: string;
+  runtimeProviderOwnsHostReadiness?: boolean;
+  containerGpuProof?: ContainerGpuProofStatus;
   platformIdentity?: PlatformIdentity;
 }
 
 export interface HostObservationSnapshot {
   observedAt: string;
+  completedAt: string;
   observations?: Readonly<HostObservations>;
   failure?: string;
-  reusable?: boolean;
 }
 
 export interface CollectHostObservationsOptions {
   assess?: () => HostAssessment;
   architecture?: string;
-  detectGpu?: () => Pick<GpuDetection, "count" | "wslDockerDesktopGpuProofPassed"> | null;
+  detectGpu?: () =>
+    | (Pick<
+        GpuDetection,
+        "count" | "containerGpuProof" | "n1xWslProduct" | "stationGb300WslProduct"
+      > &
+        Partial<
+          Pick<
+            GpuDetection,
+            | "platform"
+            | "type"
+            | "gpus"
+            | "totalMemoryMB"
+            | "availableMemoryMB"
+            | "perGpuMB"
+            | "unifiedMemory"
+            | "computeConstrained"
+          >
+        >)
+    | null;
   detectNvidiaDriverVersion?: () => string | undefined;
   detectHostGpuPlatform?: () => NvidiaPlatform;
-  wslDockerDesktopGpuProofPassed?: boolean;
+  runtimeProvider?: Readonly<{
+    providerId: string;
+    ownsHostReadiness: boolean;
+  }>;
+  containerGpuProof?: ContainerGpuProofStatus;
   collectPlatformIdentity?: () => PlatformIdentity;
   platformIdentityOptions?: CollectPlatformIdentityOptions;
   now?: () => Date;
@@ -89,18 +133,42 @@ export interface CreateHostReadinessReportOptions {
   maxObservationAgeMs?: number;
 }
 
+export interface WslNvidiaProductObservation {
+  n1xWslProduct: boolean | null;
+  stationGb300WslProduct: boolean | null;
+}
+
+/** Collect and classify the Windows product once with the bounded readiness transport. */
+export function collectWslNvidiaProductObservation(
+  isWsl: boolean,
+  collector: typeof collectWslNvidiaProduct = collectWslNvidiaProduct,
+): WslNvidiaProductObservation {
+  const probeEnv = buildSystemReadinessProbeEnv();
+  const observed = collector({
+    isWsl,
+    runCaptureImpl: createSystemReadinessCapture(probeEnv),
+  });
+  return {
+    n1xWslProduct: observed?.n1x ?? null,
+    stationGb300WslProduct: observed?.stationGb300 ?? null,
+  };
+}
+
 function safeReportText(value: string): string {
-  return redactFull(value).slice(0, MAX_REPORT_TEXT_LENGTH);
+  return sanitizeReadinessText(value, MAX_REPORT_TEXT_LENGTH);
 }
 
 function adaptHostAssessment(
   host: Readonly<HostAssessment>,
   architecture: string,
+  hasNvidiaGpu: boolean,
   hostGpuPlatform?: NvidiaPlatform,
   nvidiaGpuCount?: number,
   nvidiaDriverVersion?: string,
+  gpu?: ReturnType<NonNullable<CollectHostObservationsOptions["detectGpu"]>>,
   platformIdentity?: PlatformIdentity,
-  wslDockerDesktopGpuProofPassed?: boolean,
+  runtimeProvider?: CollectHostObservationsOptions["runtimeProvider"],
+  containerGpuProof?: ContainerGpuProofStatus,
 ): HostObservations {
   return {
     platform: host.platform,
@@ -109,11 +177,14 @@ function adaptHostAssessment(
     isHeadlessLikely: host.isHeadlessLikely,
     dockerInstalled: host.dockerInstalled,
     dockerReachable: host.dockerReachable,
+    dockerProbeIssue: host.dockerProbeIssue,
+    dockerHostInvalid: host.dockerHostInvalid === true,
     runtime: host.runtime,
     dockerCgroupVersion: host.dockerCgroupVersion,
     dockerDefaultCgroupnsMode: host.dockerDefaultCgroupnsMode,
     dockerStorageDriver: host.dockerStorageDriver,
     dockerUsesContainerdSnapshotter: host.dockerUsesContainerdSnapshotter,
+    dockerNvidiaRuntimeAvailable: host.dockerNvidiaRuntimeAvailable,
     dockerCpus: host.dockerCpus,
     dockerMemTotalBytes: host.dockerMemTotalBytes,
     isContainerRuntimeUnderProvisioned: host.isContainerRuntimeUnderProvisioned,
@@ -121,64 +192,145 @@ function adaptHostAssessment(
     isUnsupportedRuntime: host.isUnsupportedRuntime,
     nodeInstalled: host.nodeInstalled,
     openshellInstalled: host.openshellInstalled,
-    hasNvidiaGpu: host.hasNvidiaGpu,
+    hasNvidiaGpu,
     nvidiaGpuCount,
     nvidiaDriverVersion,
+    nvidiaGpuMemoryTotalBytes:
+      gpu?.totalMemoryMB === undefined ? undefined : gpu.totalMemoryMB * 1024 * 1024,
+    nvidiaGpuMemoryAvailableBytes:
+      gpu?.availableMemoryMB === undefined ? undefined : gpu.availableMemoryMB * 1024 * 1024,
+    nvidiaGpuMemoryPerDeviceBytes: gpu?.gpus?.length
+      ? Math.min(...gpu.gpus.map(({ memoryMB }) => memoryMB)) * 1024 * 1024
+      : gpu?.perGpuMB === undefined
+        ? undefined
+        : gpu.perGpuMB * 1024 * 1024,
+    nvidiaGpus: gpu?.gpus?.map(({ name, memoryMB }) => ({
+      name: sanitizeReadinessText(name, 512),
+      memoryMB,
+    })),
+    nvidiaGpuUnifiedMemory: gpu?.unifiedMemory,
+    nvidiaGpuComputeConstrained: gpu?.computeConstrained,
     hostGpuPlatform,
     nvidiaContainerToolkitInstalled: host.nvidiaContainerToolkitInstalled,
     dockerCdiSpecDirs: [...host.dockerCdiSpecDirs],
     cdiNvidiaGpuSpecMissing: host.cdiNvidiaGpuSpecMissing,
     cdiNvidiaGpuSpecStale: host.cdiNvidiaGpuSpecStale,
     cdiNvidiaGpuSpecNeedsRepair: host.cdiNvidiaGpuSpecNeedsRepair,
-    platformIdentity: platformIdentity
-      ? { ...platformIdentity, wslDockerDesktopGpuProofPassed }
-      : { wslDockerDesktopGpuProofPassed },
+    platformIdentity: {
+      ...platformIdentity,
+      n1xWslGpu: host.isWsl && hostGpuPlatform === "n1x" ? true : undefined,
+      stationGb300WslGpu:
+        host.isWsl && gpu?.gpus
+          ? gpu.gpus.some(({ name }) => isDgxStationGb300GpuName(name))
+          : undefined,
+    },
+    runtimeProviderId: runtimeProvider?.providerId,
+    runtimeProviderOwnsHostReadiness: runtimeProvider?.ownsHostReadiness,
+    containerGpuProof,
   };
 }
 
+/** Stamp the completion of a collection so its own duration cannot age it out. */
 export function collectHostObservations(
   options: CollectHostObservationsOptions = {},
 ): HostObservationSnapshot {
-  const observedAt = (options.now ?? (() => new Date()))().toISOString();
+  const now = options.now ?? (() => new Date());
+  const observed = observeHost(options, now().toISOString());
+  return { ...observed, completedAt: now().toISOString() };
+}
+
+function observeHost(
+  options: CollectHostObservationsOptions,
+  observedAt: string,
+): Omit<HostObservationSnapshot, "completedAt"> {
   try {
-    const assessment = (options.assess ?? assessHost)();
+    const probeEnv = buildSystemReadinessProbeEnv();
+    const runCaptureImpl = createSystemReadinessCapture(probeEnv);
+    const runCaptureExImpl = createSystemReadinessCaptureEx(probeEnv);
+    const resolveReadinessOpenshell = () => {
+      const commandVResult = runCaptureImpl(["sh", "-c", 'command -v "$1"', "--", "openshell"], {
+        ignoreError: true,
+      });
+      return resolveOpenshell({
+        commandVResult: commandVResult || null,
+        home: probeEnv.HOME,
+      });
+    };
+    const assessment = options.assess
+      ? options.assess()
+      : assessHost({
+          env: process.env,
+          resolveOpenshellImpl: resolveReadinessOpenshell,
+          runCaptureImpl,
+          runCaptureExImpl,
+        });
     const gpuProbeAllowed =
-      assessment.hasNvidiaGpu &&
-      (!assessment.isWsl || assessment.runtime !== "docker-desktop" || assessment.dockerReachable);
-    const gpu = gpuProbeAllowed ? (options.detectGpu ?? detectGpu)() : null;
-    const wslDockerDesktopGpuProofPassed =
-      options.wslDockerDesktopGpuProofPassed ??
-      (assessment.isWsl &&
-      assessment.runtime === "docker-desktop" &&
-      assessment.dockerReachable &&
-      assessment.hasNvidiaGpu
-        ? gpu?.wslDockerDesktopGpuProofPassed
-        : undefined);
+      !assessment.isWsl || assessment.runtime !== "docker-desktop" || assessment.dockerReachable;
+    // Public readiness collection is observation-only. In particular, the
+    // ARM64 WSL Docker Desktop accept path must not pull or start the bounded
+    // CUDA proof container while producing a `mutated: false` report. The
+    // onboarding admission path runs that proof explicitly after host and
+    // gateway readiness have both admitted the run.
+    const gpu = gpuProbeAllowed
+      ? options.detectGpu
+        ? options.detectGpu()
+        : detectGpu({ proveArm64ContainerGpu: null, runCaptureImpl })
+      : null;
+    const hasNvidiaGpu =
+      assessment.hasNvidiaGpu || gpu?.type === "nvidia" || gpu?.platform === "jetson";
+    const containerGpuProof = options.containerGpuProof ?? gpu?.containerGpuProof;
+    const platformIdentityOptions = { ...options.platformIdentityOptions };
+    if (
+      !Object.prototype.hasOwnProperty.call(platformIdentityOptions, "n1xWslProductObservation") &&
+      gpu &&
+      Object.prototype.hasOwnProperty.call(gpu, "n1xWslProduct")
+    ) {
+      platformIdentityOptions.n1xWslProductObservation = gpu.n1xWslProduct ?? null;
+    }
+    if (
+      !Object.prototype.hasOwnProperty.call(
+        platformIdentityOptions,
+        "stationGb300WslProductObservation",
+      ) &&
+      gpu &&
+      Object.prototype.hasOwnProperty.call(gpu, "stationGb300WslProduct")
+    ) {
+      platformIdentityOptions.stationGb300WslProductObservation =
+        gpu.stationGb300WslProduct ?? null;
+    }
     return {
       observedAt,
       observations: adaptHostAssessment(
         assessment,
         options.architecture ?? process.arch,
-        assessment.hasNvidiaGpu
-          ? (options.detectHostGpuPlatform ?? detectNvidiaPlatform)()
+        hasNvidiaGpu,
+        hasNvidiaGpu
+          ? (gpu?.platform ?? (options.detectHostGpuPlatform ?? detectNvidiaPlatform)())
           : undefined,
         gpu?.count,
-        gpuProbeAllowed
-          ? (options.detectNvidiaDriverVersion ?? detectNvidiaDriverVersion)()
+        hasNvidiaGpu
+          ? options.detectNvidiaDriverVersion
+            ? options.detectNvidiaDriverVersion()
+            : detectNvidiaDriverVersion({ runCaptureImpl })
           : undefined,
+        gpu,
         (
           options.collectPlatformIdentity ??
-          (() => collectPlatformIdentity(options.platformIdentityOptions))
+          (() =>
+            collectPlatformIdentity({
+              ...platformIdentityOptions,
+              isWsl: assessment.isWsl,
+              runCaptureImpl,
+            }))
         )(),
-        wslDockerDesktopGpuProofPassed,
+        options.runtimeProvider,
+        containerGpuProof,
       ),
-      reusable: false,
     };
   } catch (error) {
     return {
       observedAt,
       failure: safeReportText(error instanceof Error ? error.message : String(error)),
-      reusable: false,
     };
   }
 }
@@ -207,6 +359,7 @@ function stateOf(value: boolean | undefined): ReadinessState {
   return value === undefined ? "unknown" : value ? "present" : "absent";
 }
 
+/** Project every host capability as unknown when collection cannot produce usable evidence. */
 function unknownProjection(evidenceIds: readonly string[]): {
   observations: ReadinessObservation[];
   capabilities: ReadinessCapability[];
@@ -216,10 +369,15 @@ function unknownProjection(evidenceIds: readonly string[]): {
     "host.os.platform",
     "host.os.architecture",
     "host.os.wsl",
+    "host.os.distribution",
+    "host.os.version",
+    "host.os.pretty_name",
     "host.session.headless",
     "host.docker.installed",
     "host.docker.reachable",
+    "host.docker.host_invalid",
     "host.docker.runtime",
+    "host.runtime.provider",
     "host.docker.cpus",
     "host.docker.memory_bytes",
     "host.docker.cgroup_version",
@@ -231,13 +389,22 @@ function unknownProjection(evidenceIds: readonly string[]): {
     "host.gpu.nvidia",
     "host.gpu.count",
     "host.gpu.driver_version",
+    "host.gpu.memory_total_bytes",
+    "host.gpu.memory_available_bytes",
+    "host.gpu.memory_per_device_bytes",
+    "host.gpu.unified_memory",
+    "host.gpu.compute_constrained",
+    "host.gpu.container_proof_provider",
+    "host.gpu.container_proof",
     "host.gpu.container_toolkit",
+    "host.gpu.nvidia_runtime",
     "host.gpu.cdi",
     "host.gpu.cdi_stale",
   ];
   const capabilityIds = [
     "host.docker.available",
     "host.docker.daemon_reachable",
+    "host.docker.endpoint_supported",
     "host.docker.runtime_supported",
     "host.docker.resources_sufficient",
     "host.docker.storage_compatible",
@@ -248,13 +415,20 @@ function unknownProjection(evidenceIds: readonly string[]): {
     "host.gpu.container_toolkit_available",
     "host.gpu.cdi_healthy",
     "host.platform.supported",
+    "host.platform.identity_consistent",
     "host.platform.linux_supported",
     "host.platform.macos_apple_silicon",
     "host.platform.wsl_docker_desktop",
     "host.platform.wsl_native_docker",
     "host.platform.wsl_runtime_available",
     "host.platform.wsl_gpu_passthrough",
+    "host.platform.n1x_wsl",
+    "host.platform.station_gb300_wsl",
     "host.platform.dgx_spark",
+    "host.platform.n1x",
+    "host.platform.dgx_station_hardware",
+    "host.platform.dgx_station_software",
+    "host.platform.dgx_station_runtime",
     "host.platform.dgx_station",
   ];
   return {
@@ -271,24 +445,23 @@ function unknownProjection(evidenceIds: readonly string[]): {
   };
 }
 
+/** Convert a bounded host snapshot into stable observations, capabilities, and findings. */
 export function projectHostReadiness(
   snapshot: Readonly<HostObservationSnapshot>,
   options: CreateHostReadinessReportOptions,
 ): SystemReadinessReport {
   const now = (options.now ?? (() => new Date()))();
-  const age = now.getTime() - Date.parse(snapshot.observedAt);
-  const stale =
-    !Number.isFinite(age) || age < 0 || age > (options.maxObservationAgeMs ?? DEFAULT_MAX_AGE_MS);
-  const unsafeReuse = stale && snapshot.reusable !== true;
+  const unsafeReuse = measureObservationAge(
+    snapshot.completedAt,
+    now,
+    options.maxObservationAgeMs ?? DEFAULT_MAX_AGE_MS,
+  );
   const evidence: ReadinessEvidence[] = [];
   if (snapshot.failure) {
     evidence.push({ id: "host.probe.failure", summary: safeReportText(snapshot.failure) });
   }
   if (unsafeReuse) {
-    evidence.push({
-      id: "host.probe.stale",
-      summary: "Host observations exceeded their safe reuse window.",
-    });
+    evidence.push(staleEvidence("host.probe.stale", "Host", snapshot.completedAt, unsafeReuse));
   }
 
   let observations: ReadinessObservation[];
@@ -300,12 +473,25 @@ export function projectHostReadiness(
     const projected = unknownProjection(evidence.map(({ id }) => id));
     ({ observations, capabilities, findings } = projected);
   } else {
+    const dockerHostBlocks = host.dockerHostInvalid;
+    const dockerProbeInconclusive = host.dockerProbeIssue !== undefined;
+    const dockerInfoInconclusive =
+      host.dockerProbeIssue === "info_timeout" || host.dockerProbeIssue === "info_unavailable";
+    const dockerEvidenceUsable =
+      host.dockerReachable && !dockerHostBlocks && !dockerProbeInconclusive;
     const cdiApplies =
       host.platform === "linux" &&
+      dockerEvidenceUsable &&
       host.hasNvidiaGpu &&
       host.dockerCdiSpecDirs.length > 0 &&
       host.hostGpuPlatform !== "jetson" &&
       !(host.isWsl && host.runtime === "docker-desktop");
+    const containerToolkitApplies =
+      host.hasNvidiaGpu &&
+      host.hostGpuPlatform !== "jetson" &&
+      !(host.isWsl && host.runtime === "docker-desktop");
+    const jetsonRuntimeApplies =
+      dockerEvidenceUsable && host.hasNvidiaGpu && host.hostGpuPlatform === "jetson";
     const cdiHealthy =
       !cdiApplies ||
       (!host.cdiNvidiaGpuSpecMissing &&
@@ -314,6 +500,7 @@ export function projectHostReadiness(
     const storageRemediationAvailable =
       host.platform === "linux" &&
       !host.isWsl &&
+      dockerEvidenceUsable &&
       host.runtime === "docker" &&
       host.hasNestedOverlayConflict &&
       host.dockerStorageDriver === "overlayfs" &&
@@ -322,30 +509,38 @@ export function projectHostReadiness(
       observation("host.os.platform", host.platform),
       observation("host.os.architecture", host.architecture),
       observation("host.os.wsl", host.isWsl),
+      observation("host.os.distribution", host.platformIdentity?.osId),
+      observation("host.os.version", host.platformIdentity?.osVersionId),
+      observation("host.os.pretty_name", host.platformIdentity?.osPrettyName),
       observation("host.session.headless", host.isHeadlessLikely),
       observation("host.docker.installed", host.dockerInstalled),
-      observation("host.docker.reachable", host.dockerReachable),
-      observation("host.docker.runtime", host.dockerReachable ? host.runtime : undefined),
-      observation("host.docker.cpus", host.dockerReachable ? host.dockerCpus : undefined),
+      observation(
+        "host.docker.reachable",
+        dockerHostBlocks || dockerInfoInconclusive ? undefined : host.dockerReachable,
+      ),
+      observation("host.docker.host_invalid", host.dockerHostInvalid),
+      observation("host.docker.runtime", dockerEvidenceUsable ? host.runtime : undefined),
+      observation("host.runtime.provider", host.runtimeProviderId),
+      observation("host.docker.cpus", dockerEvidenceUsable ? host.dockerCpus : undefined),
       observation(
         "host.docker.memory_bytes",
-        host.dockerReachable ? host.dockerMemTotalBytes : undefined,
+        dockerEvidenceUsable ? host.dockerMemTotalBytes : undefined,
       ),
       observation(
         "host.docker.cgroup_version",
-        host.dockerReachable ? host.dockerCgroupVersion : undefined,
+        dockerEvidenceUsable ? host.dockerCgroupVersion : undefined,
       ),
       observation(
         "host.docker.cgroupns_mode",
-        host.dockerReachable ? host.dockerDefaultCgroupnsMode : undefined,
+        dockerEvidenceUsable ? host.dockerDefaultCgroupnsMode : undefined,
       ),
       observation(
         "host.docker.storage_driver",
-        host.dockerReachable ? host.dockerStorageDriver : undefined,
+        dockerEvidenceUsable ? host.dockerStorageDriver : undefined,
       ),
       observation(
         "host.docker.containerd_snapshotter",
-        host.dockerReachable ? host.dockerUsesContainerdSnapshotter : undefined,
+        dockerEvidenceUsable ? host.dockerUsesContainerdSnapshotter : undefined,
       ),
       observation("host.toolchain.node", host.nodeInstalled),
       observation("host.toolchain.openshell", host.openshellInstalled),
@@ -356,70 +551,162 @@ export function projectHostReadiness(
         host.hasNvidiaGpu ? host.nvidiaDriverVersion : undefined,
       ),
       observation(
+        "host.gpu.memory_total_bytes",
+        host.hasNvidiaGpu ? host.nvidiaGpuMemoryTotalBytes : undefined,
+      ),
+      observation(
+        "host.gpu.memory_available_bytes",
+        host.hasNvidiaGpu ? host.nvidiaGpuMemoryAvailableBytes : undefined,
+      ),
+      observation(
+        "host.gpu.memory_per_device_bytes",
+        host.hasNvidiaGpu ? host.nvidiaGpuMemoryPerDeviceBytes : undefined,
+      ),
+      observation(
+        "host.gpu.unified_memory",
+        host.hasNvidiaGpu ? host.nvidiaGpuUnifiedMemory : undefined,
+      ),
+      observation(
+        "host.gpu.compute_constrained",
+        host.hasNvidiaGpu ? host.nvidiaGpuComputeConstrained : undefined,
+      ),
+      observation("host.gpu.container_proof_provider", host.containerGpuProof?.providerId),
+      observation("host.gpu.container_proof", host.containerGpuProof?.passed),
+      observation(
         "host.gpu.container_toolkit",
         host.hasNvidiaGpu ? host.nvidiaContainerToolkitInstalled : false,
+      ),
+      observation(
+        "host.gpu.nvidia_runtime",
+        jetsonRuntimeApplies ? host.dockerNvidiaRuntimeAvailable : false,
       ),
       observation("host.gpu.cdi", cdiApplies ? cdiHealthy : false),
       observation("host.gpu.cdi_stale", cdiApplies ? host.cdiNvidiaGpuSpecStale : false),
     ];
+    if (host.hasNvidiaGpu) {
+      evidence.push(
+        ...(host.nvidiaGpus ?? []).map(({ name, memoryMB }, index) => ({
+          id: `host.gpu.device.${index}`,
+          summary: `GPU ${index}: ${name} (${memoryMB} MiB)`,
+          details: { index, name, memoryBytes: memoryMB * 1024 * 1024 },
+        })),
+      );
+    }
     const platform = projectPlatformQualification({
       platform: host.platform,
       architecture: host.architecture,
       isWsl: host.isWsl,
       dockerInstalled: host.dockerInstalled,
-      dockerReachable: host.dockerReachable,
+      dockerReachable: dockerEvidenceUsable,
       runtime: host.runtime,
       hasNvidiaGpu: host.hasNvidiaGpu,
+      runtimeProviderId: host.runtimeProviderId,
+      runtimeProviderOwnsHostReadiness: host.runtimeProviderOwnsHostReadiness,
+      containerGpuProof: host.containerGpuProof,
       ...host.platformIdentity,
+      nvidiaGpuCount: host.nvidiaGpuCount,
+      nvidiaGpuMemoryPerDeviceBytes: host.nvidiaGpuMemoryPerDeviceBytes,
     });
     evidence.push(...platform.evidence);
     qualifications = platform.qualifications;
     capabilities = [
       ...platform.capabilities,
       capability("host.docker.available", stateOf(host.dockerInstalled)),
+      capability("host.docker.endpoint_supported", stateOf(!host.dockerHostInvalid)),
       capability(
         "host.docker.daemon_reachable",
-        host.dockerInstalled ? stateOf(host.dockerReachable) : "absent",
+        dockerHostBlocks || dockerInfoInconclusive
+          ? "unknown"
+          : host.dockerInstalled
+            ? stateOf(host.dockerReachable)
+            : "absent",
       ),
       capability(
         "host.docker.runtime_supported",
-        host.dockerReachable ? stateOf(!host.isUnsupportedRuntime) : "unknown",
+        dockerEvidenceUsable ? stateOf(!host.isUnsupportedRuntime) : "unknown",
       ),
       capability(
         "host.docker.resources_sufficient",
-        host.dockerReachable ? stateOf(!host.isContainerRuntimeUnderProvisioned) : "unknown",
+        dockerEvidenceUsable ? stateOf(!host.isContainerRuntimeUnderProvisioned) : "unknown",
       ),
       capability(
         "host.docker.storage_compatible",
-        host.dockerReachable ? stateOf(!host.hasNestedOverlayConflict) : "unknown",
+        dockerEvidenceUsable ? stateOf(!host.hasNestedOverlayConflict) : "unknown",
       ),
       capability(
         "host.docker.storage_remediation_available",
-        host.dockerReachable ? stateOf(storageRemediationAvailable) : "unknown",
+        dockerEvidenceUsable ? stateOf(storageRemediationAvailable) : "unknown",
       ),
       capability("host.toolchain.node_available", stateOf(host.nodeInstalled)),
       capability("host.toolchain.openshell_available", stateOf(host.openshellInstalled)),
       capability("host.gpu.nvidia_available", stateOf(host.hasNvidiaGpu)),
       capability(
         "host.gpu.container_toolkit_available",
-        host.hasNvidiaGpu ? stateOf(host.nvidiaContainerToolkitInstalled) : "present",
+        jetsonRuntimeApplies
+          ? stateOf(host.dockerNvidiaRuntimeAvailable)
+          : containerToolkitApplies
+            ? stateOf(host.nvidiaContainerToolkitInstalled)
+            : "present",
       ),
       capability("host.gpu.cdi_healthy", cdiApplies ? stateOf(cdiHealthy) : "present"),
     ];
     findings = [...platform.findings];
+    if (host.platform === "linux") {
+      const osId = host.platformIdentity?.osId;
+      const osVersionId = host.platformIdentity?.osVersionId;
+      if (!osId || !osVersionId) {
+        findings.push(
+          finding(
+            "host.os.release_inconclusive",
+            "warning",
+            "The host operating-system distribution and version could not be identified from /etc/os-release.",
+            [],
+          ),
+        );
+      } else if (osId !== "ubuntu" || osVersionId !== "24.04") {
+        findings.push(
+          finding(
+            "host.os.release_unqualified",
+            "warning",
+            "The detected host operating-system release has not been qualified for host-level onboarding.",
+            [],
+          ),
+        );
+      }
+    }
     if (!host.dockerInstalled)
       findings.push(
         finding("host.docker.unavailable", "blocking", "Docker is not installed.", [
           "host.docker.available",
         ]),
       );
-    else if (!host.dockerReachable)
+    if (dockerHostBlocks)
+      findings.push(
+        finding(
+          "host.docker.host_invalid",
+          "blocking",
+          // DOCKER_CONTEXT selects an endpoint too, so the text names the
+          // endpoint rather than one of the two variables that chose it (#11719).
+          "The selected Docker endpoint is not a supported absolute local Unix socket.",
+          ["host.docker.endpoint_supported"],
+        ),
+      );
+    else if (dockerProbeInconclusive)
+      findings.push(
+        finding(
+          "host.docker.probe_inconclusive",
+          "warning",
+          "The selected Docker authority did not return complete probe evidence.",
+          ["host.docker.daemon_reachable", "host.docker.runtime_supported"],
+        ),
+      );
+    else if (host.dockerInstalled && !host.dockerReachable)
       findings.push(
         finding("host.docker.daemon_unreachable", "blocking", "The Docker daemon is unreachable.", [
           "host.docker.daemon_reachable",
         ]),
       );
-    if (host.isContainerRuntimeUnderProvisioned)
+    if (dockerEvidenceUsable && host.isContainerRuntimeUnderProvisioned)
       findings.push(
         finding(
           "host.docker.resources_insufficient",
@@ -428,16 +715,16 @@ export function projectHostReadiness(
           ["host.docker.resources_sufficient"],
         ),
       );
-    if (host.isUnsupportedRuntime)
+    if (dockerEvidenceUsable && host.isUnsupportedRuntime)
       findings.push(
         finding(
           "host.docker.runtime_unsupported",
-          "warning",
+          "blocking",
           "The detected container runtime is unsupported.",
           ["host.docker.runtime_supported"],
         ),
       );
-    if (host.hasNestedOverlayConflict)
+    if (dockerEvidenceUsable && host.hasNestedOverlayConflict)
       findings.push(
         finding(
           "host.docker.storage_incompatible",
@@ -446,12 +733,21 @@ export function projectHostReadiness(
           ["host.docker.storage_compatible"],
         ),
       );
-    if (host.hasNvidiaGpu && !host.nvidiaContainerToolkitInstalled)
+    if (containerToolkitApplies && !host.nvidiaContainerToolkitInstalled)
       findings.push(
         finding(
           "host.gpu.container_toolkit_missing",
           "blocking",
           "NVIDIA Container Toolkit is missing.",
+          ["host.gpu.container_toolkit_available"],
+        ),
+      );
+    if (jetsonRuntimeApplies && host.dockerNvidiaRuntimeAvailable === false)
+      findings.push(
+        finding(
+          "host.gpu.nvidia_runtime_missing",
+          "blocking",
+          "Docker NVIDIA runtime support is missing for Jetson/Tegra sandbox GPU.",
           ["host.gpu.container_toolkit_available"],
         ),
       );

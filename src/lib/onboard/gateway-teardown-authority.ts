@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Exact-target gateway authority resolution for rebuild, teardown, and provider credential mutations.
+ * Exact-target gateway authority resolution for rebuild, teardown, forward recovery,
+ * and provider credential mutations.
  *
  * Onboarding binds authority before gateway effects. Credentials add and reset,
  * stop, final-sandbox cleanup, and uninstall can run after onboarding exits.
@@ -10,11 +11,15 @@
  * signal processes, or remove runtime resources (#6576).
  */
 
+import { isExternallySupervised } from "./gateway-ownership";
 import fs from "node:fs";
 import path from "node:path";
 
+import { isErrnoException } from "../core/errno";
 import { DEFAULT_GATEWAY_PORT } from "../core/ports";
-import { normalizeSession, type Session } from "../state/onboard-session";
+import { inspectCheckpoint } from "../state/onboard-checkpoint";
+import { resolveCheckpointForResume } from "../state/onboard-checkpoint-migrate";
+import type { Session } from "../state/onboard-session";
 import { nemoclawStateRoot, resolveHome } from "../state/state-root";
 import { hasOpenShellGatewayUserService } from "./docker-driver-gateway-service";
 import { gatewayOwnerFromCheckpoint } from "./gateway-authority-checkpoint";
@@ -41,7 +46,10 @@ export interface GatewayTeardownAuthorityDeps {
   env?: NodeJS.ProcessEnv;
   hasPackagedService?: () => boolean;
   loadDeclaration?: (env: NodeJS.ProcessEnv) => GatewayManagementLoadResult;
-  loadSession?: (target: GatewayTeardownTarget, env: NodeJS.ProcessEnv) => Session | null;
+  loadSession?: (
+    target: GatewayTeardownTarget,
+    env: NodeJS.ProcessEnv,
+  ) => Pick<Session, "checkpoint"> | null;
 }
 
 export type GatewayTeardownAuthorityResolver = (
@@ -49,9 +57,17 @@ export type GatewayTeardownAuthorityResolver = (
   deps?: GatewayTeardownAuthorityDeps,
 ) => GatewayOwner;
 
-type GatewayAuthorityEffect = "credential mutation" | "rebuild" | "teardown";
+type GatewayAuthorityEffect =
+  | "credential mutation"
+  | "forward recovery"
+  | "rebuild"
+  | "teardown"
+  | "observation";
 
-function isManagedPackagedServiceMigration(
+const FRESH_ONBOARDING_CHECKPOINT_RECOVERY =
+  " Start a fresh onboarding run to replace the invalid checkpoint before retrying.";
+
+export function isManagedPackagedServiceMigration(
   recorded: GatewayOwner,
   resolved: GatewayOwner,
 ): boolean {
@@ -64,19 +80,44 @@ function isManagedPackagedServiceMigration(
   );
 }
 
-function loadTargetSession(target: GatewayTeardownTarget, env: NodeJS.ProcessEnv): Session | null {
+function loadTargetSession(
+  target: GatewayTeardownTarget,
+  env: NodeJS.ProcessEnv,
+): Pick<Session, "checkpoint"> | null {
   const sessionFile = path.join(
     nemoclawStateRoot(resolveHome(env), target.gatewayPort),
     "onboard-session.json",
   );
+  let raw: unknown;
   try {
-    if (!fs.existsSync(sessionFile)) return null;
-    return normalizeSession(JSON.parse(fs.readFileSync(sessionFile, "utf-8")));
-  } catch {
-    // Preserve loadSession() compatibility for legacy or interrupted state.
-    // A valid selected authority still remains binding when it can be read.
-    return null;
+    raw = JSON.parse(fs.readFileSync(sessionFile, "utf-8"));
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") return null;
+    throw new GatewayAuthorityError(
+      "The persisted onboarding session is unreadable or is not valid JSON; gateway lifecycle authority cannot be revalidated." +
+        FRESH_ONBOARDING_CHECKPOINT_RECOVERY,
+    );
   }
+
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new GatewayAuthorityError(
+      "The persisted onboarding session is corrupt; gateway lifecycle authority cannot be revalidated." +
+        FRESH_ONBOARDING_CHECKPOINT_RECOVERY,
+    );
+  }
+
+  const inspected = inspectCheckpoint((raw as { checkpoint?: unknown }).checkpoint);
+  if (inspected.status === "loaded") return { checkpoint: inspected.checkpoint };
+  if (inspected.status === "none" || inspected.status === "legacy") return null;
+  if (inspected.status === "unsupported_future") {
+    throw new GatewayAuthorityError(
+      `The persisted onboarding checkpoint uses unsupported schema version ${String(inspected.foundVersion)}; gateway lifecycle authority cannot be revalidated.${FRESH_ONBOARDING_CHECKPOINT_RECOVERY}`,
+    );
+  }
+  throw new GatewayAuthorityError(
+    "The persisted onboarding checkpoint is corrupt; gateway lifecycle authority cannot be revalidated." +
+      FRESH_ONBOARDING_CHECKPOINT_RECOVERY,
+  );
 }
 
 /**
@@ -130,7 +171,11 @@ function resolveGatewayEffectAuthority(
       ? "gateway teardown"
       : effect === "rebuild"
         ? "sandbox rebuild"
-        : "provider credential mutation";
+        : effect === "forward recovery"
+          ? "sandbox forward recovery"
+          : effect === "observation"
+            ? "gateway observation"
+            : "provider credential mutation";
   if (resolveGatewayName(target.gatewayPort) !== target.gatewayName) {
     throw new GatewayAuthorityError(
       `Refusing ${operation} for noncanonical target '${target.gatewayName}@${String(target.gatewayPort)}'.`,
@@ -196,6 +241,54 @@ export function resolveGatewayTeardownAuthority(
 }
 
 /**
+ * Confirm that current-schema onboarding state stopped before gateway effects
+ * and still names the exact authority selected for teardown.
+ */
+export function isInterruptedPreGatewayTeardownSession(
+  value: unknown,
+  target: GatewayTeardownTarget,
+  owner: GatewayOwner,
+): boolean {
+  if (!isInterruptedPreGatewaySession(value)) return false;
+  const inspected = resolveCheckpointForResume(value);
+  if (inspected.status !== "loaded") return false;
+  const authority = inspected.checkpoint.gatewayAuthority;
+  return Boolean(
+    authority.kind === "selected" &&
+    sameGatewayOwner(gatewayOwnerFromCheckpoint(authority.value), owner) &&
+    authority.value.gatewayName === target.gatewayName &&
+    authority.value.gatewayPort === target.gatewayPort,
+  );
+}
+
+/** Confirm only the durable lifecycle shape, without granting teardown authority. */
+export function isInterruptedPreGatewaySession(value: unknown): boolean {
+  const record = (candidate: unknown): Record<string, unknown> | null =>
+    typeof candidate === "object" && candidate !== null && !Array.isArray(candidate)
+      ? (candidate as Record<string, unknown>)
+      : null;
+  const session = record(value);
+  const failure = record(session?.failure);
+  const machine = record(session?.machine);
+  const steps = record(session?.steps);
+  const preflight = record(steps?.preflight);
+  const gateway = record(steps?.gateway);
+  const sandbox = record(steps?.sandbox);
+  return Boolean(
+    session &&
+    session.resumable === true &&
+    session.status === "failed" &&
+    session.lastStepStarted === "preflight" &&
+    failure?.interrupted === true &&
+    failure.step === "preflight" &&
+    machine?.state === "failed" &&
+    preflight?.status === "failed" &&
+    gateway?.status === "pending" &&
+    sandbox?.status === "pending",
+  );
+}
+
+/**
  * Resolve authority for a transactional sandbox rebuild. A rebuild may adopt
  * the one-way managed-service migration introduced when a previously recorded
  * packaged gateway is no longer selected and NemoClaw uses its standalone
@@ -209,10 +302,60 @@ export function resolveGatewayRebuildAuthority(
   return resolveGatewayEffectAuthority(target, "rebuild", deps);
 }
 
+/** Revalidate the exact checkpointed authority before a host forward is inspected or launched. */
+export function resolveGatewayForwardAuthority(
+  target: GatewayTeardownTarget,
+  deps: GatewayTeardownAuthorityDeps = {},
+): GatewayOwner {
+  return resolveGatewayEffectAuthority(target, "forward recovery", deps);
+}
+
+/** Read-only inspection reuses recorded service ownership without service discovery. */
+export function resolveGatewayObservationAuthority(target: GatewayTeardownTarget): GatewayOwner {
+  const session = loadTargetSession(target, process.env);
+  const authority = session?.checkpoint?.gatewayAuthority;
+  return resolveGatewayEffectAuthority(target, "observation", {
+    loadSession: () => session,
+    hasPackagedService: () =>
+      authority?.kind === "selected" && authority.value.source === "packaged-service",
+  });
+}
+
 /** Revalidate the exact checkpointed authority before a provider credential mutation. */
 export function resolveGatewayCredentialMutationAuthority(
   target: GatewayTeardownTarget,
   deps: GatewayTeardownAuthorityDeps = {},
 ): GatewayOwner {
   return resolveGatewayEffectAuthority(target, "credential mutation", deps);
+}
+
+export async function removeGatewayRegistrationThroughAdapter(options: {
+  gatewayName: string;
+  allowLegacyDestroy: boolean;
+  runtimeSelection?: import("../adapters/openshell/gateway-observer").ObserveOpenShellGatewayRequest["runtimeSelection"];
+  lifecycle: import("../adapters/openshell/gateway-lifecycle").OpenShellGatewayLifecycle;
+  revalidateAuthority: () => GatewayOwner;
+}): Promise<import("../adapters/openshell/gateway-lifecycle").OpenShellGatewayMutationResult> {
+  const request = {
+    target: { kind: "named" as const, gatewayName: options.gatewayName },
+    ...(options.runtimeSelection ? { runtimeSelection: options.runtimeSelection } : {}),
+  };
+  const removed = await options.lifecycle.removeGateway(request);
+  if (removed.ok) return removed;
+  if (removed.ambiguous) {
+    // Reconcile both authority and registry after a possibly completed mutation.
+    // Retain evidence and report failure even if the registry now appears absent.
+    options.revalidateAuthority();
+    await options.lifecycle.listGateways(request);
+    return removed;
+  }
+  if (!removed.unsupported || !options.allowLegacyDestroy) return removed;
+  const owner = options.revalidateAuthority();
+  if (isExternallySupervised(owner) || owner.gatewayName !== options.gatewayName) return removed;
+  const destroyed = await options.lifecycle.destroyGateway(request);
+  if (!destroyed.ok && destroyed.ambiguous) {
+    options.revalidateAuthority();
+    await options.lifecycle.listGateways(request);
+  }
+  return destroyed;
 }

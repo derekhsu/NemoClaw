@@ -3,10 +3,21 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { runOpenshell } from "../../adapters/openshell/runtime";
+import {
+  getTelemetryTarget,
+  isTelemetryOperationActive,
+  recordTelemetryTarget,
+  finishTelemetryOperation,
+} from "../telemetry/operation";
+import type { TelemetryOutcome, TelemetryState } from "../../domain/telemetry/event";
+
+import {
+  runOpenshell,
+  buildSelectedOpenShellSubprocessEnv,
+} from "../../adapters/openshell/runtime";
 import { type AgentDefinition, loadAgent } from "../../agent/defs";
 import { CLI_DISPLAY_NAME, CLI_NAME } from "../../cli/branding";
-import { isNonInteractiveEnv } from "../../core/non-interactive";
+import { isNonInteractiveEnv, isNonInteractiveSession } from "../../core/non-interactive";
 import {
   prompt as askPrompt,
   getCredential,
@@ -19,35 +30,46 @@ import {
   parsePolicyAddOptions,
 } from "../../domain/policy-channel";
 import { recoverNamedGatewayRuntime } from "../../gateway-runtime-action";
+import { gatewayStartGuidance } from "../../gateway-start-guidance";
 import {
   type ChannelManifest,
   createBuiltInChannelManifestRegistry,
   createBuiltInMessagingHookRegistry,
   createBuiltInRenderTemplateResolver,
   createMessagingPreEnableHookInputs,
-  formatSupportedMessagingAgentIds,
+  findChannelConflicts,
   getMessagingManifestAvailabilityContext,
   isMessagingChannelSupportedByAgent,
   isMessagingHookConflictError,
+  markPlanChannelPendingRemoval,
   MessagingHostStateApplier,
   MessagingSetupApplier,
   MessagingWorkflowPlanner,
+  MESSAGING_CREDENTIAL_PROVIDER_TYPE,
   runMessagingHook,
+  type MessagingHookRegistry,
+  type MessagingOpenShellRunner,
   type SandboxMessagingChannelPlan,
   type SandboxMessagingPlan,
   toMessagingAgentId,
   tryGetMessagingAgentId,
 } from "../../messaging";
-import { findChannelConflicts } from "../../messaging/applier/conflict-detection/registry";
 import type { GooglechatNonInteractiveAudienceCapability } from "../../messaging/channels/googlechat/hooks/tunnel-audience-gate";
-import { hydrateMessagingChannelConfig } from "../../messaging-channel-config";
+import {
+  hydrateMessagingChannelConfig,
+  type MessagingChannelConfig,
+} from "../../messaging-channel-config";
 import { filterSetupPolicyPresetsForAgent } from "../../onboard/agent-policy-presets";
 import {
   bridgeProviderNamesForChannel,
   bridgeSecretEnvsForChannel,
   collectMessagingBridgeTokenDefs,
+  staticMessagingProviderTypeForChannel,
 } from "../../onboard/messaging-bridge-provider";
-import { getStoredMessagingChannelConfig } from "../../onboard/messaging-config";
+import {
+  getMessagingChannelConfigFromPlan,
+  getStoredMessagingChannelConfig,
+} from "../../onboard/messaging-config";
 import type { MessagingTokenDef } from "../../onboard/messaging-prep";
 import { getMessagingToken } from "../../onboard/messaging-token";
 import * as policies from "../../policy";
@@ -60,7 +82,7 @@ import {
 } from "../../policy/baseline-exclusion";
 import { formatPolicyListPresetRow } from "../../policy/policy-list-display";
 import type { PolicyObject } from "../../policy/preset-parsing";
-import { shellQuote } from "../../runner";
+import { redactFullWithUrls, shellQuote } from "../../runner";
 import {
   type ChannelDef,
   channelUsesInSandboxQrPairing,
@@ -75,13 +97,80 @@ import { withSandboxMutationLock } from "../../state/mcp-lifecycle-lock";
 import * as onboardSession from "../../state/onboard-session";
 import * as registry from "../../state/registry";
 import { isDockerRuntimeDown, printDockerRuntimeDownGuidance } from "./gateway-failure-classifier";
-import { getSandboxTargetGatewayName } from "./gateway-target";
+import { getKnownSandboxTargetGatewayName, getSandboxTargetGatewayName } from "./gateway-target";
 import { ensureMessagingHostForwardAfterRebuild } from "./messaging-host-forward-lifecycle";
 import { policyChannelDependencies } from "./policy-channel-dependencies";
 import { refreshSandboxPolicyContextFile } from "./policy-context-refresh";
-import { executeSandboxCommand, executeSandboxExecCommand } from "./process-recovery";
+import { executeSandboxExecCommand } from "../../adapters/sandbox/command-transport";
+import { SandboxCommandTransportError } from "../../adapters/sandbox/command-transport";
 
-const isNonInteractive = isNonInteractiveEnv;
+const isNonInteractive = () => isNonInteractiveSession();
+
+function telemetryGatewayName(sandboxName: string): string {
+  if (!isTelemetryOperationActive()) return "";
+  try {
+    return getKnownSandboxTargetGatewayName(sandboxName) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function recordConfigurationResult(
+  sandboxName: string,
+  outcome: TelemetryOutcome,
+  state: TelemetryState,
+): void {
+  if (!isTelemetryOperationActive()) return;
+  const gatewayName = telemetryGatewayName(sandboxName);
+  const previous = getTelemetryTarget(sandboxName, gatewayName);
+  if (outcome === "no_change" && previous?.outcome === "completed") return;
+  if (
+    outcome !== "completed" &&
+    state === "unchanged" &&
+    previous &&
+    ["applied", "pending", "partial"].includes(previous.state)
+  )
+    state = "partial";
+  recordTelemetryTarget({ scope: "configuration", sandboxName, gatewayName, outcome, state });
+}
+
+async function exitConfigurationFailure(sandboxName: string): Promise<never> {
+  recordConfigurationResult(sandboxName, "failed", "unchanged");
+  await finishTelemetryOperation(1);
+  return process.exit(1);
+}
+
+function removeDisabledChannelAgentConfigOrExit(
+  sandboxName: string,
+  channelId: string,
+  plan: SandboxMessagingPlan,
+): void {
+  try {
+    const runtime = policyChannelDependencies.resolveConfigRuntimeSelection(sandboxName);
+    const runMessagingOpenshell: MessagingOpenShellRunner = (args, options = {}) =>
+      runOpenshell(["-g", runtime.gatewayName, ...args], {
+        env: buildSelectedOpenShellSubprocessEnv(runtime, options.env),
+        replaceEnv: true,
+        ignoreError: options.ignoreError,
+        input: options.input,
+        stdio: options.stdio as never,
+      });
+    MessagingSetupApplier.removeDisabledChannelAgentConfigAtOpenShell(plan, channelId, {
+      runOpenshell: runMessagingOpenshell,
+    });
+  } catch (error) {
+    console.error(
+      `  Could not remove '${channelId}' from the sandbox agent config: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    console.error(
+      `  Channel '${channelId}' remains disabled; fix the sandbox config error and re-run: ${CLI_NAME} ${sandboxName} channels remove ${channelId}`,
+    );
+    recordConfigurationResult(sandboxName, "failed", "partial");
+    process.exit(1);
+  }
+}
 
 /**
  * Report that `NEMOCLAW_NON_INTERACTIVE=1` leaves no interactive picker, and
@@ -94,12 +183,12 @@ function exitPresetNameRequired(usage: string): never {
 }
 
 /**
- * Report that the picker prompt reached stdin EOF, and exit non-zero.
+ * Report that no picker can run in this session, and exit non-zero.
  *
  * Separate from `exitPresetNameRequired` because the conditions differ. That
  * one means the operator set `NEMOCLAW_NON_INTERACTIVE=1`. This one means
- * stdin closed while that variable was unset, so naming the variable would
- * misdirect whoever reads the boot-unit log.
+ * stdin is not a terminal, or closed, while that variable was unset, so naming
+ * the variable would misdirect whoever reads the boot-unit log.
  */
 function exitPromptStdinClosed(usage: string): never {
   console.error("  No input available on stdin, so the preset picker cannot prompt.");
@@ -135,16 +224,42 @@ type ChannelMutationOptions = {
   force?: boolean;
 };
 
+function withSandboxMutationLockUnlessPreview<T>(
+  sandboxName: string,
+  dryRun: boolean | undefined,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const run = async () => {
+    try {
+      return await operation();
+    } catch (error) {
+      const previous = getTelemetryTarget(sandboxName, telemetryGatewayName(sandboxName));
+      recordConfigurationResult(
+        sandboxName,
+        "failed",
+        previous && ["applied", "pending", "partial"].includes(previous.state)
+          ? "partial"
+          : "unavailable",
+      );
+      throw error;
+    }
+  };
+  if (dryRun) return run();
+  return withSandboxMutationLock(sandboxName, run);
+}
+
 /**
  * Internal composition dependencies for channel mutation.
  *
  * The Google Chat capability is intentionally absent from the public CLI
- * composition. The live E2E entrypoint supplies it directly so environment
+ * composition. The channels stop/start live E2E helper supplies it directly so environment
  * variables and predictable sandbox names cannot enable non-interactive
  * audience enrollment in ordinary production execution.
  */
 export interface AddSandboxChannelDependencies {
   readonly googlechatNonInteractiveAudienceCapability?: GooglechatNonInteractiveAudienceCapability;
+  readonly preEnableHookRegistry?: MessagingHookRegistry;
+  readonly upsertMessagingProviders?: typeof policyChannelDependencies.upsertMessagingProviders;
 }
 
 const messagingManifestRegistry = createBuiltInChannelManifestRegistry();
@@ -174,7 +289,9 @@ export async function addSandboxPolicy(
   sandboxName: string,
   options: PolicyAddOptions = {},
 ): Promise<void> {
-  return withSandboxMutationLock(sandboxName, () => addSandboxPolicyUnlocked(sandboxName, options));
+  return withSandboxMutationLockUnlessPreview(sandboxName, options.dryRun, () =>
+    addSandboxPolicyUnlocked(sandboxName, options),
+  );
 }
 
 async function addSandboxPolicyUnlocked(
@@ -192,7 +309,7 @@ async function addSandboxPolicyUnlocked(
 
   if (source.kind === "error") {
     console.error(`  ${source.message}`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
   if (source.kind === "file") {
@@ -202,14 +319,15 @@ async function addSandboxPolicyUnlocked(
       commandTrustedPrivateHosts,
     );
     if (!prepared) {
-      process.exit(1);
-      return;
+      return await exitConfigurationFailure(sandboxName);
     }
     const ok = await applyExternalPreset(sandboxName, prepared[0], {
       dryRun,
       yes: skipConfirm,
     });
-    if (!ok) process.exit(1);
+    if (!ok) {
+      return await exitConfigurationFailure(sandboxName);
+    }
     return;
   }
 
@@ -218,7 +336,7 @@ async function addSandboxPolicyUnlocked(
     const absDir = path.resolve(dirPath);
     if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
       console.error(`  Directory not found: ${dirPath}`);
-      process.exit(1);
+      return await exitConfigurationFailure(sandboxName);
     }
     const files = fs
       .readdirSync(absDir, { withFileTypes: true })
@@ -230,7 +348,7 @@ async function addSandboxPolicyUnlocked(
       .sort();
     if (files.length === 0) {
       console.error(`  No .yaml/.yml preset files in ${dirPath}`);
-      process.exit(1);
+      return await exitConfigurationFailure(sandboxName);
     }
     if (commandTrustedPrivateHosts.length === 0) {
       for (const file of files) {
@@ -241,8 +359,7 @@ async function addSandboxPolicyUnlocked(
           !(await applyExternalPreset(sandboxName, preset, { dryRun, yes: skipConfirm }))
         ) {
           console.error(`  Aborting --from-dir: ${file} failed. Remaining presets not applied.`);
-          process.exit(1);
-          return;
+          return await exitConfigurationFailure(sandboxName);
         }
       }
       return;
@@ -255,27 +372,32 @@ async function addSandboxPolicyUnlocked(
       ...commandTrustedPrivateHosts,
     ]);
     if (!prepared) {
-      process.exit(1);
-      return;
+      return await exitConfigurationFailure(sandboxName);
     }
     for (const preset of prepared) {
       if (!(await applyExternalPreset(sandboxName, preset, { dryRun, yes: skipConfirm }))) {
         console.error(
           `  Aborting --from-dir: ${preset.filePath} failed. Remaining presets not applied.`,
         );
-        process.exit(1);
-        return;
+        return await exitConfigurationFailure(sandboxName);
       }
     }
     return;
   }
 
   const sandboxAgent = registry.getSandbox(sandboxName)?.agent ?? null;
+  const storedMessagingConfig = getStoredMessagingChannelConfig(
+    sandboxName,
+    safeLoadOnboardSession(),
+  );
+  const messagingPolicyOptions = storedMessagingConfig
+    ? { messagingConfig: storedMessagingConfig }
+    : {};
   const allPresets = filterSetupPolicyPresetsForAgent(
     policies.listPresets({ agent: sandboxAgent }),
     sandboxAgent,
   );
-  const applied = policies.getAppliedPresets(sandboxName);
+  const applied = await policies.getAppliedPresets(sandboxName);
 
   let answer = null;
   let reapplyState: policies.PresetPolicyState | null = null;
@@ -287,16 +409,16 @@ async function addSandboxPolicyUnlocked(
       console.error(
         `  Valid presets: ${allPresets.map((item: { name: string }) => item.name).join(", ")}`,
       );
-      process.exit(1);
+      return await exitConfigurationFailure(sandboxName);
     }
     if (applied.includes(preset.name)) {
       // #7323: the registry name alone must not block a re-add. Users edit
       // preset files in place (for example to add `tls: skip` endpoints), so
       // compare the preset content against the live gateway policy and fall
       // through to a normal re-apply when it drifted.
-      const customNames = registry
-        .getCustomPolicies(sandboxName)
-        .map((entry: { name: string }) => entry.name);
+      const customNames = (await policies.listCustomPresets(sandboxName)).map(
+        (entry) => entry.name,
+      );
       if (customNames.includes(preset.name)) {
         // A custom preset owns this name, so the built-in content is the
         // wrong comparison baseline; re-applying it would clobber the custom
@@ -305,19 +427,23 @@ async function addSandboxPolicyUnlocked(
         console.error(
           `  Edit and re-apply it with --from-file, or run '${CLI_NAME} ${sandboxName} policy remove ${preset.name}' first.`,
         );
-        process.exit(1);
+        return await exitConfigurationFailure(sandboxName);
       }
-      const appliedContent = policies.loadPresetForSandbox(sandboxName, preset.name);
+      const appliedContent = await policies.loadPresetForSandbox(
+        sandboxName,
+        preset.name,
+        messagingPolicyOptions,
+      );
       if (!appliedContent) {
         console.error(`  Could not read the content of preset '${preset.name}'.`);
-        process.exit(1);
+        return await exitConfigurationFailure(sandboxName);
       }
-      const appliedState = policies.getPresetContentGatewayState(sandboxName, appliedContent);
+      const appliedState = await policies.getPresetContentGatewayState(sandboxName, appliedContent);
       if (appliedState === "match") {
         const needsOpenClawNpmCheck =
           preset.name === "npm" && (sandboxAgent === null || sandboxAgent === "openclaw");
         const npmCompatibilityState = needsOpenClawNpmCheck
-          ? policies.getOpenClawNpmCompatibilityState(sandboxName)
+          ? await policies.getOpenClawNpmCompatibilityState(sandboxName)
           : "match";
         if (npmCompatibilityState === "repair") {
           reapplyState = "drift";
@@ -333,7 +459,7 @@ async function addSandboxPolicyUnlocked(
           console.error(
             "  No policy changes were made; inspect the live npm policy before retrying.",
           );
-          process.exit(1);
+          return await exitConfigurationFailure(sandboxName);
         } else {
           // The desired state already holds: exit 0 so converging scripts can
           // call `policy add` idempotently, mirroring how applyPreset treats a
@@ -341,6 +467,7 @@ async function addSandboxPolicyUnlocked(
           console.log(
             `  Preset '${preset.name}' is already applied and matches the live policy; nothing to do.`,
           );
+          recordConfigurationResult(sandboxName, "no_change", "unchanged");
           return;
         }
       }
@@ -351,7 +478,7 @@ async function addSandboxPolicyUnlocked(
         console.error(
           "  Could not read the live sandbox policy to compare (is the sandbox gateway running?).",
         );
-        process.exit(1);
+        return await exitConfigurationFailure(sandboxName);
       }
       if (appliedState !== "match") {
         // State-only notice: the downstream flow reports the dry-run,
@@ -367,15 +494,28 @@ async function addSandboxPolicyUnlocked(
     answer = preset.name;
   } else {
     const usage = `${CLI_NAME} <sandbox> policy add <preset> [--yes] [--dry-run]`;
-    if (isNonInteractive()) {
+    if (isNonInteractiveEnv()) {
       exitPresetNameRequired(usage);
+    }
+    if (isNonInteractive()) {
+      exitPromptStdinClosed(usage);
     }
     answer = await pickPresetOrExit(() => policies.selectFromList(allPresets, { applied }), usage);
   }
-  if (!answer) return;
+  if (!answer) {
+    recordConfigurationResult(sandboxName, "cancelled", "unchanged");
+    return;
+  }
 
-  const presetContent = policies.loadPresetForSandbox(sandboxName, answer);
-  if (!presetContent) return;
+  const presetContent = await policies.loadPresetForSandbox(
+    sandboxName,
+    answer,
+    messagingPolicyOptions,
+  );
+  if (!presetContent) {
+    recordConfigurationResult(sandboxName, "failed", "unchanged");
+    return;
+  }
 
   if (reapplyState) {
     // A re-add replaces the recorded entries, so use the state-aware heading
@@ -386,14 +526,14 @@ async function addSandboxPolicyUnlocked(
   }
   const needsOpenClawNpmDisclosure =
     answer === "npm" && (sandboxAgent === null || sandboxAgent === "openclaw");
-  const npmBaselineExcluded =
-    needsOpenClawNpmDisclosure &&
-    registry.getBaselineExclusions(sandboxName).some((entry) => entry.key === "npm_registry");
+  const npmBaselineExcluded = false;
   if (needsOpenClawNpmDisclosure && !npmBaselineExcluded) {
     policies.logOpenClawNpmCompatibilityDisclosure();
   }
 
-  const presetWarning = policies.getPresetValidationWarning(answer);
+  const messagingAgent =
+    sandboxAgent === "openclaw" || sandboxAgent === "hermes" ? sandboxAgent : undefined;
+  const presetWarning = policies.getPresetValidationWarning(answer, { agent: messagingAgent });
   if (presetWarning) {
     console.log("");
     console.log(`  ${presetWarning}`);
@@ -401,20 +541,28 @@ async function addSandboxPolicyUnlocked(
   }
 
   if (dryRun) {
+    recordConfigurationResult(sandboxName, "checked", "unchanged");
     console.log("  --dry-run: no changes applied.");
     return;
   }
 
   if (!skipConfirm) {
     const confirm = await askPrompt(`  Apply '${answer}' to sandbox '${sandboxName}'? [Y/n]: `);
-    if (confirm.trim().toLowerCase().startsWith("n")) return;
+    if (confirm.trim().toLowerCase().startsWith("n")) {
+      recordConfigurationResult(sandboxName, "cancelled", "unchanged");
+      return;
+    }
   }
 
-  if (!policies.applyPreset(sandboxName, answer, { suppressDisclosure: true })) {
-    process.exit(1);
+  if (
+    !(await policies.applyPreset(sandboxName, answer, {
+      suppressDisclosure: true,
+      ...messagingPolicyOptions,
+    }))
+  ) {
+    return await exitConfigurationFailure(sandboxName);
   }
-  syncSessionPolicyPresetsWithRegistry(sandboxName, answer, "add");
-  refreshSandboxPolicyContextFile(sandboxName);
+  await refreshSandboxPolicyContextFile(sandboxName);
 }
 
 /**
@@ -469,6 +617,7 @@ async function applyExternalPreset(
   }
 
   if (dryRun) {
+    recordConfigurationResult(sandboxName, "checked", "unchanged");
     console.log(`  --dry-run: '${loaded.presetName}' not applied.`);
     return true;
   }
@@ -477,105 +626,63 @@ async function applyExternalPreset(
     const confirm = await askPrompt(
       `  Apply '${loaded.presetName}' from ${loaded.filePath} to sandbox '${sandboxName}'? [Y/n]: `,
     );
-    if (confirm.trim().toLowerCase().startsWith("n")) return true; // user-cancel counts as success (no abort)
+    if (confirm.trim().toLowerCase().startsWith("n")) {
+      recordConfigurationResult(sandboxName, "cancelled", "unchanged");
+      return true; // Preserve the existing batch continuation contract.
+    }
   }
 
   try {
-    const result = policies.applyPresetContent(sandboxName, loaded.presetName, loaded.content, {
-      custom: {
-        sourcePath: path.resolve(loaded.filePath),
-        ...(loaded.trustedPrivatePinCapability
-          ? { trustedPrivatePinCapability: loaded.trustedPrivatePinCapability }
-          : {}),
+    const result = await policies.applyPresetContent(
+      sandboxName,
+      loaded.presetName,
+      loaded.content,
+      {
+        custom: {
+          sourcePath: path.resolve(loaded.filePath),
+          ...(loaded.trustedPrivatePinCapability
+            ? { trustedPrivatePinCapability: loaded.trustedPrivatePinCapability }
+            : {}),
+        },
+        suppressDisclosure: true,
       },
-      suppressDisclosure: true,
-    });
+    );
     if (result !== false) {
-      // Custom presets share the registry slot with built-ins (customPolicies
-      // in policy/index.ts:684), so they need the same session-sync.
-      syncSessionPolicyPresetsWithRegistry(sandboxName, loaded.presetName, "add");
-      refreshSandboxPolicyContextFile(sandboxName);
+      await refreshSandboxPolicyContextFile(sandboxName);
     }
     return result !== false;
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(`  Failed to apply preset '${loaded.presetName}': ${message}`);
+  } catch {
+    console.error(`  Failed to apply preset '${loaded.presetName}': validation failed.`);
     return false;
   }
 }
 
-export function listSandboxPolicies(sandboxName: string) {
+export async function listSandboxPolicies(sandboxName: string) {
   const sandboxEntry = registry.getSandbox(sandboxName);
   const builtin = policies.listPresets({ agent: sandboxEntry?.agent ?? null });
-  const custom = policies.listCustomPresets(sandboxName);
+  const custom = await policies.listCustomPresets(sandboxName);
   const allPresets = [...builtin, ...custom];
-  const registryPresets = policies.getAppliedPresets(sandboxName);
 
   // getGatewayPresets returns null when gateway is unreachable, or an
   // array of matched preset names when reachable (possibly empty).
-  const gatewayPresets = policies.getGatewayPresets(sandboxName);
+  const gatewayPresets = await policies.getGatewayPresets(sandboxName);
 
   const provenanceContext = {
-    tierName: sandboxEntry?.policyTier ?? null,
     agentName: sandboxEntry?.agent ?? null,
   };
 
   console.log("");
   console.log(`  Policy presets for sandbox '${sandboxName}':`);
   allPresets.forEach((p: { name: string; description: string }) => {
-    const inRegistry = registryPresets.includes(p.name);
-    const inGateway = gatewayPresets ? gatewayPresets.includes(p.name) : null;
+    const observedInOpenShell = gatewayPresets ? gatewayPresets.includes(p.name) : null;
     console.log(
       formatPolicyListPresetRow({
         preset: p,
         provenanceContext,
-        inRegistry,
-        inGateway,
+        observedInOpenShell,
       }),
     );
   });
-
-  const exclusions = registry.getBaselineExclusions(sandboxName);
-  const exclusionTransition = registry.getBaselineExclusionTransition(sandboxName);
-  if (exclusions.length > 0 || exclusionTransition) {
-    console.log("");
-    console.log("  Baseline exclusions (unsupported egress removed):");
-    const listed = new Map(exclusions.map((exclusion) => [exclusion.key, exclusion]));
-    if (exclusionTransition) {
-      listed.set(exclusionTransition.exclusion.key, exclusionTransition.exclusion);
-    }
-    for (const exclusion of listed.values()) {
-      const isPending = exclusionTransition?.exclusion.key === exclusion.key;
-      // A repair command must remain visible even if the current agent
-      // baseline cannot be loaded. Resolving that baseline is part of the
-      // explicit retry, not a prerequisite for displaying the journal.
-      let currentDigest: string | null | undefined;
-      if (isPending) {
-        currentDigest = null;
-      } else {
-        try {
-          currentDigest = policies.getSandboxBaselineEntryDigest(sandboxName, exclusion.key);
-        } catch {
-          currentDigest = undefined;
-        }
-      }
-      const status = isPending
-        ? `${YW}repair required — interrupted ${exclusionTransition.operation}; rebuild blocked${R}`
-        : currentDigest === undefined
-          ? `${YW}release baseline unreadable — inspection required${R}`
-          : currentDigest === null
-            ? `${YW}baseline entry removed — restore to clear${R}`
-            : currentDigest === exclusion.digest
-              ? "active"
-              : `${YW}baseline changed — re-review required${R}`;
-      console.log(`    - ${exclusion.key} (${status})`);
-      if (isPending) {
-        console.log(
-          `      Re-run: ${CLI_NAME} ${sandboxName} policy ${exclusionTransition.operation} ${exclusion.key}`,
-        );
-      }
-    }
-  }
 
   if (gatewayPresets === null) {
     console.log("");
@@ -589,7 +696,7 @@ export function listSandboxPolicies(sandboxName: string) {
         retryCommand: "policy-list",
       });
     } else {
-      console.log("  ⚠ Could not query gateway — showing local state only.");
+      console.log("  ⚠ Could not query OpenShell — applied policy state is unavailable.");
     }
   }
   console.log("");
@@ -627,20 +734,12 @@ export function listSandboxChannels(sandboxName: string) {
   console.log("");
   console.log(`  Known messaging channels for sandbox '${sandboxName}':`);
   if (availableChannels.length === 0) {
-    console.log(`    (none supported by agent '${agent.name}')`);
+    console.log("    (none supported by this agent)");
   }
   for (const manifest of availableChannels) {
     console.log(`    ${manifest.id} — ${manifest.description ?? manifest.displayName}`);
   }
   console.log("");
-}
-
-function formatAvailableChannelsForAgent(agent: AgentDefinition): string {
-  return (
-    availableManifestChannelsForAgent(agent)
-      .map((manifest) => manifest.id)
-      .join(", ") || "(none)"
-  );
 }
 
 // Map a channel + token-env-key to the OpenShell provider name onboarding
@@ -739,6 +838,7 @@ async function checkMessagingPreEnableHooks(
   channelName: string,
   plan: SandboxMessagingPlan,
   force: boolean,
+  injectedHookRegistry?: MessagingHookRegistry,
 ): Promise<boolean> {
   const requests = MessagingSetupApplier.listPreEnableChecks(plan);
   if (requests.length === 0) return true;
@@ -760,7 +860,9 @@ async function checkMessagingPreEnableHooks(
     return true;
   }
 
-  const hookRegistry = createBuiltInMessagingHookRegistry();
+  const hookRegistry =
+    injectedHookRegistry ??
+    policyChannelDependencies.createMessagingHostForwardPreEnableHookRegistry();
   const currentGatewayName = getSandboxTargetGatewayName(sandboxName);
   const additionalInputs = createMessagingPreEnableHookInputs({
     currentSandbox: sandboxName,
@@ -831,11 +933,18 @@ async function applyChannelAddToGatewayAndRegistry(
   sandboxName: string,
   channelName: string,
   acquired: Record<string, string>,
-): Promise<boolean> {
+  plan: SandboxMessagingPlan,
+  applyPolicyAfterAttachment?: () => Promise<boolean>,
+  upsertMessagingProviders = policyChannelDependencies.upsertMessagingProviders,
+  cleanupCredentialFreePolicy?: () => Promise<boolean>,
+): Promise<boolean | null> {
+  const sandboxAgent = registry.getSandbox(sandboxName)?.agent;
+  const staticProviderType = staticMessagingProviderTypeForChannel(channelName, sandboxAgent);
   const tokenDefs: MessagingTokenDef[] = Object.entries(acquired).map(([envKey, token]) => ({
     name: bridgeProviderName(sandboxName, channelName, envKey),
     envKey,
     token,
+    providerType: staticProviderType ?? MESSAGING_CREDENTIAL_PROVIDER_TYPE,
   }));
   // Bridge channels declare no manifest credentials, so the loop above yields
   // nothing for them. Their provider must be created HERE (same seam onboarding
@@ -843,6 +952,9 @@ async function applyChannelAddToGatewayAndRegistry(
   // deferred rebuild cannot configure it.
   const bridgeDefs = collectMessagingBridgeTokenDefs({
     sandboxName,
+    // Unnormalized: the bridge profile filter owns the unset default and rejects
+    // an agent no profile declares.
+    agent: sandboxAgent,
     enabledChannels: [channelName],
     disabledChannelNames: new Set<string>(),
     getCredential,
@@ -861,6 +973,7 @@ async function applyChannelAddToGatewayAndRegistry(
     console.error(
       "  Paste the secret at the enrollment prompt or export the env var, then re-run.",
     );
+    await cleanupCredentialFreePolicy?.();
     process.exit(1);
   }
   tokenDefs.push(...bridgeDefs);
@@ -872,20 +985,75 @@ async function applyChannelAddToGatewayAndRegistry(
     console.error(
       `  Could not reach the ${CLI_DISPLAY_NAME} OpenShell gateway. Tokens were staged`,
     );
-    console.error("  in env for this run only — re-run after starting the gateway, or run");
-    console.error(`  'openshell gateway start --name ${gatewayName}' manually.`);
+    console.error("  in env for this run only. Rerun after starting the gateway.");
+    console.error(`  ${gatewayStartGuidance(gatewayName)}`);
+    await cleanupCredentialFreePolicy?.();
     process.exit(1);
   }
+  await policyChannelDependencies.revalidateChannelProviderPolicy(sandboxName, gatewayName);
   try {
-    // bestEffort: failures throw (instead of process.exit inside the helper)
-    // so a partial add can be torn down below before exiting.
-    policyChannelDependencies.upsertMessagingProviders(tokenDefs, { bestEffort: true });
-  } catch (err) {
-    console.error(
-      `  ✗ Failed to register '${channelName}' providers with the gateway: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
+    await upsertMessagingProviders(
+      tokenDefs,
+      gatewayName,
+      { replaceExisting: true },
+      {
+        plan,
+        channelName,
+        sandboxAgent,
+        sandboxName,
+        revalidateSandboxIdentity: (operation) => {
+          revalidateMessagingProviderAttachmentTarget(sandboxName, gatewayName);
+          void operation;
+        },
+      },
     );
+    if (applyPolicyAfterAttachment && !(await applyPolicyAfterAttachment())) {
+      return null;
+    }
+  } catch (err) {
+    console.error("  ✗ Failed to register channel providers with the gateway.");
+    if (
+      policyChannelDependencies.isMessagingProviderBindingConflict(err) ||
+      policyChannelDependencies.isMessagingProviderMutationFailure(err)
+    ) {
+      const createdProviderNames = [...(err.createdProviderNames ?? [])];
+      const createdProviders = new Set(createdProviderNames);
+      const replacedProviders = new Set(err.replacedProviderNames ?? []);
+      const cleanup = await policyChannelDependencies.cleanupMessagingProviders(
+        createdProviderNames,
+        sandboxName,
+        gatewayName,
+        () => revalidateMessagingProviderAttachmentTarget(sandboxName, gatewayName),
+      );
+      const updatedProviderNames = err.mutatedProviderNames.filter(
+        (providerName) =>
+          !createdProviders.has(providerName) || replacedProviders.has(providerName),
+      );
+      const originalFailure = redactFullWithUrls(err instanceof Error ? err.message : String(err))
+        .replace(/\s+/gu, " ")
+        .trim()
+        .slice(0, 500);
+      if (originalFailure) console.error(`  ${originalFailure}`);
+      if (updatedProviderNames.length > 0) {
+        const providerNames = updatedProviderNames.map((name) => JSON.stringify(name)).join(", ");
+        console.error(
+          `  ${YW}⚠${R} Provider state may have changed for ${providerNames}; inspect the named provider, correct the gateway failure, then retry the channel add.`, // lgtm[js/clear-text-logging] Validated provider identifiers only.
+        );
+      }
+      if (cleanup.residualProviders.length > 0) {
+        for (const { providerName, error } of cleanup.residualProviders) {
+          const diagnostic = redactFullWithUrls(error.message).replace(/\s+/gu, " ").trim();
+          console.error(
+            `  ${YW}⚠${R} Could not remove newly created provider ${JSON.stringify(providerName)}: ${diagnostic}.`, // lgtm[js/clear-text-logging] Validated provider identifier and fully redacted diagnostic only.
+          );
+          console.error(
+            `  Rerun '${CLI_NAME} ${sandboxName} channels remove ${channelName}' after the gateway recovers.`,
+          );
+        }
+      }
+      await cleanupCredentialFreePolicy?.();
+      process.exit(1);
+    }
     const teardown = await applyChannelRemoveToGatewayAndRegistry(
       sandboxName,
       channelName,
@@ -897,9 +1065,57 @@ async function applyChannelAddToGatewayAndRegistry(
         `  ${YW}⚠${R} Partial provider state may remain; run '${CLI_NAME} ${sandboxName} channels remove ${channelName}' once the gateway is reachable.`,
       );
     }
+    await cleanupCredentialFreePolicy?.();
     process.exit(1);
   }
   return true;
+}
+
+export function revalidateMessagingProviderAttachmentTarget(
+  sandboxName: string,
+  gatewayName: string,
+): void {
+  let expected = registry.getSandbox(sandboxName);
+  if (
+    expected &&
+    (expected.lifecycleGeneration === undefined ||
+      expected.lifecycleLiveIdentityFingerprint === undefined)
+  ) {
+    expected =
+      policyChannelDependencies.recoverMessagingProviderAttachmentIdentity(
+        expected,
+        gatewayName,
+        onboardSession,
+      ) ?? expected;
+  }
+  if (!expected || (expected.gatewayName && expected.gatewayName !== gatewayName)) {
+    throw new Error(
+      `Sandbox '${sandboxName}' has incomplete lifecycle identity for messaging provider attachment.`,
+    );
+  }
+  const lifecycleGeneration = expected.lifecycleGeneration;
+  const expectedFingerprint = expected.lifecycleLiveIdentityFingerprint;
+  if (typeof lifecycleGeneration !== "string" || typeof expectedFingerprint !== "string") {
+    throw new Error(
+      `Sandbox '${sandboxName}' has incomplete lifecycle identity for messaging provider attachment. ` +
+        `Run \`${CLI_NAME} ${sandboxName} rebuild --yes\` to record its lifecycle identity, then rerun this command.`,
+    );
+  }
+  const liveFingerprint = policyChannelDependencies.inspectMessagingProviderAttachmentTarget(
+    sandboxName,
+    gatewayName,
+  );
+  const confirmed = registry.getSandbox(sandboxName);
+  if (
+    liveFingerprint !== expectedFingerprint ||
+    confirmed?.lifecycleGeneration !== lifecycleGeneration ||
+    confirmed.lifecycleLiveIdentityFingerprint !== expectedFingerprint ||
+    (confirmed.gatewayName && confirmed.gatewayName !== gatewayName)
+  ) {
+    throw new Error(
+      `Sandbox '${sandboxName}' changed before messaging provider attachment completed.`,
+    );
+  }
 }
 
 // Remove a channel's bridge providers from the gateway and drop it from the
@@ -924,88 +1140,35 @@ async function applyChannelRemoveToGatewayAndRegistry(
       ...bridgeProviderNamesForChannel(sandboxName, channelName),
     ]),
   ];
+  const gatewayName = getSandboxTargetGatewayName(sandboxName);
 
   if (providerNames.length > 0) {
-    const gatewayName = getSandboxTargetGatewayName(sandboxName);
     const recovery = await recoverNamedGatewayRuntime({ gatewayName });
     if (!recovery.recovered) {
       console.error(
         `  Could not reach the ${CLI_DISPLAY_NAME} OpenShell gateway to delete the bridge.`,
       );
-      console.error(
-        `  Re-run after starting the gateway, or run 'openshell gateway start --name ${gatewayName}'.`,
-      );
+      console.error(`  ${gatewayStartGuidance(gatewayName)} Then rerun this command.`);
       if (!bestEffort) process.exit(1);
       gatewayReachable = false;
       residual.push("gateway-providers");
     }
   }
 
-  // Detach providers from the sandbox before deletion. openshell rejects
-  // `provider delete` with FailedPrecondition when the provider is still
-  // attached to a sandbox; the sandbox image itself only stops referencing
-  // the bridge after the next rebuild, so without an explicit detach the
-  // delete will fail on any sandbox that is still alive at remove-time.
-  // NotFound / NotAttached are treated as success-equivalent because a
-  // previous run may have already detached, or the channel may have been
-  // configured for a sandbox that is no longer alive.
-  const detachFailures: Array<{ name: string; output: string }> = [];
   if (gatewayReachable) {
-    for (const name of providerNames) {
-      const result = runOpenshell(["sandbox", "provider", "detach", sandboxName, name], {
-        ignoreError: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      if (result.status !== 0) {
-        const output = `${result.stdout || ""}${result.stderr || ""}`;
-        if (!/\bNotFound\b|not found|not attached/i.test(output)) {
-          detachFailures.push({ name, output: output.trim() });
-        }
-      }
-    }
-    if (detachFailures.length > 0) {
+    const cleanup = await policyChannelDependencies.cleanupMessagingProviders(
+      providerNames,
+      sandboxName,
+      gatewayName,
+      () => revalidateMessagingProviderAttachmentTarget(sandboxName, gatewayName),
+    );
+    if (cleanup.residualProviders.length > 0) {
       console.error(
-        `  Failed to detach bridge provider(s) from sandbox '${sandboxName}': ${detachFailures.map((f) => f.name).join(", ")}.`,
+        `  Failed to remove bridge provider(s) from the OpenShell gateway: ${cleanup.residualProviders.map(({ providerName }) => providerName).join(", ")}.`,
       );
-      for (const f of detachFailures) {
-        console.error(`    [${f.name}] ${f.output.split("\n").join("\n      ")}`);
-      }
-      if (!bestEffort) {
-        console.error("  Registry not updated; re-run after resolving the gateway error.");
-        process.exit(1);
-      }
-      if (!residual.includes("gateway-providers")) residual.push("gateway-providers");
-    }
-  }
-
-  // Capture each delete's outcome. If any non-NotFound failure surfaces
-  // we must NOT update the registry — otherwise NemoClaw would record
-  // the channel as removed locally while the bridge is still live in
-  // the gateway, which produces a half-configured sandbox the user
-  // can't easily recover. Surface the underlying openshell output so the
-  // operator can see exactly why the delete was rejected.
-  const deleteFailures: Array<{ name: string; output: string }> = [];
-  if (gatewayReachable) {
-    const detachFailedSet = new Set(detachFailures.map((f) => f.name));
-    for (const name of providerNames) {
-      if (!bestEffort && detachFailedSet.has(name)) continue;
-      const result = runOpenshell(["provider", "delete", name], {
-        ignoreError: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      if (result.status !== 0) {
-        const output = `${result.stdout || ""}${result.stderr || ""}`;
-        if (!/\bNotFound\b|not found/i.test(output)) {
-          deleteFailures.push({ name, output: output.trim() });
-        }
-      }
-    }
-    if (deleteFailures.length > 0) {
-      console.error(
-        `  Failed to delete bridge provider(s) from the OpenShell gateway: ${deleteFailures.map((f) => f.name).join(", ")}.`,
-      );
-      for (const f of deleteFailures) {
-        console.error(`    [${f.name}] ${f.output.split("\n").join("\n      ")}`);
+      for (const failure of cleanup.residualProviders) {
+        const diagnostic = redactFullWithUrls(failure.error.message).replace(/\s+/gu, " ").trim();
+        console.error(`    [${failure.providerName}] ${diagnostic}`);
       }
       if (!bestEffort) {
         console.error("  Registry not updated; re-run after resolving the gateway error.");
@@ -1019,6 +1182,7 @@ async function applyChannelRemoveToGatewayAndRegistry(
 }
 
 async function promptAndRebuild(sandboxName: string, actionDesc: string): Promise<boolean> {
+  recordConfigurationResult(sandboxName, "completed", "pending");
   if (isNonInteractive()) {
     console.log("");
     console.log(
@@ -1035,7 +1199,13 @@ async function promptAndRebuild(sandboxName: string, actionDesc: string): Promis
     );
     return false;
   }
+  const gatewayName = telemetryGatewayName(sandboxName);
   await policyChannelDependencies.rebuildSandbox(sandboxName, ["--yes"]);
+  const rebuilt = getTelemetryTarget(sandboxName, gatewayName);
+  if (rebuilt && (rebuilt.outcome !== "completed" || rebuilt.state !== "applied")) {
+    recordTelemetryTarget({ ...rebuilt, scope: "configuration" });
+    return false;
+  }
   return true;
 }
 
@@ -1053,7 +1223,7 @@ async function runMessagingHealthChecksAfterRebuild(
     openclawBridgeHealth: {
       sandboxName,
       executeSandboxCommand: (command, timeoutMs) =>
-        executeSandboxExecCommand(sandboxName, command, timeoutMs),
+        executeSandboxExecCommand(sandboxName, command, timeoutMs, {}),
     },
   });
   try {
@@ -1120,9 +1290,9 @@ async function planSandboxChannelAdd(
     });
     MessagingSetupApplier.writePlanToEnv(plan);
     return plan;
-  } catch (error) {
+  } catch {
     console.error(`  Failed to plan messaging channel '${channelId}'.`);
-    console.error(`  ${error instanceof Error ? error.message : String(error)}`);
+    console.error("  Inspect the redacted channel diagnostics for details.");
     process.exit(1);
   }
 }
@@ -1175,7 +1345,7 @@ export async function persistManifestChannelRemovePlan(
     undefined,
     createBuiltInRenderTemplateResolver(),
   );
-  const plan = await planner.buildChannelRemovePlanFromSandboxEntry({
+  const plan = await planner.buildChannelRemovalTombstonePlanFromSandboxEntry({
     sandboxName,
     agent: agentId,
     channelId,
@@ -1194,7 +1364,6 @@ function buildCredentialAvailability(channelIds: readonly string[]): Record<stri
     for (const input of manifest.inputs) {
       if (input.kind !== "secret" || !input.envKey) continue;
       if (!getMessagingToken(input.envKey)) continue;
-      availability[input.id] = true;
       availability[`${manifest.id}.${input.id}`] = true;
       availability[input.envKey] = true;
     }
@@ -1222,11 +1391,7 @@ function assertAddChannelPlanActive(
   const missing =
     channelPlan?.inputs.filter((input) => input.required && !inputAvailable(input)) ?? [];
   if (missing.length > 0) {
-    console.error(
-      `  Missing required input(s) for channel '${manifest.id}': ${missing
-        .map(formatMissingInput)
-        .join(", ")}.`,
-    );
+    console.error("  Missing required inputs for this channel.");
     if (
       manifest.auth.mode === "host-qr" &&
       getMessagingToken(manifest.credentials[0]?.providerEnvKey)
@@ -1251,31 +1416,30 @@ function inputAvailable(input: SandboxMessagingChannelPlan["inputs"][number]): b
   return typeof input.value === "string" ? input.value.trim().length > 0 : true;
 }
 
-function formatMissingInput(input: SandboxMessagingChannelPlan["inputs"][number]): string {
-  return input.sourceEnv ? `${input.inputId} (${input.sourceEnv})` : input.inputId;
-}
-
 function hydrateAddChannelEnvFromStoredState(sandboxName: string): void {
   const savedSession = safeLoadOnboardSession();
   hydrateMessagingChannelConfig(getStoredMessagingChannelConfig(sandboxName, savedSession));
 }
 
-function discloseChannelPresetScope(
+async function discloseChannelPresetScope(
   sandboxName: string,
   presetName: string,
   presetContent: string,
-): policies.PresetPolicyState | null {
-  const gatewayState = policies.getPresetContentGatewayState(sandboxName, presetContent);
+): Promise<policies.PresetPolicyState | null> {
+  const gatewayState = await policies.getPresetContentGatewayState(sandboxName, presetContent);
   policies.logPresetScopeForState(presetName, presetContent, gatewayState);
   return gatewayState;
 }
 
-function loadValidateAndDiscloseChannelPreset(
+async function loadValidateAndDiscloseChannelPreset(
   sandboxName: string,
   channelName: string,
   verb: "add" | "start",
-): policies.PresetPolicyState | null {
-  const presetContent = policies.loadPresetForSandbox(sandboxName, channelName);
+  messagingConfig?: MessagingChannelConfig | null,
+): Promise<policies.PresetPolicyState | null> {
+  const presetContent = await policies.loadPresetForSandbox(sandboxName, channelName, {
+    messagingConfig,
+  });
   const presetPolicyKeys =
     presetContent === null ? [] : policies.parsePresetPolicyKeys(presetContent);
   if (presetContent === null || presetPolicyKeys.length === 0) {
@@ -1291,7 +1455,7 @@ function loadValidateAndDiscloseChannelPreset(
     );
     process.exit(1);
   }
-  return discloseChannelPresetScope(sandboxName, channelName, presetContent);
+  return await discloseChannelPresetScope(sandboxName, channelName, presetContent);
 }
 
 function safeLoadOnboardSession(): ReturnType<typeof onboardSession.loadSession> {
@@ -1307,7 +1471,7 @@ export async function addSandboxChannel(
   options: ChannelMutationOptions = {},
   dependencies: AddSandboxChannelDependencies = {},
 ): Promise<void> {
-  return withSandboxMutationLock(sandboxName, () =>
+  return withSandboxMutationLockUnlessPreview(sandboxName, options.dryRun, () =>
     addSandboxChannelUnlocked(sandboxName, options, dependencies),
   );
 }
@@ -1323,48 +1487,60 @@ async function addSandboxChannelUnlocked(
   if (!rawChannelArg) {
     console.error(`  Usage: ${CLI_NAME} <sandbox> channels add <channel> [--dry-run]`);
     console.error(`  Valid channels: ${knownManifestChannelNames().join(", ")}`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
   const manifest = resolveChannelManifest(rawChannelArg);
   if (!manifest) {
     console.error(`  Unknown channel '${rawChannelArg}'.`);
     console.error(`  Valid channels: ${knownManifestChannelNames().join(", ")}`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
   const canonical = manifest.id;
 
   const agent = resolveAgentForSandbox(sandboxName);
   if (!channelSupportedByAgent(manifest, agent)) {
-    console.error(
-      `  Channel '${canonical}' does not support agent '${agent.name}' for sandbox '${sandboxName}'.`,
-    );
-    console.error(
-      `  Channel-supported agents: ${formatSupportedMessagingAgentIds(manifest.supportedAgents)}.`,
-    );
-    console.error(
-      `  Channels supported by agent '${agent.name}': ${formatAvailableChannelsForAgent(agent)}.`,
-    );
-    process.exit(1);
+    console.error("  This channel does not support the configured agent.");
+    return await exitConfigurationFailure(sandboxName);
   }
 
   // Disclose before credential collection, conflict prompts, or any gateway /
   // registry mutation. The core apply path rechecks immediately before set.
-  const disclosedPresetState = loadValidateAndDiscloseChannelPreset(sandboxName, canonical, "add");
+  const initialDisclosedPresetState = await loadValidateAndDiscloseChannelPreset(
+    sandboxName,
+    canonical,
+    "add",
+  );
 
   if (dryRun) {
+    recordConfigurationResult(sandboxName, "checked", "unchanged");
     console.log(`  --dry-run: would enable channel '${canonical}' for '${sandboxName}'.`);
     return;
   }
 
   const plan = await planSandboxChannelAdd(sandboxName, canonical, agent, dependencies);
+  const messagingConfig = getMessagingChannelConfigFromPlan(plan);
+  const disclosedPresetState =
+    canonical === "wechat"
+      ? await loadValidateAndDiscloseChannelPreset(sandboxName, canonical, "add", messagingConfig)
+      : initialDisclosedPresetState;
   const acquired = collectManifestCredentials(manifest);
   if (!(await checkChannelAddConflict(sandboxName, canonical, acquired, force))) {
+    recordConfigurationResult(sandboxName, "cancelled", "unchanged");
     return; // user aborted; nothing registered or widened
   }
   // Credential axis passed; now channel-owned pre-enable hooks can catch
   // channel-specific conflicts before provider/policy mutation.
-  if (!(await checkMessagingPreEnableHooks(sandboxName, canonical, plan, force))) {
+  if (
+    !(await checkMessagingPreEnableHooks(
+      sandboxName,
+      canonical,
+      plan,
+      force,
+      dependencies.preEnableHookRegistry,
+    ))
+  ) {
+    recordConfigurationResult(sandboxName, "cancelled", "unchanged");
     return; // user aborted; nothing registered or widened
   }
   assertAddChannelPlanActive(sandboxName, manifest, plan);
@@ -1374,16 +1550,25 @@ async function addSandboxChannelUnlocked(
   // operator complete pairing after rebuild.
   if (manifest.auth.mode === "in-sandbox-qr") {
     if (
-      !applyChannelPresetIfAvailable(sandboxName, canonical, "add", {
+      !(await applyChannelPresetIfAvailable(sandboxName, canonical, "add", {
         disclosedPresetState,
-      })
+        messagingConfig,
+      }))
     ) {
-      process.exit(1);
+      return await exitConfigurationFailure(sandboxName);
     }
-    await applyChannelAddToGatewayAndRegistry(sandboxName, canonical, {});
+    await applyChannelAddToGatewayAndRegistry(
+      sandboxName,
+      canonical,
+      {},
+      plan,
+      undefined,
+      dependencies.upsertMessagingProviders,
+    );
     if (!MessagingHostStateApplier.applyPlanToRegistry(sandboxName, plan)) {
       console.error(`  ${YW}⚠${R} Could not persist messaging plan for '${sandboxName}'.`);
-      process.exit(1);
+      await removeChannelPresetIfPresent(sandboxName, canonical);
+      return await exitConfigurationFailure(sandboxName);
     }
     console.log("");
     const help = manifest.enrollmentHelp ?? manifest.inputs[0]?.prompt?.help;
@@ -1399,8 +1584,13 @@ async function addSandboxChannelUnlocked(
     }
     const rebuilt = await promptAndRebuild(sandboxName, `add '${canonical}'`);
     if (rebuilt) {
-      ensureMessagingHostForwardAfterRebuild(sandboxName, plan);
+      if (!(await ensureMessagingHostForwardAfterRebuild(sandboxName, plan))) {
+        throw new Error(
+          `Messaging host forward could not be verified for '${sandboxName}'; channel operation is incomplete. Run 'nemoclaw ${sandboxName} recover' to retry forwarding.`,
+        );
+      }
       await runMessagingHealthChecksAfterRebuild(sandboxName, plan);
+      recordConfigurationResult(sandboxName, "completed", "applied");
     }
     return;
   }
@@ -1408,9 +1598,12 @@ async function addSandboxChannelUnlocked(
   const channelDef = getChannelDef(canonical);
   if (!channelDef) {
     console.error(`  Unknown channel '${canonical}'.`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
   const priorEntry = registry.getSandbox(sandboxName);
+  const priorMessagingConfig = getMessagingChannelConfigFromPlan(
+    registry.getHydratedMessagingPlanFromEntry(priorEntry),
+  );
   const wasAlreadyEnabled = registry
     .getConfiguredMessagingChannelsFromEntry(priorEntry)
     .includes(canonical);
@@ -1420,45 +1613,67 @@ async function addSandboxChannelUnlocked(
     const existing = getCredential(key);
     if (existing != null) priorCreds[key] = existing;
   }
-  persistChannelTokens(acquired);
-  // Push to the gateway and update the registry NOW so that answering
-  // "rebuild later" (or running non-interactively) does not silently
-  // discard the change. Pre-fix this was safe because saveCredential()
-  // wrote credentials.json; with env-only persistence, exiting before
-  // the rebuild used to drop the queued token.
+  // Confirm credential-free egress before creating or attaching any provider.
+  // OpenShell requires providers to exist before the binding can be applied, so
+  // the bound policy is applied as a second stage after attachment.
+  const cleanupCredentialFreePolicy = wasAlreadyEnabled
+    ? undefined
+    : async () => await removeChannelPresetIfPresent(sandboxName, canonical);
+  if (
+    !wasAlreadyEnabled &&
+    !(await applyChannelPresetIfAvailable(sandboxName, canonical, "add", {
+      disclosedPresetState,
+      includeMessagingCredentialBindings: false,
+      messagingConfig,
+    }))
+  ) {
+    return await exitConfigurationFailure(sandboxName);
+  }
   const registeredBridge = await applyChannelAddToGatewayAndRegistry(
     sandboxName,
     canonical,
     acquired,
+    plan,
+    async () =>
+      await applyChannelPresetIfAvailable(sandboxName, canonical, "add", {
+        disclosedPresetState,
+        messagingConfig,
+      }),
+    dependencies.upsertMessagingProviders,
+    cleanupCredentialFreePolicy,
   );
+  if (registeredBridge === null) {
+    await rollbackChannelAdd(sandboxName, channelDef, canonical, plan, {
+      wasAlreadyEnabled,
+      priorCreds,
+      priorMessagingConfig,
+    });
+    return await exitConfigurationFailure(sandboxName);
+  }
   if (registeredBridge) {
     console.log(`  ${G}✓${R} Registered ${canonical} bridge with the OpenShell gateway.`);
   }
-
-  if (
-    !applyChannelPresetIfAvailable(sandboxName, canonical, "add", {
-      disclosedPresetState,
-    })
-  ) {
-    await rollbackChannelAdd(sandboxName, channelDef, canonical, {
-      wasAlreadyEnabled,
-      priorCreds,
-    });
-    process.exit(1);
-  }
+  persistChannelTokens(acquired);
 
   if (!MessagingHostStateApplier.applyPlanToRegistry(sandboxName, plan)) {
     console.error(`  ${YW}⚠${R} Could not persist messaging plan for '${sandboxName}'.`);
-    console.error(
-      "  Earlier gateway or policy side effects may already have run, but durable channel state was not saved.",
-    );
-    process.exit(1);
+    await rollbackChannelAdd(sandboxName, channelDef, canonical, plan, {
+      wasAlreadyEnabled,
+      priorCreds,
+      priorMessagingConfig,
+    });
+    return await exitConfigurationFailure(sandboxName);
   }
 
   const rebuilt = await promptAndRebuild(sandboxName, `add '${canonical}'`);
   if (rebuilt) {
-    ensureMessagingHostForwardAfterRebuild(sandboxName, plan);
+    if (!(await ensureMessagingHostForwardAfterRebuild(sandboxName, plan))) {
+      throw new Error(
+        `Messaging host forward could not be verified for '${sandboxName}'; channel operation is incomplete. Run 'nemoclaw ${sandboxName} recover' to retry forwarding.`,
+      );
+    }
     await runMessagingHealthChecksAfterRebuild(sandboxName, plan);
+    recordConfigurationResult(sandboxName, "completed", "applied");
   }
 }
 
@@ -1466,9 +1681,11 @@ async function rollbackChannelAdd(
   sandboxName: string,
   channel: ChannelDef,
   canonical: string,
+  plan: SandboxMessagingPlan,
   snapshot: {
     wasAlreadyEnabled: boolean;
     priorCreds: Record<string, string>;
+    priorMessagingConfig: MessagingChannelConfig | null;
   },
 ): Promise<{ ok: boolean; residual: string[] }> {
   if (snapshot.wasAlreadyEnabled) {
@@ -1480,6 +1697,13 @@ async function rollbackChannelAdd(
       persistChannelTokens(snapshot.priorCreds);
     }
     const residual: string[] = ["gateway-providers"];
+    if (
+      !(await applyChannelPresetIfAvailable(sandboxName, canonical, "add", {
+        messagingConfig: snapshot.priorMessagingConfig,
+      }))
+    ) {
+      residual.push("network-policy");
+    }
     console.error(
       `  ${YW}⚠${R} Rollback could not fully clean ${residual.join(", ")}; run '${CLI_NAME} ${sandboxName} channels remove ${canonical}' once the gateway is reachable.`,
     );
@@ -1496,10 +1720,24 @@ async function rollbackChannelAdd(
           name: bridgeProviderName(sandboxName, canonical, envKey),
           envKey,
           token,
+          providerType: MESSAGING_CREDENTIAL_PROVIDER_TYPE,
         }));
-        policyChannelDependencies.upsertMessagingProviders(priorTokenDefs, {
-          bestEffort: true,
-        });
+        await policyChannelDependencies.upsertMessagingProviders(
+          priorTokenDefs,
+          getSandboxTargetGatewayName(sandboxName),
+          { replaceExisting: true },
+          {
+            plan,
+            channelName: canonical,
+            sandboxAgent: registry.getSandbox(sandboxName)?.agent,
+            sandboxName,
+            revalidateSandboxIdentity: () =>
+              revalidateMessagingProviderAttachmentTarget(
+                sandboxName,
+                getSandboxTargetGatewayName(sandboxName),
+              ),
+          },
+        );
       } catch (err) {
         console.error(
           `  ${YW}⚠${R} Failed to restore gateway providers for '${canonical}': ${
@@ -1508,6 +1746,7 @@ async function rollbackChannelAdd(
         );
       }
     }
+    recordConfigurationResult(sandboxName, "failed", "partial");
     return { ok: false, residual };
   }
 
@@ -1515,6 +1754,7 @@ async function rollbackChannelAdd(
     `  ${YW}⚠${R} Rolling back '${canonical}' bridge registration to keep messaging plan and policy state aligned.`,
   );
   clearChannelTokens(channel);
+  await removeChannelPresetIfPresent(sandboxName, canonical);
   const result = await applyChannelRemoveToGatewayAndRegistry(
     sandboxName,
     canonical,
@@ -1526,21 +1766,41 @@ async function rollbackChannelAdd(
       `  ${YW}⚠${R} Rollback could not fully clean ${result.residual.join(", ")}; run '${CLI_NAME} ${sandboxName} channels remove ${canonical}' once the gateway is reachable.`,
     );
   }
+  recordTelemetryTarget({
+    scope: "configuration",
+    sandboxName,
+    gatewayName: telemetryGatewayName(sandboxName),
+    outcome: "failed",
+    state: result.ok ? "unchanged" : "partial",
+  });
   return result;
 }
 
-export function applyChannelPresetIfAvailable(
+export async function applyChannelPresetIfAvailable(
   sandboxName: string,
   channelName: string,
   retryAction: "add" | "start" = "add",
-  options: { disclosedPresetState?: policies.PresetPolicyState | null } = {},
-): boolean {
+  options: {
+    disclosedPresetState?: policies.PresetPolicyState | null;
+    includeMessagingCredentialBindings?: boolean;
+    messagingConfig?: MessagingChannelConfig | null;
+  } = {},
+): Promise<boolean> {
   try {
+    const includeMessagingCredentialBindings =
+      options.includeMessagingCredentialBindings === undefined
+        ? true
+        : options.includeMessagingCredentialBindings;
     const applied = Object.prototype.hasOwnProperty.call(options, "disclosedPresetState")
-      ? policies.applyPreset(sandboxName, channelName, {
+      ? await policies.applyPreset(sandboxName, channelName, {
           disclosedPresetState: options.disclosedPresetState,
+          includeMessagingCredentialBindings,
+          messagingConfig: options.messagingConfig,
         })
-      : policies.applyPreset(sandboxName, channelName);
+      : await policies.applyPreset(sandboxName, channelName, {
+          includeMessagingCredentialBindings,
+          messagingConfig: options.messagingConfig,
+        });
     if (!applied) {
       console.error(
         `  ${YW}⚠${R} Cannot enable channel '${channelName}': policy preset failed to apply.`,
@@ -1550,12 +1810,10 @@ export function applyChannelPresetIfAvailable(
       );
       return false;
     }
-    syncSessionPolicyPresetsWithRegistry(sandboxName, channelName, "add");
-    refreshSandboxPolicyContextFile(sandboxName);
+    await refreshSandboxPolicyContextFile(sandboxName);
     return true;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error(`  ${YW}⚠${R} Failed to apply '${channelName}' policy preset: ${msg}`);
+  } catch {
+    console.error(`  ${YW}⚠${R} Failed to apply '${channelName}' policy preset.`);
     console.error(
       `    Restore the preset YAML and re-run: ${CLI_NAME} ${sandboxName} channels ${retryAction} ${channelName}`,
     );
@@ -1563,27 +1821,18 @@ export function applyChannelPresetIfAvailable(
   }
 }
 
-function getSandboxChannelStatePaths(agent: AgentDefinition, channelName: string): string[] {
+function getSandboxChannelStatePaths(
+  agent: AgentDefinition,
+  channelName: string,
+): readonly string[] {
   const configDir = agent.configPaths.dir;
-  const stateDirs = new Set(agent.stateDirs);
-  const paths: string[] = [];
-  const isHermesWhatsapp = agent.name === "hermes" && channelName === "whatsapp";
-  if (stateDirs.has("platforms")) {
-    paths.push(`${configDir}/platforms/${channelName}`);
+  const manifest = messagingManifestRegistry.get(channelName);
+  if (manifest && !isMessagingChannelSupportedByAgent(manifest, agent)) {
+    return [];
   }
-  if (isHermesWhatsapp && stateDirs.has("profiles")) {
-    paths.push(`${configDir}/profiles/dashboard-home/platforms/whatsapp/session`);
-  }
-  // Retain cleanup for the pre-profile Dashboard home while Hermes startup
-  // still treats it as migration input. This prevents legacy credentials from
-  // being migrated back into the canonical profile during a later rebuild.
-  if (isHermesWhatsapp && stateDirs.has("dashboard-home")) {
-    paths.push(`${configDir}/dashboard-home/platforms/whatsapp/session`);
-  }
-  if (paths.length === 0 && stateDirs.has(channelName)) {
-    paths.push(`${configDir}/${channelName}`);
-  }
-  return paths;
+  const messagingAgentId = tryGetMessagingAgentId(agent, messagingManifestRegistry.list());
+  const manifestStateDirs = messagingAgentId ? manifest?.state?.[messagingAgentId] : undefined;
+  return (manifestStateDirs ?? []).map((stateDir) => `${configDir}/${stateDir}`);
 }
 
 function isSafeChannelStatePath(p: string): boolean {
@@ -1593,27 +1842,111 @@ function isSafeChannelStatePath(p: string): boolean {
 }
 
 const CHANNEL_CLEAR_SENTINEL = "NEMOCLAW_CHANNEL_CLEAR_OK";
+const STOPPED_WECHAT_CLEANUP_FAILURE_GUIDANCE = {
+  "sandbox-registry-unavailable": "Restore the NemoClaw sandbox registry entry.",
+  "provider-cleanup-unavailable": "Restore the selected runtime provider's cleanup capability.",
+  "state-paths-invalid": "Restore the channel's declared state-path contract.",
+  "runtime-discovery-failed": "Restore access to the selected runtime provider.",
+  "no-eligible-stopped-runtime": "Restore the registered stopped OpenShell container.",
+  "runtime-ownership-invalid": "Reconcile the sandbox registry and runtime resource identity.",
+  "runtime-inspection-failed": "Restore inspection access for the stopped runtime resource.",
+  "runtime-not-stopped": "Stop the registered sandbox container before retrying removal.",
+  "state-resource-unavailable": "Restore the single writable runtime state resource at /sandbox.",
+  "cleanup-helper-image-unavailable": "Restore the pinned NemoClaw cleanup image locally.",
+  "cleanup-helper-ownership-invalid": "Remove the conflicting cleanup helper container.",
+  "cleanup-helper-reconciliation-failed": "Reconcile the named cleanup helper container.",
+  "cleanup-state-tree-unsafe":
+    "Inspect the stopped sandbox volume; recreate the sandbox if its state tree is untrusted.",
+  "cleanup-deletion-unconfirmed": "Restore writable access to the stopped sandbox volume.",
+  "cleanup-helper-failed": "Inspect the stopped sandbox and selected runtime provider.",
+  "runtime-revalidation-failed": "Reconcile the stopped container identity and state.",
+  "lifecycle-authority-unavailable": "Finish the active lifecycle transition or repair its lock.",
+} as const;
 
-// Wipe the durable per-channel state inside the sandbox before rebuild so
-// the state_dirs backup does not restore an auth blob the operator just
-// asked NemoClaw to forget. Returns true when no cleanup was needed OR
-// when the in-sandbox rm produced our success sentinel; false otherwise.
-// Tries `openshell sandbox exec` first and falls back to SSH for transient
-// wrapper hiccups (mirrors the pattern in process-recovery.ts:286-296).
-// Fixes #3998.
-function clearSandboxChannelDurableState(sandboxName: string, channelName: string): boolean {
+type StoppedWechatCleanupFailure = Exclude<
+  ReturnType<(typeof policyChannelDependencies)["clearStoppedSandboxStateRoots"]>,
+  { readonly cleared: true }
+>;
+
+function stoppedWechatCleanupFailureGuidance(
+  sandboxName: string,
+  cleanup: StoppedWechatCleanupFailure,
+): string {
+  if (
+    cleanup.cleanupHelperName &&
+    (cleanup.failure === "cleanup-helper-ownership-invalid" ||
+      cleanup.failure === "cleanup-helper-reconciliation-failed")
+  ) {
+    return (
+      `Inspect or remove cleanup helper '${cleanup.cleanupHelperName}' ` +
+      `for sandbox '${sandboxName}'.`
+    );
+  }
+  return STOPPED_WECHAT_CLEANUP_FAILURE_GUIDANCE[cleanup.failure];
+}
+
+/**
+ * Wipe durable channel state before rebuild can preserve an obsolete auth blob.
+ * OpenShell owns running-sandbox execution.
+ * OpenClaw WeChat selects its owned stopped-state cleanup before command execution.
+ * Fixes #3998.
+ */
+async function clearSandboxChannelDurableState(
+  sandboxName: string,
+  channelName: string,
+): Promise<boolean> {
   const agent = resolveAgentForSandbox(sandboxName);
-  const paths = getSandboxChannelStatePaths(agent, channelName).filter(isSafeChannelStatePath);
+  const paths = getSandboxChannelStatePaths(agent, channelName);
+  if (!paths.every(isSafeChannelStatePath)) {
+    console.error(`  ${YW}⚠${R} Refusing unsafe '${channelName}' channel state cleanup path.`);
+    return false;
+  }
   if (paths.length === 0) return true;
 
   const quoted = paths.map((p) => shellQuote(p)).join(" ");
   const cmd = `rm -rf -- ${quoted} && printf '%s\\n' ${shellQuote(CHANNEL_CLEAR_SENTINEL)}`;
-  const sentinelSeen = (result: { stdout?: string | null } | null): boolean =>
-    !!result && typeof result.stdout === "string" && result.stdout.includes(CHANNEL_CLEAR_SENTINEL);
+  const sentinelSeen = (result: { status: number; stdout?: string | null } | null): boolean =>
+    !!result &&
+    result.status === 0 &&
+    typeof result.stdout === "string" &&
+    result.stdout.includes(CHANNEL_CLEAR_SENTINEL);
 
-  let result = executeSandboxExecCommand(sandboxName, cmd);
-  if (!sentinelSeen(result)) {
-    result = executeSandboxCommand(sandboxName, cmd);
+  if (agent.name === "openclaw" && channelName === "wechat") {
+    const stoppedCleanup = policyChannelDependencies.clearStoppedSandboxStateRoots(
+      sandboxName,
+      paths,
+    );
+    if (stoppedCleanup.cleared) {
+      console.log(`  ${G}✓${R} Cleared stopped-sandbox '${channelName}' channel state.`);
+      return true;
+    }
+    if (
+      ![
+        "runtime-not-stopped",
+        "provider-cleanup-unavailable",
+        "sandbox-registry-unavailable",
+        "no-eligible-stopped-runtime",
+      ].includes(stoppedCleanup.failure)
+    ) {
+      console.error(
+        `  ${YW}⚠${R} Stopped-runtime cleanup failed (${stoppedCleanup.failure}). ` +
+          `${stoppedWechatCleanupFailureGuidance(sandboxName, stoppedCleanup)} Then retry removal.`,
+      );
+      return false;
+    }
+  }
+  let result: Awaited<ReturnType<typeof executeSandboxExecCommand>>;
+  try {
+    result = await executeSandboxExecCommand(sandboxName, cmd);
+  } catch (error) {
+    if (!(error instanceof SandboxCommandTransportError)) throw error;
+    console.error(
+      `  ${YW}⚠${R} Could not clear in-sandbox '${channelName}' channel state: ${error.message}`,
+    );
+    console.error(
+      `    Restore sandbox lifecycle access, then re-run: ${CLI_NAME} ${sandboxName} channels remove ${channelName}`,
+    );
+    return false;
   }
   if (!sentinelSeen(result)) {
     console.error(
@@ -1625,91 +1958,39 @@ function clearSandboxChannelDurableState(sandboxName: string, channelName: strin
   return true;
 }
 
-// Mirror a registry-side preset add/remove into `session.policyPresets`.
-// Without this, a later `rebuild` re-enters onboard resume, reads the
-// stale session, and narrows the preset back away — see #3437 follow-up.
-// Best-effort: registry has already succeeded; failure paths log and
-// swallow so the caller's flow is never broken by a session I/O error.
-function syncSessionPolicyPresetsWithRegistry(
-  sandboxName: string,
-  presetName: string,
-  action: "add" | "remove",
-): void {
-  let session: ReturnType<typeof onboardSession.loadSession>;
-  try {
-    session = onboardSession.loadSession();
-  } catch {
-    return;
-  }
-  // No session = nothing to sync. Foreign sandbox = leave its intent alone.
-  if (!session) return;
-  if (session.sandboxName !== sandboxName) return;
-
-  const current = Array.isArray(session.policyPresets) ? session.policyPresets : [];
-  const has = current.includes(presetName);
-  // Skip the file write when the desired state already holds.
-  if (action === "add" && has) return;
-  if (action === "remove" && !has) return;
-
-  try {
-    onboardSession.updateSession((s) => {
-      const arr = Array.isArray(s.policyPresets) ? [...s.policyPresets] : [];
-      if (action === "add") {
-        if (!arr.includes(presetName)) arr.push(presetName);
-      } else {
-        const idx = arr.indexOf(presetName);
-        if (idx >= 0) arr.splice(idx, 1);
-      }
-      s.policyPresets = arr;
-      return s;
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error(
-      `  ${YW}⚠${R} Could not record '${presetName}' preset ${action} in onboard session: ${msg}`,
-    );
-    console.error(
-      `    Registry is consistent; rerun '${CLI_NAME} ${sandboxName} policy-${action === "add" ? "add" : "remove"} ${presetName}' after rebuild if needed.`,
-    );
-  }
-}
-
 // Mirror of applyChannelPresetIfAvailable. When the channel-named built-in
 // preset is currently applied to the sandbox, un-apply it so `policy-list`
 // no longer reports it active and the L7 proxy stops allow-listing the
-// channel's upstream API (defense-in-depth: bridge is gone, egress to
-// api.telegram.org / discord.com / slack.com should follow). Warns but does
-// not abort the remove flow — the bridge teardown has already succeeded;
-// the operator can run `policy-remove <channel>` manually if cleanup falters.
-export function removeChannelPresetIfPresent(sandboxName: string, channelName: string): void {
+// channel's upstream API. Removal marks the channel disabled before this
+// policy release, so a later provider failure remains retryable.
+export async function removeChannelPresetIfPresent(
+  sandboxName: string,
+  channelName: string,
+): Promise<boolean> {
   const builtinPresets = new Set(policies.listPresets().map((p) => p.name));
   if (!builtinPresets.has(channelName)) {
-    syncSessionPolicyPresetsWithRegistry(sandboxName, channelName, "remove");
-    return;
+    return true;
   }
-  if (!policies.getAppliedPresets(sandboxName).includes(channelName)) {
-    syncSessionPolicyPresetsWithRegistry(sandboxName, channelName, "remove");
-    return;
+  if (!(await policies.getAppliedPresets(sandboxName)).includes(channelName)) {
+    return true;
   }
   try {
-    const removed = policies.removePreset(sandboxName, channelName);
+    const removed = await policies.removePreset(sandboxName, channelName);
     if (!removed) {
-      console.error(
-        `  ${YW}⚠${R} Channel '${channelName}' bridge removed but its policy preset failed to un-apply.`,
-      );
+      console.error(`  ${YW}⚠${R} Channel '${channelName}' policy preset failed to un-apply.`);
       console.error(
         `    Run manually after rebuild with: ${CLI_NAME} ${sandboxName} policy remove ${channelName}`,
       );
-    } else {
-      syncSessionPolicyPresetsWithRegistry(sandboxName, channelName, "remove");
-      refreshSandboxPolicyContextFile(sandboxName);
+      return false;
     }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error(`  ${YW}⚠${R} Failed to remove '${channelName}' policy preset: ${msg}`);
+    await refreshSandboxPolicyContextFile(sandboxName);
+    return true;
+  } catch {
+    console.error(`  ${YW}⚠${R} Failed to remove '${channelName}' policy preset.`);
     console.error(
       `    Run manually after rebuild with: ${CLI_NAME} ${sandboxName} policy remove ${channelName}`,
     );
+    return false;
   }
 }
 
@@ -1717,7 +1998,7 @@ export async function removeSandboxChannel(
   sandboxName: string,
   options: ChannelMutationOptions = {},
 ): Promise<void> {
-  return withSandboxMutationLock(sandboxName, () =>
+  return withSandboxMutationLockUnlessPreview(sandboxName, options.dryRun, () =>
     removeSandboxChannelUnlocked(sandboxName, options),
   );
 }
@@ -1731,41 +2012,59 @@ async function removeSandboxChannelUnlocked(
   if (!rawChannelArg) {
     console.error(`  Usage: ${CLI_NAME} <sandbox> channels remove <channel> [--dry-run]`);
     console.error(`  Valid channels: ${knownChannelNames().join(", ")}`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
   const channel = getChannelDef(rawChannelArg);
   if (!channel) {
     console.error(`  Unknown channel '${rawChannelArg}'.`);
     console.error(`  Valid channels: ${knownChannelNames().join(", ")}`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
   const canonical = rawChannelArg.trim().toLowerCase();
 
   if (dryRun) {
+    recordConfigurationResult(sandboxName, "checked", "unchanged");
     console.log(`  --dry-run: would remove channel '${canonical}' for '${sandboxName}'.`);
     return;
   }
 
   const tokenKeys = getChannelTokenKeys(channel);
-  const isQrChannel = channelUsesInSandboxQrPairing(channel);
+  const requiresStateCleanupBeforeTeardown =
+    channelUsesInSandboxQrPairing(channel) || canonical === "wechat";
 
   const registryEntry = registry.getSandbox(sandboxName);
-  let sessionForSandbox: ReturnType<typeof onboardSession.loadSession> = null;
-  try {
-    sessionForSandbox = onboardSession.loadSession();
-  } catch {
-    sessionForSandbox = null;
+  let hasChannelResidue = registry
+    .getConfiguredMessagingChannelsFromEntry(registryEntry)
+    .includes(canonical);
+  const existingPlan = registryEntry?.messaging?.plan;
+  if (
+    registryEntry &&
+    channelUsesInSandboxQrPairing(channel) &&
+    !hasChannelResidue &&
+    !existingPlan?.channels.some((candidate) => candidate.channelId === canonical)
+  ) {
+    const gatewayPresets = await policies.getGatewayPresets(sandboxName);
+    if (gatewayPresets === null) {
+      console.error(`  Could not inspect the applied policy for '${sandboxName}'.`);
+      console.error(
+        `  Restore gateway access, then retry: ${CLI_NAME} ${sandboxName} channels remove ${canonical}`,
+      );
+      return await exitConfigurationFailure(sandboxName);
+    }
+    hasChannelResidue = gatewayPresets.includes(canonical);
+    if (!hasChannelResidue) {
+      console.log(
+        `  Channel '${canonical}' is not configured for '${sandboxName}'. Nothing to do.`,
+      );
+      recordConfigurationResult(sandboxName, "no_change", "unchanged");
+      return;
+    }
+  } else {
+    hasChannelResidue ||= (await policies.getAppliedPresets(sandboxName)).includes(canonical);
   }
-  const sessionPolicyPresets =
-    sessionForSandbox?.sandboxName === sandboxName && Array.isArray(sessionForSandbox.policyPresets)
-      ? sessionForSandbox.policyPresets
-      : [];
-  const hasChannelResidue =
-    registry.getConfiguredMessagingChannelsFromEntry(registryEntry).includes(canonical) ||
-    (registryEntry?.policies || []).includes(canonical) ||
-    sessionPolicyPresets.includes(canonical) ||
-    policies.getAppliedPresets(sandboxName).includes(canonical);
+  const recoverPhysicalWechatResidue =
+    canonical === "wechat" && resolveAgentForSandbox(sandboxName).name === "openclaw";
 
   // The public Google Chat endpoint must stop before credentials, providers,
   // policy, or durable plan state change. Otherwise a partial teardown leaves
@@ -1781,54 +2080,111 @@ async function removeSandboxChannelUnlocked(
       console.error(
         `  No channel configuration or credentials were changed; fix the tunnel teardown and re-run: ${CLI_NAME} ${sandboxName} channels remove ${canonical}`,
       );
-      process.exit(1);
+      return await exitConfigurationFailure(sandboxName);
     }
   }
 
-  // QR-paired channels store auth blobs inside the sandbox that survive a
-  // rebuild via the state_dirs backup. Tear those down FIRST so a cleanup
-  // failure leaves the registry/policy untouched — the operator can re-run
-  // after starting the sandbox. Bailing here is the only way to keep
-  // #3998 from recurring on cleanup error. Skip the cleanup attempt entirely
-  // when the registry/policy show no residue — `channels remove` on a
-  // never-configured/already-clean sandbox must remain a quiet no-op even
-  // when the sandbox is stopped (#4001 review).
+  // Channels with durable account or session state store auth blobs inside
+  // the sandbox that survive a rebuild via complete native-home persistence.
+  // Tear those down FIRST so a cleanup failure leaves registry/policy untouched.
+  // OpenClaw WeChat can additionally recover through a provider-owned stopped-state
+  // helper because the same missing account file may block its entrypoint.
+  // Bailing here is the only way to keep #3998 from recurring on cleanup
+  // error. OpenClaw WeChat also checks for physical residue after an earlier
+  // interrupted removal erased its logical plan or policy record. A missing
+  // registry or unavailable stopped-state cleanup does not prove durable state is absent.
   if (
-    isQrChannel &&
-    hasChannelResidue &&
-    !clearSandboxChannelDurableState(sandboxName, canonical)
+    requiresStateCleanupBeforeTeardown &&
+    (hasChannelResidue || recoverPhysicalWechatResidue) &&
+    !(await clearSandboxChannelDurableState(sandboxName, canonical))
   ) {
     console.error(
       `  Refusing to proceed: '${canonical}' session state is still inside the sandbox.`,
     );
     console.error(
-      `    Start the sandbox, then re-run: ${CLI_NAME} ${sandboxName} channels remove ${canonical}`,
+      `    Restore sandbox lifecycle access or follow the cleanup diagnostic above, then re-run: ${CLI_NAME} ${sandboxName} channels remove ${canonical}`,
     );
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
+  const configuredChannels = registry.getConfiguredMessagingChannelsFromEntry(registryEntry);
+  let disabledAgentConfigPlan: SandboxMessagingPlan | null = null;
+  let removalPlanPersisted = false;
+  const existingRemoval = existingPlan?.channels.some(
+    (candidate) => candidate.channelId === canonical && candidate.pendingRemoval === true,
+  );
+  if (existingPlan && existingRemoval) {
+    disabledAgentConfigPlan = existingPlan;
+    removalPlanPersisted = true;
+    recordConfigurationResult(sandboxName, "completed", "pending");
+    removeDisabledChannelAgentConfigOrExit(sandboxName, canonical, existingPlan);
+  } else if (
+    registryEntry?.messaging?.plan &&
+    configuredChannels.includes(canonical) &&
+    !registry.getDisabledChannels(sandboxName).includes(canonical)
+  ) {
+    const disabledPlan = await persistManifestChannelDisabledPlan(sandboxName, canonical, true);
+    if (!disabledPlan) {
+      console.error(`  Could not mark '${canonical}' disabled before removing it.`);
+      return await exitConfigurationFailure(sandboxName);
+    }
+    recordConfigurationResult(sandboxName, "completed", "pending");
+    const removalPlan = markPlanChannelPendingRemoval(disabledPlan, canonical);
+    if (!MessagingHostStateApplier.applyPlanToRegistry(sandboxName, removalPlan)) {
+      console.error(`  ${YW}⚠${R} Could not persist messaging removal for '${sandboxName}'.`);
+      return await exitConfigurationFailure(sandboxName);
+    }
+    disabledAgentConfigPlan = removalPlan;
+    removalPlanPersisted = true;
+    recordConfigurationResult(sandboxName, "completed", "pending");
+    removeDisabledChannelAgentConfigOrExit(sandboxName, canonical, disabledAgentConfigPlan);
+  }
+
+  if (!(await removeChannelPresetIfPresent(sandboxName, canonical))) {
+    console.error(
+      `  ${YW}⚠${R} Channel '${canonical}' remains disabled while policy cleanup is incomplete.`,
+    );
+    console.error(
+      `  Resolve the policy error, then re-run: ${CLI_NAME} ${sandboxName} channels remove ${canonical}`,
+    );
+    return await exitConfigurationFailure(sandboxName);
+  }
+  const teardown = await applyChannelRemoveToGatewayAndRegistry(sandboxName, canonical, tokenKeys, {
+    bestEffort: true,
+  });
+  if (!teardown.ok) {
+    console.error(
+      `  ${YW}⚠${R} Channel '${canonical}' remains disabled while ${teardown.residual.join(", ")} cleanup is incomplete.`,
+    );
+    console.error(
+      `  Resolve the gateway error, then re-run: ${CLI_NAME} ${sandboxName} channels remove ${canonical}`,
+    );
+    return await exitConfigurationFailure(sandboxName);
+  }
   clearChannelTokens(channel);
-  await applyChannelRemoveToGatewayAndRegistry(sandboxName, canonical, tokenKeys);
   if (tokenKeys.length > 0) {
     console.log(`  ${G}✓${R} Removed ${canonical} bridge from the OpenShell gateway.`);
   } else {
     console.log(`  ${G}✓${R} Removed ${canonical} channel.`);
   }
 
-  removeChannelPresetIfPresent(sandboxName, canonical);
-  if (!(await persistManifestChannelRemovePlan(sandboxName, canonical))) {
+  if (!removalPlanPersisted && !(await persistManifestChannelRemovePlan(sandboxName, canonical))) {
     console.error(`  ${YW}⚠${R} Could not persist messaging plan for '${sandboxName}'.`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
   // Token-based channels: best-effort tidy of any leftover dir. Token
   // revocation already prevents the bot from authenticating, so a
   // failure here is a warning, not a bail.
-  if (!isQrChannel) {
-    clearSandboxChannelDurableState(sandboxName, canonical);
+  if (!requiresStateCleanupBeforeTeardown) {
+    await clearSandboxChannelDurableState(sandboxName, canonical);
   }
 
-  await promptAndRebuild(sandboxName, `remove '${canonical}'`);
+  const rebuilt = await promptAndRebuild(sandboxName, `remove '${canonical}'`);
+  if (rebuilt && disabledAgentConfigPlan) {
+    removeDisabledChannelAgentConfigOrExit(sandboxName, canonical, disabledAgentConfigPlan);
+  }
+  if (rebuilt) recordConfigurationResult(sandboxName, "completed", "applied");
 }
 
 async function sandboxChannelsSetEnabled(
@@ -1842,56 +2198,50 @@ async function sandboxChannelsSetEnabled(
   if (!channelArg) {
     console.error(`  Usage: ${CLI_NAME} <sandbox> channels ${verb} <channel> [--dry-run]`);
     console.error(`  Valid channels: ${knownChannelNames().join(", ")}`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
   const manifest = resolveChannelManifest(channelArg);
   if (!manifest) {
     console.error(`  Unknown channel '${channelArg}'.`);
     console.error(`  Valid channels: ${knownManifestChannelNames().join(", ")}`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
   const registryEntry = registry.getSandbox(sandboxName);
   if (!registryEntry) {
     console.error(`  Sandbox '${sandboxName}' not found in the registry.`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
   const canonical = manifest.id;
   const agent = resolveAgentForSandbox(sandboxName);
   const availableChannels = availableManifestChannelsForAgent(agent);
   if (!availableChannels.some((candidate) => candidate.id === canonical)) {
-    console.error(
-      `  Channel '${canonical}' does not support agent '${agent.name}' for sandbox '${sandboxName}'.`,
-    );
-    console.error(
-      `  Channel-supported agents: ${formatSupportedMessagingAgentIds(manifest.supportedAgents)}.`,
-    );
-    console.error(
-      `  Channels supported by agent '${agent.name}': ${formatAvailableChannelsForAgent(agent)}.`,
-    );
-    process.exit(1);
+    console.error("  This channel does not support the configured agent.");
+    return await exitConfigurationFailure(sandboxName);
   }
 
   const configuredChannels = registry.getConfiguredMessagingChannelsFromEntry(registryEntry);
   if (!configuredChannels.includes(canonical)) {
     console.error(`  Channel '${canonical}' is not configured for '${sandboxName}'.`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
   const alreadyDisabled = registry.getDisabledChannels(sandboxName).includes(canonical);
   if (alreadyDisabled === disabled) {
     console.log(
       `  Channel '${canonical}' is already ${disabled ? "disabled" : "enabled"} for '${sandboxName}'. Nothing to do.`,
     );
+    recordConfigurationResult(sandboxName, "no_change", "unchanged");
     return;
   }
 
-  const disclosedPresetState = disabled
-    ? undefined
-    : loadValidateAndDiscloseChannelPreset(sandboxName, canonical, "start");
+  if (!disabled) {
+    await loadValidateAndDiscloseChannelPreset(sandboxName, canonical, "start");
+  }
 
   if (dryRun) {
+    recordConfigurationResult(sandboxName, "checked", "unchanged");
     console.log(`  --dry-run: would ${verb} channel '${canonical}' for '${sandboxName}'.`);
     return;
   }
@@ -1899,41 +2249,30 @@ async function sandboxChannelsSetEnabled(
   const plan = await persistManifestChannelDisabledPlan(sandboxName, canonical, disabled);
   if (!plan) {
     console.error(`  Could not persist messaging plan for '${sandboxName}'.`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
-  // Rebuild persists only the presets it actually restores. Re-apply a
-  // restarted channel's preset before a queued or immediate rebuild so the
-  // registry and backup manifest carry the enabled plan's policy intent.
-  // If policy application fails, put the plan back in its disabled state so
-  // runtime configuration cannot later be rebuilt without the required egress.
-  if (
-    !disabled &&
-    !applyChannelPresetIfAvailable(sandboxName, canonical, "start", {
-      disclosedPresetState,
-    })
-  ) {
-    const rolledBack = await persistManifestChannelDisabledPlan(sandboxName, canonical, true);
-    if (!rolledBack) {
-      console.error(
-        `  ${YW}⚠${R} Could not restore '${canonical}' to disabled state after its policy preset failed to apply.`,
-      );
-      console.error(`    Re-run: ${CLI_NAME} ${sandboxName} channels stop ${canonical}`);
-    }
-    process.exit(1);
-  }
+  // A rebuild that disabled every channel can leave its providers on the
+  // gateway but detached from the current sandbox. The enabled plan carries
+  // the preset into rebuild, where sandbox creation attaches each provider
+  // before OpenShell accepts its credential-bound policy.
   const state = disabled ? "disabled" : "enabled";
   console.log(`  ${G}✓${R} Marked ${canonical} ${state} for '${sandboxName}'.`);
   const rebuilt = await promptAndRebuild(sandboxName, `${verb} '${canonical}'`);
   if (rebuilt && !disabled) {
-    ensureMessagingHostForwardAfterRebuild(sandboxName, plan);
+    if (!(await ensureMessagingHostForwardAfterRebuild(sandboxName, plan))) {
+      throw new Error(
+        `Messaging host forward could not be verified for '${sandboxName}'; channel operation is incomplete. Run 'nemoclaw ${sandboxName} recover' to retry forwarding.`,
+      );
+    }
   }
+  if (rebuilt) recordConfigurationResult(sandboxName, "completed", "applied");
 }
 
 export async function stopSandboxChannel(
   sandboxName: string,
   options: ChannelMutationOptions = {},
 ): Promise<void> {
-  await withSandboxMutationLock(sandboxName, () =>
+  await withSandboxMutationLockUnlessPreview(sandboxName, options.dryRun, () =>
     sandboxChannelsSetEnabled(sandboxName, options, true),
   );
 }
@@ -1942,7 +2281,7 @@ export async function startSandboxChannel(
   sandboxName: string,
   options: ChannelMutationOptions = {},
 ): Promise<void> {
-  await withSandboxMutationLock(sandboxName, () =>
+  await withSandboxMutationLockUnlessPreview(sandboxName, options.dryRun, () =>
     sandboxChannelsSetEnabled(sandboxName, options, false),
   );
 }
@@ -1951,7 +2290,7 @@ export async function removeSandboxPolicy(
   sandboxName: string,
   options: PolicyRemoveOptions = {},
 ): Promise<void> {
-  return withSandboxMutationLock(sandboxName, () =>
+  return withSandboxMutationLockUnlessPreview(sandboxName, options.dryRun, () =>
     removeSandboxPolicyUnlocked(sandboxName, options),
   );
 }
@@ -1963,12 +2302,14 @@ async function removeSandboxPolicyUnlocked(
   const dryRun = Boolean(options.dryRun);
   const skipConfirm = Boolean(options.yes || options.force || isNonInteractive());
 
-  // Remove-able presets = built-in presets + custom presets applied via
-  // --from-file / --from-dir (tracked in registry.customPolicies).
+  // Custom preset names are decoded from their namespaced live OpenShell keys.
   const builtinPresets = policies.listPresets();
-  const customPresets = policies.listCustomPresets(sandboxName);
+  const customPresets = await policies.listCustomPresets(sandboxName);
   const allPresets = [...builtinPresets, ...customPresets];
-  const applied = policies.getAppliedPresets(sandboxName);
+  // Active preset names come from the current OpenShell policy.
+  const applied = await policies.getAppliedPresets(sandboxName);
+  const gatewayPresets = await policies.getGatewayPresets(sandboxName);
+  const removable = gatewayPresets ? [...new Set([...applied, ...gatewayPresets])] : applied;
 
   const presetArg = options.preset;
   let answer = null;
@@ -1980,39 +2321,39 @@ async function removeSandboxPolicyUnlocked(
       console.error(
         `  Valid presets: ${allPresets.map((item: { name: string }) => item.name).join(", ") || "(none)"}`,
       );
-      process.exit(1);
+      return await exitConfigurationFailure(sandboxName);
     }
-    if (!applied.includes(preset.name)) {
+    if (!removable.includes(preset.name)) {
       console.error(`  Preset '${preset.name}' is not applied.`);
-      process.exit(1);
+      if (gatewayPresets === null) {
+        console.error("  Could not query the gateway, so only local state was checked.");
+      }
+      return await exitConfigurationFailure(sandboxName);
     }
     answer = preset.name;
   } else {
     const usage = `${CLI_NAME} <sandbox> policy remove <preset> [--yes] [--dry-run]`;
-    if (isNonInteractive()) {
+    if (isNonInteractiveEnv()) {
       exitPresetNameRequired(usage);
     }
+    if (isNonInteractive()) {
+      exitPromptStdinClosed(usage);
+    }
     answer = await pickPresetOrExit(
-      () => policies.selectForRemoval(allPresets, { applied }),
+      () => policies.selectForRemoval(allPresets, { applied: removable }),
       usage,
     );
   }
-  if (!answer) return;
-
-  // Resolve preset content: built-in first, then custom (persisted in
-  // registry). Needed only for the endpoint preview below — removePreset()
-  // itself re-resolves on the library side.
-  let presetContent: string | null = policies.loadPresetForSandbox(sandboxName, answer);
-  if (!presetContent) {
-    const entry = customPresets.find((p: { name: string }) => p.name === answer);
-    if (entry) {
-      const persisted = registry
-        .getCustomPolicies(sandboxName)
-        .find((p: { name: string }) => p.name === answer);
-      presetContent = persisted ? persisted.content : null;
-    }
+  if (!answer) {
+    recordConfigurationResult(sandboxName, "cancelled", "unchanged");
+    return;
   }
-  if (!presetContent) return;
+
+  const presetContent = await policies.loadPresetForSandbox(sandboxName, answer);
+  if (!presetContent) {
+    recordConfigurationResult(sandboxName, "failed", "unchanged");
+    return;
+  }
 
   const endpoints = policies.getPresetEndpoints(presetContent);
   if (endpoints.length > 0) {
@@ -2020,20 +2361,23 @@ async function removeSandboxPolicyUnlocked(
   }
 
   if (dryRun) {
+    recordConfigurationResult(sandboxName, "checked", "unchanged");
     console.log("  --dry-run: no changes applied.");
     return;
   }
 
   if (!skipConfirm) {
     const confirm = await askPrompt(`  Remove '${answer}' from sandbox '${sandboxName}'? [Y/n]: `);
-    if (confirm.trim().toLowerCase().startsWith("n")) return;
+    if (confirm.trim().toLowerCase().startsWith("n")) {
+      recordConfigurationResult(sandboxName, "cancelled", "unchanged");
+      return;
+    }
   }
 
-  if (!policies.removePreset(sandboxName, answer)) {
-    process.exit(1);
+  if (!(await policies.removePreset(sandboxName, answer))) {
+    return await exitConfigurationFailure(sandboxName);
   }
-  syncSessionPolicyPresetsWithRegistry(sandboxName, answer, "remove");
-  refreshSandboxPolicyContextFile(sandboxName);
+  await refreshSandboxPolicyContextFile(sandboxName);
 }
 
 function printBaselineEntryScope(prefix: string, key: string, entry: PolicyObject): void {
@@ -2047,7 +2391,7 @@ export async function excludeSandboxBaseline(
   sandboxName: string,
   options: PolicyBaselineOptions = {},
 ): Promise<void> {
-  return withSandboxMutationLock(sandboxName, () =>
+  return withSandboxMutationLockUnlessPreview(sandboxName, options.dryRun, () =>
     excludeSandboxBaselineUnlocked(sandboxName, options),
   );
 }
@@ -2062,13 +2406,13 @@ async function excludeSandboxBaselineUnlocked(
   if (!key) {
     console.error("  A baseline key is required.");
     console.error(`  Usage: ${CLI_NAME} <sandbox> policy exclude <key> [--force] [--dry-run]`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
   const baseline = policies.resolveSandboxBaselinePolicy(sandboxName);
   if (!baseline) {
     console.error(`  Could not read the baseline policy for sandbox '${sandboxName}'.`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
   const entry = policies.getSandboxBaselineEntry(sandboxName, key);
@@ -2077,14 +2421,14 @@ async function excludeSandboxBaselineUnlocked(
     console.error(
       `  Valid baseline keys: ${listBaselineEntryKeys(baseline.content).join(", ") || "(none)"}`,
     );
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
   if (isProtectedBaselineExclusionKey(key)) {
     console.error(
       `  Baseline entry '${key}' is required for managed inference and cannot be excluded.`,
     );
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
   const featureImpact = getBaselineExclusionFeatureImpact(baseline.agent, key);
@@ -2092,7 +2436,7 @@ async function excludeSandboxBaselineUnlocked(
     console.error(
       `  Baseline entry '${key}' has no supported-feature impact disclosure and cannot be excluded safely.`,
     );
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
   printBaselineEntryScope(
@@ -2104,6 +2448,7 @@ async function excludeSandboxBaselineUnlocked(
 
   const digest = digestBaselineEntry(entry);
   if (dryRun) {
+    recordConfigurationResult(sandboxName, "checked", "unchanged");
     console.log("  --dry-run: no changes applied.");
     return;
   }
@@ -2112,28 +2457,31 @@ async function excludeSandboxBaselineUnlocked(
     console.error(
       "  Non-interactive exclusion requires explicit acknowledgement: pass --force (or --yes).",
     );
+    recordConfigurationResult(sandboxName, "skipped", "unchanged");
+    await finishTelemetryOperation(1);
     process.exit(1);
   }
   if (!explicitAck) {
     const confirm = await askPrompt(`  Exclude '${key}' from sandbox '${sandboxName}'? [y/N]: `);
-    if (!confirm.trim().toLowerCase().startsWith("y")) return;
+    if (!confirm.trim().toLowerCase().startsWith("y")) {
+      recordConfigurationResult(sandboxName, "cancelled", "unchanged");
+      return;
+    }
   }
 
-  if (!policies.excludeBaselineEntry(sandboxName, key, digest)) {
-    // A failed cross-system mutation can leave a durable repair journal. Keep
-    // the in-sandbox context aligned before returning the nonzero result.
-    refreshSandboxPolicyContextFile(sandboxName);
-    process.exit(1);
+  if (!(await policies.excludeBaselineEntry(sandboxName, key, digest))) {
+    await refreshSandboxPolicyContextFile(sandboxName);
+    return await exitConfigurationFailure(sandboxName);
   }
   console.log(`  ${G}✓${R} Excluded baseline entry '${key}' for '${sandboxName}'.`);
-  refreshSandboxPolicyContextFile(sandboxName);
+  await refreshSandboxPolicyContextFile(sandboxName);
 }
 
 export async function restoreSandboxBaseline(
   sandboxName: string,
   options: PolicyBaselineOptions = {},
 ): Promise<void> {
-  return withSandboxMutationLock(sandboxName, () =>
+  return withSandboxMutationLockUnlessPreview(sandboxName, options.dryRun, () =>
     restoreSandboxBaselineUnlocked(sandboxName, options),
   );
 }
@@ -2149,21 +2497,13 @@ async function restoreSandboxBaselineUnlocked(
   if (!key) {
     console.error("  A baseline key is required.");
     console.error(usage);
-    process.exit(1);
-  }
-
-  const isExcluded = registry.getBaselineExclusions(sandboxName).some((entry) => entry.key === key);
-  const pendingTransition = registry.getBaselineExclusionTransition(sandboxName);
-  const isPendingForKey = pendingTransition?.exclusion.key === key;
-  if (!isExcluded && !isPendingForKey) {
-    console.error(`  Baseline entry '${key}' is not excluded for '${sandboxName}'.`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
   const baseline = policies.resolveSandboxBaselinePolicy(sandboxName);
   if (!baseline) {
     console.error(`  Could not read the baseline policy for sandbox '${sandboxName}'.`);
-    process.exit(1);
+    return await exitConfigurationFailure(sandboxName);
   }
 
   const entry = policies.getSandboxBaselineEntry(sandboxName, key);
@@ -2176,11 +2516,12 @@ async function restoreSandboxBaselineUnlocked(
     );
   } else {
     console.log(
-      `  ${YW}⚠${R} The current baseline no longer defines '${key}'; clearing the exclusion record only.`,
+      `  ${YW}⚠${R} The current baseline no longer defines '${key}'; no change is needed.`,
     );
   }
 
   if (dryRun) {
+    recordConfigurationResult(sandboxName, "checked", "unchanged");
     console.log("  --dry-run: no changes applied.");
     return;
   }
@@ -2190,6 +2531,8 @@ async function restoreSandboxBaselineUnlocked(
       "  Non-interactive restore requires explicit acknowledgement: pass --force (or --yes).",
     );
     console.error(usage);
+    recordConfigurationResult(sandboxName, "skipped", "unchanged");
+    await finishTelemetryOperation(1);
     process.exit(1);
   }
   if (!explicitAck) {
@@ -2201,18 +2544,19 @@ async function restoreSandboxBaselineUnlocked(
       if (code !== "EOF") throw error;
       console.error("  No input available on stdin, so policy restore cannot prompt.");
       console.error(usage);
-      process.exit(1);
+      return await exitConfigurationFailure(sandboxName);
     }
     if (!confirm.trim().toLowerCase().startsWith("y")) {
       console.log("  Cancelled.");
+      recordConfigurationResult(sandboxName, "cancelled", "unchanged");
       return;
     }
   }
 
-  if (!policies.restoreBaselineEntry(sandboxName, key, { expectedTargetDigest })) {
-    refreshSandboxPolicyContextFile(sandboxName);
-    process.exit(1);
+  if (!(await policies.restoreBaselineEntry(sandboxName, key, { expectedTargetDigest }))) {
+    await refreshSandboxPolicyContextFile(sandboxName);
+    return await exitConfigurationFailure(sandboxName);
   }
   console.log(`  ${G}✓${R} Restored baseline entry '${key}' for '${sandboxName}'.`);
-  refreshSandboxPolicyContextFile(sandboxName);
+  await refreshSandboxPolicyContextFile(sandboxName);
 }

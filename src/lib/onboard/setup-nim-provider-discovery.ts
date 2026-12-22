@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import { rejectRetiredModelRouter } from "../inference/provider-key/contract";
 import type { GatewayRouteDiscoveryConstraints } from "../inference/gateway-route-compatibility";
 import type { ProviderInferenceProbeRoute } from "./machine/handlers/provider-inference-route-containment";
-import { providerNameToOptionKey } from "./provider-recovery";
+import { providerNameToOptionKey, readPendingNvidiaModel } from "./provider-recovery";
 import type { RebuildRouteHandoff, RegistryInferenceRoute } from "./rebuild-route-handoff";
 
 interface ProviderDiscoveryDeps {
@@ -22,6 +23,14 @@ interface ProviderDiscoveryDeps {
     sandboxName: string | null | undefined,
     recoverySessionId?: string | null,
   ): string | null;
+  readRecordedManagedLlamaCpp?(
+    sandboxName: string | null | undefined,
+    recoverySessionId?: string | null,
+  ): boolean;
+  readRecordedManagedLlamaCppRecipeId?(
+    sandboxName: string | null | undefined,
+    recoverySessionId?: string | null,
+  ): string | null;
   readRecordedModel(
     sandboxName: string | null | undefined,
     recoverySessionId?: string | null,
@@ -31,6 +40,8 @@ interface ProviderDiscoveryDeps {
 interface RecordedProviderReaders {
   readRecordedProvider(sandboxName: string | null | undefined): string | null;
   readRecordedNimContainer(sandboxName: string | null | undefined): string | null;
+  readRecordedManagedLlamaCpp(sandboxName: string | null | undefined): boolean;
+  readRecordedManagedLlamaCppRecipeId(sandboxName: string | null | undefined): string | null;
   readRecordedModel(sandboxName: string | null | undefined): string | null;
 }
 
@@ -70,6 +81,8 @@ function bindRecordedProviderReaders(
     return {
       readRecordedProvider: () => null,
       readRecordedNimContainer: () => null,
+      readRecordedManagedLlamaCpp: () => false,
+      readRecordedManagedLlamaCppRecipeId: () => null,
       readRecordedModel: () => null,
     };
   }
@@ -77,6 +90,10 @@ function bindRecordedProviderReaders(
     readRecordedProvider: (name) =>
       recoveredRegistryRoute?.provider ?? deps.readRecordedProvider(name, recoverySessionId),
     readRecordedNimContainer: (name) => deps.readRecordedNimContainer(name, recoverySessionId),
+    readRecordedManagedLlamaCpp: (name) =>
+      deps.readRecordedManagedLlamaCpp?.(name, recoverySessionId) ?? false,
+    readRecordedManagedLlamaCppRecipeId: (name) =>
+      deps.readRecordedManagedLlamaCppRecipeId?.(name, recoverySessionId) ?? null,
     readRecordedModel: (name) =>
       recoveredRegistryRoute?.model ?? deps.readRecordedModel(name, recoverySessionId),
   };
@@ -93,6 +110,7 @@ export function prepareProviderDiscovery(options: {
 }): {
   requestedProvider: string | null;
   requestedModel: string | null;
+  resumedNvidiaModel: ReturnType<typeof readPendingNvidiaModel>;
   recoveredRegistryRoute: RegistryInferenceRoute | null;
   recordedProviderReaders: RecordedProviderReaders;
   probeOllama: boolean;
@@ -119,17 +137,25 @@ export function prepareProviderDiscovery(options: {
     recoverySessionId,
   );
   const nonInteractive = deps.isNonInteractive();
-  const requestedProvider = deps.getNonInteractiveProvider();
-  let providerChanged = false;
-  if (nonInteractive && requestedProvider && recoverProvider) {
+  const explicitProvider = deps.getNonInteractiveProvider();
+  const pendingNvidiaModel = nonInteractive ? readPendingNvidiaModel(recoverySessionId) : undefined;
+  const requestedProvider = explicitProvider ?? (pendingNvidiaModel !== undefined ? "build" : null);
+  let providerChanged = pendingNvidiaModel !== undefined && requestedProvider !== "build";
+  if (!providerChanged && nonInteractive && requestedProvider && recoverProvider) {
     const recordedProviderName = recordedProviderReaders.readRecordedProvider(sandboxName);
     const hasRecordedNimContainer =
       recordedProviderName === "vllm-local" &&
       Boolean(recordedProviderReaders.readRecordedNimContainer(sandboxName));
+    const hasRecordedManagedLlamaCpp =
+      recordedProviderName === "llama-cpp-local" &&
+      recordedProviderReaders.readRecordedManagedLlamaCpp(sandboxName);
     const recordedProviderKey = providerNameToOptionKey(
       deps.remoteProviderConfig,
       recordedProviderName,
-      { hasNimContainer: hasRecordedNimContainer },
+      {
+        hasManagedLlamaCpp: hasRecordedManagedLlamaCpp,
+        hasNimContainer: hasRecordedNimContainer,
+      },
     );
     providerChanged = Boolean(recordedProviderKey && recordedProviderKey !== requestedProvider);
   }
@@ -145,10 +171,12 @@ export function prepareProviderDiscovery(options: {
     nonInteractive && !requestedProvider
       ? recordedProviderReaders.readRecordedProvider(sandboxName)
       : null;
+  rejectRetiredModelRouter(recoveredProbeProvider);
   const recoveredProbeKey = providerNameToOptionKey(
     deps.remoteProviderConfig,
     recoveredProbeProvider,
     {
+      hasManagedLlamaCpp: recordedProviderReaders.readRecordedManagedLlamaCpp(sandboxName),
       hasNimContainer:
         recoveredProbeProvider === "vllm-local" &&
         Boolean(recordedProviderReaders.readRecordedNimContainer(sandboxName)),
@@ -176,6 +204,8 @@ export function prepareProviderDiscovery(options: {
   return {
     requestedProvider,
     requestedModel,
+    resumedNvidiaModel:
+      requestedProvider === "build" && !requestedModel ? pendingNvidiaModel : undefined,
     recoveredRegistryRoute,
     recordedProviderReaders,
     // Interactive menus always probe: the probe only drives status display

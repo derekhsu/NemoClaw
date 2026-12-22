@@ -1,8 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { isWsl } from "../platform";
-import { runCapture } from "../runner";
+import { OLLAMA_PORT } from "../core/ports";
+import {
+  isWsl,
+  probeWindowsProcessTcpListener,
+  type WindowsProcessTcpListenerObservation,
+} from "../platform";
+import { type CaptureResult, runCapture } from "../runner";
 
 export interface WindowsHostOllamaState {
   // True when an ollama install is observable on the Windows host (either
@@ -14,21 +19,21 @@ export interface WindowsHostOllamaState {
   // restart path does not kill a daemon we cannot relaunch.
   installedPath: string;
   // True when the running daemon is listening on 127.0.0.1 only and not
-  // on 0.0.0.0 / ::. Drives the "Restart Ollama on Windows host with
-  // 0.0.0.0 binding" menu variant (#3949).
+  // on 0.0.0.0 / ::. Windows-host reuse requires this state; wildcard
+  // listeners are routed through the loopback repair action.
   loopbackOnly: boolean;
+  /** Structured pre-HTTP listener observation when Ollama is installed. */
+  loopbackObservation?: WindowsProcessTcpListenerObservation;
 }
 
 const POWERSHELL = "powershell.exe";
+const WINDOWS_HOST_OLLAMA_PROBE_TIMEOUT_MS = 5_000;
 
 const GET_COMMAND_OLLAMA =
   "Get-Command ollama.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source";
 
 const GET_PROCESS_OLLAMA_PATH =
   "Get-Process ollama -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path";
-
-const GET_PROCESS_OLLAMA_ID =
-  "Get-Process ollama -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Id";
 
 const GET_KNOWN_OLLAMA_INSTALL_PATH =
   "$candidates = @(); " +
@@ -37,12 +42,10 @@ const GET_KNOWN_OLLAMA_INSTALL_PATH =
   "if (${env:ProgramFiles(x86)}) { $candidates += (Join-Path ${env:ProgramFiles(x86)} 'Ollama\\ollama.exe') }; " +
   "$candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1";
 
-const GET_NETTCP_OLLAMA_LISTEN =
-  "Get-NetTCPConnection -LocalPort 11434 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalAddress";
-
 export interface DetectWindowsHostOllamaDeps {
   isWsl: () => boolean;
   runCapture: typeof runCapture;
+  runCaptureEx?: (cmd: string[], opts?: { timeout?: number }) => CaptureResult;
 }
 
 function resolveDeps(
@@ -51,11 +54,17 @@ function resolveDeps(
   return {
     isWsl: overrides.isWsl ?? isWsl,
     runCapture: overrides.runCapture ?? runCapture,
+    runCaptureEx: overrides.runCaptureEx,
   };
 }
 
 function powershell(script: string, deps: DetectWindowsHostOllamaDeps): string {
-  return deps.runCapture([POWERSHELL, "-Command", script], { ignoreError: true }).trim();
+  return deps
+    .runCapture([POWERSHELL, "-Command", script], {
+      ignoreError: true,
+      timeout: WINDOWS_HOST_OLLAMA_PROBE_TIMEOUT_MS,
+    })
+    .trim();
 }
 
 function probeInstalledPath(deps: DetectWindowsHostOllamaDeps): string {
@@ -75,13 +84,15 @@ function probeInstalledPath(deps: DetectWindowsHostOllamaDeps): string {
   return powershell(GET_KNOWN_OLLAMA_INSTALL_PATH, deps);
 }
 
-function probeLoopbackOnly(deps: DetectWindowsHostOllamaDeps): boolean {
-  const pid = powershell(GET_PROCESS_OLLAMA_ID, deps);
-  if (!pid) return false;
-  const listenAddrs = deps.runCapture([POWERSHELL, "-Command", GET_NETTCP_OLLAMA_LISTEN], {
-    ignoreError: true,
+function probeLoopbackObservation(
+  deps: DetectWindowsHostOllamaDeps,
+): WindowsProcessTcpListenerObservation {
+  return probeWindowsProcessTcpListener(deps.runCapture, {
+    processName: "ollama",
+    port: OLLAMA_PORT,
+    timeoutMs: WINDOWS_HOST_OLLAMA_PROBE_TIMEOUT_MS,
+    runCaptureEx: deps.runCaptureEx,
   });
-  return /127\.0\.0\.1/.test(listenAddrs) && !/0\.0\.0\.0|^::\s*$/m.test(listenAddrs);
 }
 
 export function detectWindowsHostOllama(
@@ -95,6 +106,12 @@ export function detectWindowsHostOllama(
   // `installed` reflects binary presence on disk, not a live daemon. Onboard
   // still gates Start/Restart on reachability and loopback binding (#3949).
   const installed = installedPath.length > 0;
-  const loopbackOnly = installed ? probeLoopbackOnly(deps) : false;
-  return { installed, installedPath, loopbackOnly };
+  const loopbackObservation = installed ? probeLoopbackObservation(deps) : undefined;
+  const loopbackOnly = loopbackObservation?.status === "loopback";
+  return {
+    installed,
+    installedPath,
+    loopbackOnly,
+    ...(loopbackObservation ? { loopbackObservation } : {}),
+  };
 }

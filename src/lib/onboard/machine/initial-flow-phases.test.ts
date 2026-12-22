@@ -4,9 +4,11 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { createSession, type Session } from "../../state/onboard-session";
+import type { PreparedExternalComponent } from "../external-component";
 import { resolveGatewayOwner } from "../gateway-ownership";
 import {
   createInitialOnboardFlowPhases,
+  getInitialGatewayReuseStateForOwner,
   type InitialOnboardFlowContext,
   runInitialOnboardFlowSlice,
 } from "./initial-flow-phases";
@@ -23,7 +25,7 @@ type SandboxGpuConfig = {
   sandboxGpuDevice?: string | null;
   errors?: string[];
 };
-type Context = InitialOnboardFlowContext<null, Gpu, SandboxGpuConfig>;
+type Context = InitialOnboardFlowContext<{ name: string } | null, Gpu, SandboxGpuConfig>;
 
 function context(overrides: Partial<Context> = {}): Context {
   return {
@@ -100,9 +102,44 @@ function completeStep(): Session["steps"][string] {
 }
 
 describe("initial onboard flow phases", () => {
-  it("carries preflight GPU output into the gateway phase", async () => {
+  it("does not run managed gateway selection for an external owner (#7411)", async () => {
+    const owner = resolveGatewayOwner({
+      gatewayName: "nemoclaw",
+      gatewayPort: 31818,
+      declaration: {
+        version: 1,
+        mode: "externally-supervised",
+        endpoint: "http://127.0.0.1:31818",
+        stateDir: "/var/lib/openshell/gateway",
+        supervisor: {
+          kind: "systemd-system",
+          serviceName: "openshell-gateway.service",
+          execPath: "/usr/local/bin/openshell-gateway",
+        },
+        requiredCapabilities: [],
+      },
+      hasPackagedService: false,
+    });
+    const getManagedReuseState = vi.fn(() => "healthy" as const);
+
+    expect(await getInitialGatewayReuseStateForOwner(owner, getManagedReuseState)).toBe("missing");
+    expect(getManagedReuseState).not.toHaveBeenCalled();
+  });
+
+  it("validates an external component before preflight gateway effects (#11340)", async () => {
     const notes: string[] = [];
     const gpu: Gpu = { type: "nvidia", platform: "linux" };
+    let preflightFailure: Error | null = null;
+    const commitSelectedAgentTransition = vi.fn(async () => createSession());
+    const prepareExternalComponent = vi.fn<() => PreparedExternalComponent | null>(() => null);
+    const runPreflight = vi.fn(async () =>
+      preflightFailure ? Promise.reject(preflightFailure) : gpu,
+    );
+    const startPreflight = vi.fn();
+    const completePreflight = vi.fn(async () => createSession());
+    const assertGatewayReadiness = vi.fn(async () => undefined);
+    const assertExternalComponentFreshSandbox = vi.fn();
+    const configureExternalComponentGateway = vi.fn();
     const phases = createInitialOnboardFlowPhases({
       explicitSandboxGpuFlag: null,
       sandboxGpuDevice: null,
@@ -111,28 +148,31 @@ describe("initial onboard flow phases", () => {
       env: {},
       platform: "darwin",
       recordedGpuPassthroughBeforePreflight: false,
+      commitSelectedAgentTransition,
       ensureResumePreflightDashboardPortAvailable: vi.fn(),
       preflightDeps: {
         getSandbox: () => null,
         getResumeSandboxGpuOverrides: () => ({ flag: null, device: null }),
+        detectGpuForReadiness: () => gpu,
         detectGpu: () => gpu,
-        runPreflight: async () => gpu,
+        runPreflight,
         assessHost: () => ({}),
-        assertCdiNvidiaGpuSpecPresent: vi.fn(),
-        rejectUnsupportedContainerRuntime: vi.fn(),
-        assertDockerBridgeAndContainerDnsHealthy: vi.fn(),
+        providerNameToOptionKey: vi.fn(() => null),
+        assertOnboardHostReadiness: vi.fn(),
         resolveSandboxGpuConfig: config,
         validateSandboxGpuPreflight: vi.fn(),
         skippedStepMessage: vi.fn(),
         recordStateSkipped: async () => createSession(),
-        startRecordedStep: vi.fn(),
-        recordStepComplete: async () => createSession(),
+        startRecordedStep: startPreflight,
+        recordStepComplete: completePreflight,
         updateSession: (mutator) => {
           const next = createSession();
           return mutator(next) ?? next;
         },
       },
       getInitialGatewayReuseState: () => "healthy",
+      assertGatewayReadiness,
+      prepareExternalComponent,
       gatewayName: "nemoclaw",
       recreateSandbox: () => false,
       gatewayDeps: {
@@ -155,6 +195,8 @@ describe("initial onboard flow phases", () => {
           listenerExecPath: null,
           listenerSupervisorMatch: null,
         }),
+        assertExternalComponentFreshSandbox,
+        configureExternalComponentGateway,
         refreshDockerDriverGatewayReuseState: async (state) => state,
         gatewayCliSupportsLifecycleCommands: () => false,
         verifyGatewayContainerRunning: () => "running",
@@ -168,6 +210,7 @@ describe("initial onboard flow phases", () => {
         stopAllDashboardForwards: vi.fn(),
         reconcileGatewayGpuReuseForGpuIntent: (options) => options.gatewayReuseState,
         isLinuxDockerDriverGatewayEnabled: () => false,
+        verifyReusableDockerDriverGatewaySandboxReachability: vi.fn(),
         retireLegacyGatewayForDockerDriverUpgrade: vi.fn(),
         destroyGatewayRuntimeForGpuReuse: () => true,
         skippedStepMessage: vi.fn(),
@@ -209,6 +252,66 @@ describe("initial onboard flow phases", () => {
     expect(notes).toContain(
       "  GPU passthrough requested; passing --gpu to OpenShell gateway and sandbox creation.",
     );
+    expect(prepareExternalComponent).toHaveBeenCalledOnce();
+    expect(commitSelectedAgentTransition).toHaveBeenCalledOnce();
+
+    commitSelectedAgentTransition.mockClear();
+    preflightFailure = new Error("readiness blocked");
+    await expect(phases[0].run(context())).rejects.toThrow("readiness blocked");
+    expect(commitSelectedAgentTransition).not.toHaveBeenCalled();
+
+    preflightFailure = null;
+    prepareExternalComponent.mockImplementation(() => {
+      throw new Error("invalid external component declaration");
+    });
+    runPreflight.mockClear();
+    await expect(phases[0].run(context())).rejects.toThrow(
+      "invalid external component declaration",
+    );
+    expect(runPreflight).not.toHaveBeenCalled();
+
+    const component: PreparedExternalComponent = {
+      declaration: {
+        schemaVersion: 1,
+        componentId: "policy-governance",
+        interceptorSocketPath: "/run/user/1000/component/interceptor.sock",
+        activationSocketPath: "/run/user/1000/component/activation.sock",
+      },
+      revalidateBeforeGateway: vi.fn(),
+      revalidateBeforeActivation: vi.fn(),
+    };
+    prepareExternalComponent.mockReturnValue(component);
+    await expect(
+      phases[0].run(
+        context({
+          agent: { name: "pi" },
+          session: createSession({ apfInterceptorRequested: true }),
+        }),
+      ),
+    ).rejects.toThrow("no qualified integration");
+    expect(runPreflight).not.toHaveBeenCalled();
+    expect(configureExternalComponentGateway).not.toHaveBeenCalled();
+
+    assertExternalComponentFreshSandbox.mockImplementation(() => {
+      throw new Error("sandbox is not fresh");
+    });
+    startPreflight.mockClear();
+    completePreflight.mockClear();
+    runPreflight.mockClear();
+    assertGatewayReadiness.mockClear();
+    commitSelectedAgentTransition.mockClear();
+    configureExternalComponentGateway.mockClear();
+
+    await expect(
+      phases[0].run(context({ requestedSandboxName: "component-sandbox" })),
+    ).rejects.toThrow("sandbox is not fresh");
+    expect(assertExternalComponentFreshSandbox).toHaveBeenCalledWith("component-sandbox");
+    expect(startPreflight).not.toHaveBeenCalled();
+    expect(runPreflight).not.toHaveBeenCalled();
+    expect(completePreflight).not.toHaveBeenCalled();
+    expect(assertGatewayReadiness).not.toHaveBeenCalled();
+    expect(commitSelectedAgentTransition).not.toHaveBeenCalled();
+    expect(configureExternalComponentGateway).not.toHaveBeenCalled();
   });
 
   it("repairs preflight before strict gateway entry", async () => {
@@ -336,6 +439,10 @@ describe("initial onboard flow phases", () => {
       env: {},
       platform: "darwin",
       recordedGpuPassthroughBeforePreflight: true,
+      commitSelectedAgentTransition: async () => {
+        calls.push("commit-agent-transition");
+        return session;
+      },
       ensureResumePreflightDashboardPortAvailable,
       preflightDeps: {
         getSandbox: vi.fn(() => {
@@ -345,6 +452,10 @@ describe("initial onboard flow phases", () => {
         getResumeSandboxGpuOverrides: vi.fn(() => {
           calls.push("resume-gpu-overrides");
           return { flag: "enable" as const, device: null };
+        }),
+        detectGpuForReadiness: vi.fn(() => {
+          calls.push("detect-gpu-readiness");
+          return gpu;
         }),
         detectGpu: vi.fn(() => {
           calls.push("detect-gpu");
@@ -357,14 +468,9 @@ describe("initial onboard flow phases", () => {
           calls.push("assess-host");
           return { docker: true };
         }),
-        assertCdiNvidiaGpuSpecPresent: vi.fn(() => {
-          calls.push("assert-cdi");
-        }),
-        rejectUnsupportedContainerRuntime: vi.fn(() => {
-          calls.push("reject-unsupported-runtime");
-        }),
-        assertDockerBridgeAndContainerDnsHealthy: vi.fn(() => {
-          calls.push("assert-bridge-dns");
+        providerNameToOptionKey: vi.fn(() => null),
+        assertOnboardHostReadiness: vi.fn(() => {
+          calls.push("assert-host-readiness");
         }),
         resolveSandboxGpuConfig: vi.fn((detectedGpu) => {
           calls.push("resolve-gpu-config");
@@ -390,6 +496,9 @@ describe("initial onboard flow phases", () => {
         calls.push("initial-gateway-reuse-state");
         return "healthy";
       },
+      assertGatewayReadiness: vi.fn(async () => {
+        calls.push("assert-gateway-readiness");
+      }),
       gatewayName: "nemoclaw",
       recreateSandbox: () => false,
       gatewayDeps: {
@@ -412,6 +521,8 @@ describe("initial onboard flow phases", () => {
           listenerExecPath: null,
           listenerSupervisorMatch: null,
         }),
+        assertExternalComponentFreshSandbox: vi.fn(),
+        configureExternalComponentGateway: vi.fn(),
         refreshDockerDriverGatewayReuseState: vi.fn(async (state) => {
           calls.push("refresh-gateway-reuse");
           return state;
@@ -436,6 +547,7 @@ describe("initial onboard flow phases", () => {
           return options.gatewayReuseState;
         }),
         isLinuxDockerDriverGatewayEnabled: vi.fn(() => false),
+        verifyReusableDockerDriverGatewaySandboxReachability: vi.fn(),
         retireLegacyGatewayForDockerDriverUpgrade: vi.fn(),
         destroyGatewayRuntimeForGpuReuse: vi.fn(() => true),
         skippedStepMessage: vi.fn(() => {
@@ -484,15 +596,21 @@ describe("initial onboard flow phases", () => {
       "resume-gpu-overrides",
       "skip-preflight",
       "record-preflight-skipped",
-      "detect-gpu",
-      "resolve-gpu-config",
-      "validate-gpu-preflight",
       "assess-host",
-      "reject-unsupported-runtime",
-      "assert-cdi",
-      "assert-bridge-dns",
+      "detect-gpu-readiness",
+      "resolve-gpu-config",
+      "assert-gateway-readiness",
+      "assert-host-readiness",
+      "detect-gpu",
+      "assess-host",
+      "resolve-gpu-config",
+      "assert-gateway-readiness",
+      "assert-host-readiness",
+      "validate-gpu-preflight",
       "resolve-gpu-config",
       "ensure-resume-preflight-port",
+      "commit-agent-transition",
+      "assert-gateway-readiness",
       "initial-gateway-reuse-state",
       "refresh-gateway-reuse",
       "gateway-lifecycle-support",
@@ -565,38 +683,38 @@ describe("initial onboard flow phases", () => {
     ]);
   });
 
-  it.each([
-    "complete",
-    "failed",
-  ] as const)("rejects terminal %s sessions before initial repair effects", async (state) => {
-    const phase: OnboardSequencePhase<Context> = {
-      state: "preflight",
-      run: vi.fn((ctx) => ({
-        context: ctx,
-        result: advanceTo("gateway", { metadata: { state: "preflight" } }),
-      })),
-    };
+  it.each(["complete", "failed"] as const)(
+    "rejects terminal %s sessions before initial repair effects",
+    async (state) => {
+      const phase: OnboardSequencePhase<Context> = {
+        state: "preflight",
+        run: vi.fn((ctx) => ({
+          context: ctx,
+          result: advanceTo("gateway", { metadata: { state: "preflight" } }),
+        })),
+      };
 
-    await expect(
-      runInitialOnboardFlowSlice({
-        context: context({ resume: true }),
-        runtime: runtime(
-          createSession({
-            machine: {
-              version: 1,
-              state,
-              stateEnteredAt: "2026-06-09T00:00:00.000Z",
-              revision: 7,
-            },
-          }),
-        ),
-        phases: [phase],
-        resume: true,
-        recordRepairEvent: repairRecorder(),
-      }),
-    ).rejects.toThrow("Unexpected onboarding flow state before slice entry");
-    expect(phase.run).not.toHaveBeenCalled();
-  });
+      await expect(
+        runInitialOnboardFlowSlice({
+          context: context({ resume: true }),
+          runtime: runtime(
+            createSession({
+              machine: {
+                version: 1,
+                state,
+                stateEnteredAt: "2026-06-09T00:00:00.000Z",
+                revision: 7,
+              },
+            }),
+          ),
+          phases: [phase],
+          resume: true,
+          recordRepairEvent: repairRecorder(),
+        }),
+      ).rejects.toThrow("Unexpected onboarding flow state before slice entry");
+      expect(phase.run).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     { runKind: "fresh", resume: false },

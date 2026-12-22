@@ -1,4 +1,4 @@
-#!/usr/bin/env -S node --experimental-strip-types
+#!/usr/bin/env node
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -19,16 +19,25 @@ import {
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { remediateReviewedOpenClawPluginArchive } from "../../../../../scripts/lib/openclaw-npm-remediation.mts";
+import {
+  describeOpenClawNpmRemediationTimeout,
+  OpenClawNpmRemediationCommandError,
+  OpenClawNpmPackageRecoveryError,
+  remediateInstalledOfficialOpenClawPlugin,
+  remediateReviewedOpenClawPluginArchive,
+} from "../../../../../scripts/lib/openclaw-npm-remediation.mts";
 import { packReviewedNpmArchive } from "../../../../../scripts/lib/reviewed-npm-archive.mts";
-import { discordManifest } from "../../channels/discord/manifest.ts";
-import { googlechatManifest } from "../../channels/googlechat/manifest.ts";
-import { slackManifest } from "../../channels/slack/manifest.ts";
-import { teamsManifest } from "../../channels/teams/manifest.ts";
-import { telegramManifest } from "../../channels/telegram/manifest.ts";
-import { wechatManifest } from "../../channels/wechat/manifest.ts";
-import { whatsappManifest } from "../../channels/whatsapp/manifest.ts";
+import {
+  inspectOfficialOpenClawPluginInstall,
+  OfficialPluginProvenanceError,
+} from "../../../../../scripts/lib/verify-openclaw-official-plugin.mts";
+import { BUILT_IN_CHANNEL_MANIFESTS } from "../../channels/built-ins.ts";
 import type { ChannelAgentPackageRuntimeLockSpec, ChannelManifest } from "../../manifest/types.ts";
+import {
+  migrationOnlyEnvTargets,
+  readEnvLineKey,
+  staleCredentialEnvKeys,
+} from "../credential-env-cleanup.ts";
 import {
   selectActiveMessagingChannelIds,
   selectEnabledMessagingAgentRender,
@@ -141,7 +150,8 @@ type OpenClawPluginInstall = {
 };
 
 // Every trusted messaging plugin binds exact package identity, registry SRI,
-// registry tarball URL, and packed-byte SRI before local archive installation.
+// registry tarball URL, and packed-byte SRI before installation. Only third-party
+// plugins install from the local archive; official channels need npm provenance.
 // Keep these checks together when #5896 consolidates the archive installers.
 export const OPENCLAW_MESSAGING_PLUGIN_ARCHIVE_PROVENANCE_POLICY = Object.freeze({
   schemaVersion: 1,
@@ -156,16 +166,6 @@ type HermesUvPackageInstall = {
   readonly spec: string;
 };
 
-const TRUSTED_CHANNEL_MANIFESTS: readonly ChannelManifest[] = [
-  telegramManifest,
-  discordManifest,
-  wechatManifest,
-  slackManifest,
-  whatsappManifest,
-  teamsManifest,
-  googlechatManifest,
-] as const;
-
 function isPinnedHermesUvPackageSpec(spec: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\[[A-Za-z0-9][A-Za-z0-9_.-]*(?:,[A-Za-z0-9][A-Za-z0-9_.-]*)*\])?==[A-Za-z0-9][A-Za-z0-9_.!+~-]*$/.test(
     spec,
@@ -174,32 +174,31 @@ function isPinnedHermesUvPackageSpec(spec: string): boolean {
 
 export class MessagingBuildApplierError extends Error {}
 
-type OfficialPluginProvenanceCondition =
-  | "inspection failed"
-  | "inspection timed out"
-  | "inspection did not return JSON"
-  | "did not retain trusted exact registry provenance";
+class MessagingBuildCommandError extends MessagingBuildApplierError {}
 
-class OfficialPluginProvenanceError extends MessagingBuildApplierError {
+export class OfficialPluginRemediationError extends MessagingBuildApplierError {
   readonly pluginId: string;
-  readonly condition: OfficialPluginProvenanceCondition;
+  readonly couldNotStart: boolean;
+  readonly operation: OpenClawNpmRemediationCommandError["operation"];
+  readonly timedOut: boolean;
+  readonly timeoutMs: number;
 
-  constructor(pluginId: string, condition: OfficialPluginProvenanceCondition) {
-    super(`OpenClaw official npm plugin ${pluginId} ${condition}`);
+  constructor(pluginId: string, error: OpenClawNpmRemediationCommandError) {
+    super("Official OpenClaw plugin remediation command failed.");
     this.pluginId = pluginId;
-    this.condition = condition;
+    this.couldNotStart = error.couldNotStart;
+    this.operation = error.operation;
+    this.timedOut = error.timedOut;
+    this.timeoutMs = error.timeoutMs;
   }
 }
-
-class MessagingBuildCommandError extends MessagingBuildApplierError {}
-class MessagingBuildCommandTimeoutError extends MessagingBuildCommandError {}
 
 export const DEFAULT_MESSAGING_RUNTIME_PLAN_PATH =
   "/usr/local/share/nemoclaw/messaging-runtime-plan.json";
 
 export function reviewedOpenClawPluginIntegrityByPackageSpec(
   env: Env = process.env,
-  manifests: readonly ChannelManifest[] = TRUSTED_CHANNEL_MANIFESTS,
+  manifests: readonly ChannelManifest[] = BUILT_IN_CHANNEL_MANIFESTS,
 ): Readonly<Record<string, string>> {
   const entries: [string, string][] = [];
   for (const manifest of manifests) {
@@ -219,7 +218,7 @@ export function reviewedOpenClawPluginIntegrityByPackageSpec(
 
 export function reviewedOpenClawPluginTarballUrlByPackageSpec(
   env: Env = process.env,
-  manifests: readonly ChannelManifest[] = TRUSTED_CHANNEL_MANIFESTS,
+  manifests: readonly ChannelManifest[] = BUILT_IN_CHANNEL_MANIFESTS,
 ): Readonly<Record<string, string>> {
   const entries: [string, string][] = [];
   for (const manifest of manifests) {
@@ -299,12 +298,9 @@ export function applyMessagingAgentRenderToObject(
 ): void {
   if (!plan) return;
   const rules = credentialPlaceholderRules(plan);
-  for (const render of enabledAgentRender(plan)) {
-    if (
-      render.kind !== "json-fragment" ||
-      render.target !== target ||
-      typeof render.path !== "string"
-    ) {
+  const renderEntries = enabledAgentRender(plan).filter((render) => render.target === target);
+  for (const render of renderEntries) {
+    if (render.kind !== "json-fragment" || typeof render.path !== "string") {
       continue;
     }
     const value = preserveCredentialPlaceholders(
@@ -348,9 +344,13 @@ export function applyMessagingAgentRenderToLocalFiles(
     grouped.set(render.target, entries);
   }
 
+  for (const target of migrationOnlyEnvTargets(plan, new Set(grouped.keys()))) {
+    grouped.set(target, []);
+  }
+
   for (const [target, renderEntries] of grouped) {
     const kinds = uniqueStrings(renderEntries.map((entry) => entry.kind));
-    if (kinds.length !== 1) {
+    if (kinds.length > 1) {
       throw new MessagingBuildApplierError(
         `Cannot apply mixed messaging render kinds to ${target}.`,
       );
@@ -358,9 +358,7 @@ export function applyMessagingAgentRenderToLocalFiles(
     if (kinds[0] === "json-fragment") {
       appliedTargets.push(applyJsonRenderEntriesToLocalFile(plan, target, renderEntries, options));
     } else {
-      appliedTargets.push(
-        applyEnvRenderEntriesToLocalFile(plan.agent, target, renderEntries, options),
-      );
+      appliedTargets.push(applyEnvRenderEntriesToLocalFile(plan, target, renderEntries, options));
     }
   }
 
@@ -448,6 +446,7 @@ function sanitizeRuntimeSetup(
     envAliases: sanitizeRuntimeSetupEntries(setup?.envAliases, [
       "channelId",
       "envKey",
+      "targetEnvKey",
       "match",
       "value",
       "message",
@@ -554,7 +553,7 @@ export function collectManagedImageOpenClawPluginInstallSpecs(env: Env): string[
 
 /** Return every pinned Hermes package required by a supported managed-image channel. */
 export function collectManagedImageHermesUvPackages(): string[] {
-  return collectTrustedHermesUvPackageInstalls(TRUSTED_CHANNEL_MANIFESTS).map(
+  return collectTrustedHermesUvPackageInstalls(BUILT_IN_CHANNEL_MANIFESTS).map(
     (install) => install.spec,
   );
 }
@@ -611,20 +610,20 @@ function collectOpenClawMessagingPluginInstalls(
 function collectManagedImageOpenClawPluginInstalls(env: Env): OpenClawPluginInstall[] {
   const reviewedIntegrity = reviewedOpenClawPluginIntegrityByPackageSpec(
     env,
-    TRUSTED_CHANNEL_MANIFESTS,
+    BUILT_IN_CHANNEL_MANIFESTS,
   );
   const reviewedTarballUrls = reviewedOpenClawPluginTarballUrlByPackageSpec(
     env,
-    TRUSTED_CHANNEL_MANIFESTS,
+    BUILT_IN_CHANNEL_MANIFESTS,
   );
   const runtimeLocks = reviewedOpenClawPluginRuntimeLocksByPackageSpec(
     env,
-    TRUSTED_CHANNEL_MANIFESTS,
+    BUILT_IN_CHANNEL_MANIFESTS,
   );
   const installs: OpenClawPluginInstall[] = [];
   const seen = new Set<string>();
 
-  for (const manifest of TRUSTED_CHANNEL_MANIFESTS) {
+  for (const manifest of BUILT_IN_CHANNEL_MANIFESTS as readonly ChannelManifest[]) {
     for (const packageSpec of manifest.agentPackages ?? []) {
       if (packageSpec.agent !== "openclaw" || packageSpec.manager !== "openclaw-plugin") continue;
       const spec = resolveOpenClawPackageSpec(packageSpec.spec, env);
@@ -663,7 +662,7 @@ function collectManagedImageOpenClawPluginInstalls(env: Env): OpenClawPluginInst
  */
 function trustedChannelManifestsForActivePlan(plan: MessagingBuildPlan | null): ChannelManifest[] {
   const active = new Set(activeChannels(plan));
-  return TRUSTED_CHANNEL_MANIFESTS.filter((manifest) => active.has(manifest.id));
+  return BUILT_IN_CHANNEL_MANIFESTS.filter((manifest) => active.has(manifest.id));
 }
 
 function trustedOpenClawPluginSpecsForManifests(
@@ -724,7 +723,7 @@ function trustedHermesUvPackageSpecsForPlan(plan: MessagingBuildPlan | null): Se
   const active = new Set(activeChannels(plan));
   return new Set(
     collectTrustedHermesUvPackageInstalls(
-      TRUSTED_CHANNEL_MANIFESTS.filter((manifest) => active.has(manifest.id)),
+      BUILT_IN_CHANNEL_MANIFESTS.filter((manifest) => active.has(manifest.id)),
     ).map((install) => install.spec),
   );
 }
@@ -780,12 +779,16 @@ export function installOpenClawMessagingPlugins(plan: MessagingBuildPlan | null,
   installOpenClawPluginPackages(collectOpenClawMessagingPluginInstalls(plan, env), env);
 }
 
-function installOpenClawPluginPackages(installs: readonly OpenClawPluginInstall[], env: Env): void {
+function installOpenClawPluginPackages(
+  installs: readonly OpenClawPluginInstall[],
+  env: Env,
+  preserveEnablement = false,
+): void {
   for (const install of installs) {
     const installCache = install.runtimeLock
       ? requireWritableRuntimeInstallCache(install.runtimeLock, env)
       : undefined;
-    const installEnv = {
+    const installEnv: Env = {
       ...env,
       NPM_CONFIG_IGNORE_SCRIPTS: "true",
       npm_config_ignore_scripts: "true",
@@ -807,30 +810,58 @@ function installOpenClawPluginPackages(installs: readonly OpenClawPluginInstall[
       // The verified archive warms the cache before the exact npm install.
       // Third-party plugins retain their reviewed local archive installation.
       const installTarget = officialPluginId ? install.spec : `npm-pack:${packed.archivePath}`;
-      const commandEnv = officialPluginId
+      const commandEnv: Env = officialPluginId
         ? { ...installEnv, NPM_CONFIG_OFFLINE: "true", npm_config_offline: "true" }
         : installEnv;
       runCommand(
-        ["openclaw", "plugins", "install", "--force", "--accept-capabilities", installTarget],
+        [
+          "openclaw",
+          "plugins",
+          "install",
+          "--force",
+          "--accept-capabilities",
+          ...(preserveEnablement ? ["--no-enable"] : []),
+          installTarget,
+        ],
         commandEnv,
       );
       if (officialPluginId) {
-        let inspection: string;
+        const packageDirectory = inspectOfficialOpenClawPluginInstall(
+          {
+            pluginId: officialPluginId,
+            packageSpec: install.npmPackageSpec!,
+            integrity: install.integrity!,
+          },
+          commandEnv,
+        );
+        const homeValue = (value: string | undefined) =>
+          value?.trim() && value.trim() !== "undefined" && value.trim() !== "null"
+            ? value.trim()
+            : undefined;
+        const osHome = homeValue(env.HOME) ?? homeValue(env.USERPROFILE) ?? homedir();
+        const expand = (value: string, home: string) =>
+          resolve(value.trim().replace(/^~(?=$|[\\/])/, () => home));
+        const home = expand(homeValue(env.OPENCLAW_HOME) ?? osHome, osHome);
+        const stateRoot = env.OPENCLAW_STATE_DIR?.trim()
+          ? expand(env.OPENCLAW_STATE_DIR, home)
+          : env.OPENCLAW_CONFIG_PATH?.trim()
+            ? dirname(expand(env.OPENCLAW_CONFIG_PATH, home))
+            : join(home, ".openclaw");
         try {
-          inspection = runCommand(
-            ["openclaw", "plugins", "inspect", officialPluginId, "--json"],
-            commandEnv,
-            { emitOutput: false, timeoutMs: 60_000 },
-          );
+          remediateInstalledOfficialOpenClawPlugin({
+            archivePath: packed.archivePath,
+            env: installEnv as NodeJS.ProcessEnv,
+            packageSpec: install.npmPackageSpec!,
+            packageDirectory,
+            trustedStateRoot: resolve(stateRoot),
+            workingDirectory: packed.rootDir,
+          });
         } catch (error) {
-          throw new OfficialPluginProvenanceError(
-            officialPluginId,
-            error instanceof MessagingBuildCommandTimeoutError
-              ? "inspection timed out"
-              : "inspection failed",
-          );
+          if (error instanceof OpenClawNpmRemediationCommandError) {
+            throw new OfficialPluginRemediationError(officialPluginId, error);
+          }
+          throw error;
         }
-        verifyTrustedOfficialNpmInstall(install, officialPluginId, inspection);
       }
       if (install.runtimeLock) {
         const openClawVersion = sanitizeOptionalString(env.OPENCLAW_VERSION);
@@ -842,7 +873,6 @@ function installOpenClawPluginPackages(installs: readonly OpenClawPluginInstall[
         runCommand(
           [
             "node",
-            "--experimental-strip-types",
             install.runtimeLock.verifierPath,
             install.runtimeLock.lockFile,
             install.runtimeLock.projectsRoot,
@@ -964,26 +994,39 @@ function applyJsonRenderEntriesToLocalFile(
 }
 
 function applyEnvRenderEntriesToLocalFile(
-  agent: MessagingAgentId,
+  plan: MessagingBuildPlan,
   target: string,
   renderEntries: readonly MessagingRenderEntry[],
   options: { readonly homeDir?: string },
 ): string {
-  const targetPath = resolveAgentRenderTarget(agent, target, options);
+  const targetPath = resolveAgentRenderTarget(plan.agent, target, options);
   const envLines =
     readTextIfExists(targetPath)
       ?.split(/\r?\n/)
       .filter((line) => line.length > 0) ?? [];
+  const rendered = new Set<string>();
   for (const render of renderEntries) {
     if (!Array.isArray(render.lines)) {
       throw new MessagingBuildApplierError(
         `Messaging env render '${render.renderId ?? render.channelId}' is missing lines.`,
       );
     }
-    mergeEnvLines(envLines, readEnvRenderLines(render));
+    const lines = readEnvRenderLines(render);
+    for (const line of lines) {
+      const key = readEnvLineKey(line);
+      if (key) rendered.add(key);
+    }
+    mergeEnvLines(envLines, lines);
   }
+  // Hermes loads this file with override=True, so a credential line the plan
+  // owns but no longer renders would shadow the injected value.
+  const stale = staleCredentialEnvKeys(plan, rendered);
+  const keptLines = envLines.filter((line) => {
+    const key = readEnvLineKey(line);
+    return key === null || !stale.has(key);
+  });
   mkdirSync(dirname(targetPath), { recursive: true });
-  writeFileSync(targetPath, envLines.length > 0 ? `${envLines.join("\n")}\n` : "");
+  writeFileSync(targetPath, keptLines.length > 0 ? `${keptLines.join("\n")}\n` : "");
   chmodSync(targetPath, 0o600);
   return targetPath;
 }
@@ -1374,11 +1417,10 @@ function requireExactNpmPackageSpec(
 function runCommand(
   args: readonly string[],
   env: Env,
-  options: { readonly emitOutput?: boolean; readonly timeoutMs?: number } = {},
+  options: { readonly emitOutput?: boolean } = {},
 ): string {
   console.log(`+ ${args.join(" ")}`);
   const result = spawnSync(args[0] as string, args.slice(1), {
-    ...(options.timeoutMs ? { timeout: options.timeoutMs, killSignal: "SIGKILL" as const } : {}),
     encoding: "utf8",
     env: env as NodeJS.ProcessEnv,
     maxBuffer: 64 * 1024 * 1024,
@@ -1413,8 +1455,6 @@ function runCommand(
       })}`,
     );
   }
-  if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT")
-    throw new MessagingBuildCommandTimeoutError();
   if (result.error) throw new MessagingBuildCommandError();
   if (result.status !== 0) {
     throw new MessagingBuildCommandError();
@@ -1426,7 +1466,7 @@ function runCommand(
 
 function officialPluginIdFromManifest(spec: string, env: Env): string | undefined {
   if (!spec.startsWith("npm:@openclaw/")) return undefined;
-  const manifest: ChannelManifest | undefined = TRUSTED_CHANNEL_MANIFESTS.find(
+  const manifest: ChannelManifest | undefined = BUILT_IN_CHANNEL_MANIFESTS.find(
     (manifest: ChannelManifest) =>
       manifest.agentPackages?.some(
         (pkg) =>
@@ -1436,36 +1476,6 @@ function officialPluginIdFromManifest(spec: string, env: Env): string | undefine
       ),
   );
   return manifest?.runtime?.openclaw?.channelName;
-}
-
-function verifyTrustedOfficialNpmInstall(
-  install: OpenClawPluginInstall,
-  pluginId: string,
-  inspectOutput: string,
-): void {
-  let inspected: unknown;
-  try {
-    inspected = JSON.parse(inspectOutput);
-  } catch {
-    throw new OfficialPluginProvenanceError(pluginId, "inspection did not return JSON");
-  }
-  const inspectedRecord = isObject(inspected) ? inspected : {};
-  const record = isObject(inspectedRecord.install) ? inspectedRecord.install : {};
-  const plugin = isObject(inspectedRecord.plugin) ? inspectedRecord.plugin : {};
-  if (
-    plugin.id !== pluginId ||
-    plugin.trustedOfficialInstall !== true ||
-    record.source !== "npm" ||
-    record.sourcePath !== undefined ||
-    record.artifactKind !== undefined ||
-    record.resolvedSpec !== install.npmPackageSpec ||
-    record.integrity !== install.integrity
-  ) {
-    throw new OfficialPluginProvenanceError(
-      pluginId,
-      "did not retain trusted exact registry provenance",
-    );
-  }
 }
 
 function packVerifiedOpenClawPluginArchive(
@@ -1504,7 +1514,10 @@ function packVerifiedOpenClawPluginArchive(
     packageSpec: exactPackage.packageSpec,
     workingDirectory: archive.rootDirectory,
   });
-  return { archivePath: remediated.archivePath, rootDir: archive.rootDirectory };
+  return {
+    archivePath: remediated.archivePath,
+    rootDir: archive.rootDirectory,
+  };
 }
 
 type CredentialPlaceholderRule = {
@@ -1583,8 +1596,8 @@ function isProviderPlaceholderForEnvKey(value: string, envKey: string): boolean 
 
 function placeholderSuffixMatchesEnvKey(suffix: string, envKey: string): boolean {
   if (suffix === envKey) return true;
-  const revisionMatch = suffix.match(/^v[0-9]+_(.+)$/);
-  return revisionMatch?.[1] === envKey;
+  const generationMatch = suffix.match(/^(?:v[0-9]{1,20}|s[a-f0-9]{64})_(.+)$/);
+  return generationMatch?.[1] === envKey;
 }
 
 function setJsonPath(root: JsonObject, pathValue: string, value: MessagingSerializableValue): void {
@@ -1865,17 +1878,10 @@ function formatGeneratedYamlScalar(value: MessagingSerializableValue): string {
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   if (typeof value !== "string") return JSON.stringify(value);
   if (value === "") return JSON.stringify(value);
-  if (/[:{}\[\],&*?|>!%@`#'\"]/.test(value) || value.includes("\n") || value.trim() !== value) {
+  if (/[:{}[\],&*?|>!%@`#'"]/.test(value) || value.includes("\n") || value.trim() !== value) {
     return JSON.stringify(value);
   }
   return value;
-}
-
-function readEnvLineKey(line: string): string | null {
-  const index = line.indexOf("=");
-  if (index <= 0) return null;
-  const key = line.slice(0, index).trim();
-  return key.length > 0 ? key : null;
 }
 
 function isTruthyEnv(value: string | undefined): boolean {
@@ -2007,10 +2013,20 @@ function installHermesUvPackages(selectedPackages: readonly string[], env: Env):
       "--python",
       "/opt/hermes/.venv/bin/python",
       "--no-cache",
+      "--constraint",
+      "/usr/local/share/nemoclaw/hermes-messaging-constraints.txt",
       "--",
       ...selectedPackages,
     ],
-    env,
+    // uv (rustls) ignores the corporate-only SSL_CERT_FILE, so a PyPI fetch
+    // behind a MITM proxy fails with `UnknownIssuer`. Point it at the merged
+    // system bundle instead; harmless off-proxy, and UV_SYSTEM_CERTS is the
+    // current name for UV_NATIVE_TLS.
+    {
+      ...env,
+      UV_SYSTEM_CERTS: "1",
+      SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt",
+    },
   );
 }
 
@@ -2024,7 +2040,9 @@ export function installManagedImageCapabilityUnion(
     );
   }
   if (agent === "openclaw") {
-    installOpenClawPluginPackages(collectManagedImageOpenClawPluginInstalls(env), env);
+    // Preinstallation must retain the neutral image's disabled plugin policy.
+    // Enabling every channel makes native inspection import unrelated setup trees.
+    installOpenClawPluginPackages(collectManagedImageOpenClawPluginInstalls(env), env, true);
     return;
   }
   installHermesUvPackages(collectManagedImageHermesUvPackages(), env);
@@ -2089,7 +2107,10 @@ export function main(argv: readonly string[] = process.argv.slice(2)): void {
     console.log(JSON.stringify(describeMessagingBuildPhase(plan, phase, process.env), null, 2));
     return;
   }
-  applyMessagingBuildPhase(plan, phase, process.env, { managedStartupRuntime, mode });
+  applyMessagingBuildPhase(plan, phase, process.env, {
+    managedStartupRuntime,
+    mode,
+  });
 }
 
 function parseMessagingBuildArgs(argv: readonly string[]): {
@@ -2192,7 +2213,25 @@ function readPhaseArg(value: string | undefined): MessagingBuildCliPhase {
   );
 }
 
-function fatalMessagingBuildDiagnostic(error: unknown): string {
+function isMainModule(): boolean {
+  return process.argv[1] ? import.meta.url === pathToFileURL(resolve(process.argv[1])).href : false;
+}
+
+export function fatalMessagingBuildDiagnostic(error: unknown): string {
+  if (error instanceof OpenClawNpmPackageRecoveryError) {
+    return error.replacementActive
+      ? `OpenClaw dependency '${error.packageName}' was replaced, but recovery-directory cleanup failed at '${error.recoveryPath}'. Rerun the original onboarding or rebuild command so the managed plugin-install phase can reconcile recovery state.`
+      : `OpenClaw dependency '${error.packageName}' could not be replaced. The previous package is preserved at '${error.recoveryPath}'. Rerun the original onboarding or rebuild command; its managed plugin-install phase restores the previous package before retrying the replacement.`;
+  }
+  if (error instanceof OfficialPluginRemediationError) {
+    if (error.couldNotStart) {
+      return `Official OpenClaw plugin '${error.pluginId}' remediation operation '${error.operation}' could not start a required command.`;
+    }
+    if (error.timedOut) {
+      return `Official OpenClaw plugin '${error.pluginId}' remediation operation '${error.operation}' timed out after ${describeOpenClawNpmRemediationTimeout(error.timeoutMs)}.`;
+    }
+    return `Official OpenClaw plugin '${error.pluginId}' remediation operation '${error.operation}' failed.`;
+  }
   if (error instanceof OfficialPluginProvenanceError) {
     return `Official OpenClaw plugin '${error.pluginId}' ${error.condition}. NemoClaw manages the package pins and build cache. Report this failure, the plugin name and your NemoClaw version to a maintainer.`;
   }
@@ -2202,15 +2241,7 @@ function fatalMessagingBuildDiagnostic(error: unknown): string {
   if (error instanceof MessagingBuildApplierError) {
     return "Messaging build applier rejected invalid or unsafe input.";
   }
-  // Untyped errors carry no structured detail. Print only the constructor
-  // name; embedded messages can echo untrusted registry output, file paths,
-  // or configuration and must never be printed verbatim.
-  const errorName = error instanceof Error ? error.constructor.name : typeof error;
-  return `Messaging build applier failed (${errorName}).`;
-}
-
-function isMainModule(): boolean {
-  return process.argv[1] ? import.meta.url === pathToFileURL(resolve(process.argv[1])).href : false;
+  return "Messaging build applier failed.";
 }
 
 if (isMainModule()) {

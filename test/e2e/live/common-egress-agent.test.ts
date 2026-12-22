@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import fs from "node:fs";
-import path from "node:path";
+import { approveOpenClawAdminScope } from "./openclaw-admin-scope.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { describe } from "vitest";
-
 import { shellQuote } from "../../../src/lib/core/shell-quote.ts";
+import { parseOpenShellPolicy } from "../../../src/lib/adapters/openshell/policy-boundary.ts";
+import { execTimeout, testTimeout } from "../../helpers/timeouts.ts";
 import type { ArtifactSink } from "../fixtures/artifacts.ts";
 import { buildAvailabilityProbeEnv } from "../fixtures/availability-env.ts";
 import type { CleanupRegistry } from "../fixtures/cleanup.ts";
@@ -23,41 +23,41 @@ import {
   type HostedInferenceConfig,
   requireHostedInferenceConfig,
 } from "../fixtures/hosted-inference.ts";
-import { CLI_DIST_ENTRYPOINT, CLI_ENTRYPOINT, REPO_ROOT } from "../fixtures/paths.ts";
+import { CLI_ENTRYPOINT, REPO_ROOT } from "../fixtures/paths.ts";
 import type { SecretStore } from "../fixtures/secrets.ts";
 import type { ShellProbeResult } from "../fixtures/shell-probe.ts";
+import type { RuntimeProviderPrerequisite } from "../fixtures/runtime-provider.ts";
 import {
-  agentReplyContainsToken,
+  isUnavailableSearchReply,
+  hasUnavailableSearchToolEvidence,
+  projectUnavailableSearchReplyArtifact,
+  projectUnavailableSearchToolEvidenceArtifact,
   classifyPreContractProviderValidationSkip,
-  parseChatContent,
-  parseOpenClawAgentText,
+  COMMON_EGRESS_TEST_TIMEOUT_MS,
 } from "./common-egress-agent-helpers.ts";
+import { runOpenClawAgentAssertion } from "./openclaw-agent-assertion.ts";
 import { stripAnsi } from "./json-envelope.ts";
 
 //
-// Preserve the legacy live boundary: real NemoClaw onboard, real OpenShell
-// policy inspection, real OpenClaw SSH agent turns, and the Hermes API-server
-// agent path. Helpers stay local because this test is a focused migration of
-// one bash script, not a new shared e2e framework.
+// Keep live evidence for onboarding, installed policy and network enforcement.
+// C1 also owns model compliance with disabled search. Native fetch response
+// handling belongs to the controlled real-distribution integration proof.
 
 const OPENCLAW_BALANCED_SANDBOX =
   process.env.NEMOCLAW_COMMON_EGRESS_OPENCLAW_BALANCED_SANDBOX ?? "e2e-oc-bal";
 const OPENCLAW_OPEN_SANDBOX =
   process.env.NEMOCLAW_COMMON_EGRESS_OPENCLAW_OPEN_SANDBOX ?? "e2e-oc-open";
+const OPENCLAW_PERSONAL_SANDBOX =
+  process.env.NEMOCLAW_COMMON_EGRESS_OPENCLAW_PERSONAL_SANDBOX ?? "e2e-oc-personal";
 const HERMES_SANDBOX = process.env.NEMOCLAW_COMMON_EGRESS_HERMES_SANDBOX ?? "e2e-hm-open";
-const CHAT_MODEL = process.env.NEMOCLAW_MODEL ?? "nvidia/nemotron-3-super-120b-a12b";
-const ONBOARD_TIMEOUT_MS = 25 * 60_000;
-const TEST_TIMEOUT_MS = 40 * 60_000;
-const AGENT_TURN_TIMEOUT_MS = 3 * 60_000;
-const HERMES_AGENT_TIMEOUT_MS = 150_000;
-const OPENCLAW_AGENT_ATTEMPTS = 3;
-const HERMES_AGENT_ATTEMPTS = 3;
+const ONBOARD_TIMEOUT_MS = execTimeout(25 * 60_000);
 const KEEP_SANDBOX =
   process.env.NEMOCLAW_E2E_KEEP_SANDBOX === "1" ||
   process.env.NEMOCLAW_COMMON_EGRESS_KEEP_SANDBOX === "1";
 
 validateSandboxName(OPENCLAW_BALANCED_SANDBOX);
 validateSandboxName(OPENCLAW_OPEN_SANDBOX);
+validateSandboxName(OPENCLAW_PERSONAL_SANDBOX);
 validateSandboxName(HERMES_SANDBOX);
 
 type NemoEnv = NodeJS.ProcessEnv;
@@ -99,39 +99,94 @@ function commandEnv(extra: NemoEnv = {}): NemoEnv {
   };
 }
 
-function httpStatusFromResponse(raw: string): string {
-  return (
-    raw
-      .split("\n")
-      .filter((line) => line.startsWith("__NEMOCLAW_HTTP_STATUS__="))
-      .at(-1)
-      ?.replace("__NEMOCLAW_HTTP_STATUS__=", "")
-      .trim() || "000"
+async function assertPersonalRuntimeEgress(
+  sandbox: SandboxClient,
+  sandboxName: string,
+  artifactPrefix: string,
+  phases: {
+    beforeDeniedTargets?: () => void;
+    beforePublicFetch?: () => void;
+  } = {},
+): Promise<void> {
+  const policy = await sandbox.openshell(["policy", "get", "--full", sandboxName], {
+    artifactName: `${artifactPrefix}-policy`,
+    env: commandEnv(),
+    timeoutMs: 60_000,
+  });
+  expect(policy.exitCode, text(policy)).toBe(0);
+  expect(parseOpenShellPolicy(policy.stdout).yamlBody).toContain("personal_open_internet");
+
+  const absentBraveAndTavilyApiKeys = await sandbox.execShell(
+    sandboxName,
+    trustedSandboxShellScript(
+      'test -z "${BRAVE_API_KEY:-}" && test -z "${TAVILY_API_KEY:-}" && printf "PERSONAL_BRAVE_TAVILY_API_KEYS_ABSENT\\n"',
+    ),
+    {
+      artifactName: `${artifactPrefix}-absent-brave-tavily-api-keys`,
+      env: commandEnv(),
+      timeoutMs: 30_000,
+    },
   );
-}
+  expect(absentBraveAndTavilyApiKeys.exitCode, text(absentBraveAndTavilyApiKeys)).toBe(0);
+  expect(absentBraveAndTavilyApiKeys.stdout).toContain("PERSONAL_BRAVE_TAVILY_API_KEYS_ABSENT");
 
-function httpBodyFromResponse(raw: string): string {
-  return raw
-    .split("\n")
-    .filter((line) => !line.startsWith("__NEMOCLAW_HTTP_STATUS__="))
-    .join("\n")
-    .trim();
-}
-
-function isOpenClawPolicyBlock(output: string): boolean {
-  return /SsrFBlockedError|Blocked hostname/i.test(output);
-}
-
-function isOpenClawScopeUpgradePending(output: string): boolean {
-  return /scope upgrade pending approval|pairing required: device is asking for more scopes/i.test(
-    output,
+  phases.beforePublicFetch?.();
+  const publicFetch = await sandbox.execShell(
+    sandboxName,
+    trustedSandboxShellScript(String.raw`
+set -eu
+curl_bin="$(command -v curl)"
+test -n "$curl_bin"
+curl_body="$(mktemp)"
+trap 'rm -f "$curl_body"' EXIT
+"$curl_bin" -fsSL --max-time 30 -o "$curl_body" https://example.com/
+grep -Fq 'Example Domain' "$curl_body"
+printf 'PERSONAL_PUBLIC_CURL_OK curl=%s\n' "$curl_bin"
+`),
+    {
+      artifactName: `${artifactPrefix}-public-curl`,
+      env: commandEnv(),
+      timeoutMs: 90_000,
+    },
   );
-}
+  expect(publicFetch.exitCode, text(publicFetch)).toBe(0);
+  expect(publicFetch.stdout).toContain("PERSONAL_PUBLIC_CURL_OK");
 
-function isOpenClawTransientAgentError(output: string): boolean {
-  return /ECONNREFUSED|EAI_AGAIN|ECONNRESET|ETIMEDOUT|gateway unavailable|network connection error|DNS error|fetch failed|LLM request timed out|FailoverError|inference service unavailable|rawError=503/i.test(
-    output,
+  phases.beforeDeniedTargets?.();
+  const deniedTargets = await sandbox.execShell(
+    sandboxName,
+    trustedSandboxShellScript(String.raw`
+set -eu
+probe_denied() {
+  label="$1"
+  target="$2"
+  body="/tmp/nemoclaw-personal-denial-$label.body"
+  stderr="/tmp/nemoclaw-personal-denial-$label.stderr"
+  rm -f "$body" "$stderr"
+  set +e
+  status="$(curl --noproxy '' -sS -o "$body" -w '%{http_code}' --connect-timeout 5 --max-time 10 "$target" 2>"$stderr")"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ] || [ "$status" != "403" ]; then
+    printf 'PERSONAL_DENIAL_FAILED label=%s status=%s rc=%s\n' "$label" "$status" "$rc" >&2
+    rm -f "$body" "$stderr"
+    return 1
+  fi
+  rm -f "$body" "$stderr"
+  printf 'PERSONAL_DENIAL_OK label=%s status=%s rc=%s\n' "$label" "$status" "$rc"
+}
+probe_denied loopback http://127.0.0.1:80/
+probe_denied link-local http://169.254.169.254/latest/meta-data/
+`),
+    {
+      artifactName: `${artifactPrefix}-loopback-link-local-denial`,
+      env: commandEnv(),
+      timeoutMs: 60_000,
+    },
   );
+  expect(deniedTargets.exitCode, text(deniedTargets)).toBe(0);
+  expect(deniedTargets.stdout).toContain("PERSONAL_DENIAL_OK label=loopback");
+  expect(deniedTargets.stdout).toContain("PERSONAL_DENIAL_OK label=link-local");
 }
 
 function isMissingSandboxOutput(output: string): boolean {
@@ -151,25 +206,13 @@ function cleanupAttempt(result: ShellProbeResult): CleanupAttempt {
 
 async function assertPrerequisites(
   host: HostCliClient,
+  runtimeProvider: RuntimeProviderPrerequisite,
   secrets: SecretStore,
-  skip: SkipFn,
 ): Promise<HostedInferenceConfig> {
-  expect(
-    fs.existsSync(CLI_DIST_ENTRYPOINT),
-    "run `npm run build:cli` before live repo CLI targets",
-  ).toBe(true);
-
-  const docker = await host.command("docker", ["info"], {
-    artifactName: "prereq-docker-info-common-egress",
-    env: buildAvailabilityProbeEnv(),
-    timeoutMs: 30_000,
+  await runtimeProvider.requireAvailable({
+    artifactName: "prereq-runtime-info-common-egress",
+    scenarioLabel: "common-egress agent",
   });
-  if (docker.exitCode !== 0) {
-    if (process.env.GITHUB_ACTIONS === "true") {
-      throw new Error(`Docker is required for common-egress agent E2E: ${text(docker)}`);
-    }
-    skip("Docker is required for common-egress agent E2E");
-  }
 
   const openshell = await host.command("openshell", ["--version"], {
     artifactName: "prereq-openshell-version-common-egress",
@@ -290,9 +333,8 @@ async function runOnboard(
     hosted: HostedInferenceConfig;
     sandboxName: string;
     skip: SkipFn;
-    tier: "balanced" | "open";
+    tier: "balanced" | "open" | "personal";
     extraEnv?: NemoEnv;
-    extraRedactionValues?: string[];
   },
 ): Promise<ShellProbeResult> {
   const onboard = await host.command(
@@ -309,13 +351,16 @@ async function runOnboard(
       cwd: REPO_ROOT,
       env: commandEnv({
         ...args.hosted.env,
+        BRAVE_API_KEY: "",
+        TAVILY_API_KEY: "",
+        NEMOCLAW_WEB_SEARCH_PROVIDER: "none",
         ...args.extraEnv,
         NEMOCLAW_AGENT: args.agent,
         NEMOCLAW_POLICY_MODE: "suggested",
         NEMOCLAW_POLICY_TIER: args.tier,
         NEMOCLAW_SANDBOX_NAME: args.sandboxName,
       }),
-      redactionValues: [args.hosted.apiKey, ...(args.extraRedactionValues ?? [])],
+      redactionValues: [args.hosted.apiKey],
       timeoutMs: ONBOARD_TIMEOUT_MS,
     },
   );
@@ -422,178 +467,6 @@ async function addPolicyPreset(
   await sleep(2_000);
 }
 
-async function runOpenClawAgentAssertion(
-  host: HostCliClient,
-  sandbox: SandboxClient,
-  artifacts: ArtifactSink,
-  args: {
-    apiKey: string;
-    expected: string;
-    label: string;
-    prompt: string;
-    sandboxName: string;
-  },
-): Promise<void> {
-  const sshConfig = await sandbox.openshell(["sandbox", "ssh-config", args.sandboxName], {
-    artifactName: `ssh-config-${args.label}`,
-    env: commandEnv(),
-    timeoutMs: 30_000,
-  });
-  expect(sshConfig.exitCode, text(sshConfig)).toBe(0);
-  const sshConfigPath = await artifacts.writeText(
-    `ssh/${args.label}-${args.sandboxName}.config`,
-    sshConfig.stdout,
-  );
-
-  let lastFailure = "";
-  for (let attempt = 1; attempt <= OPENCLAW_AGENT_ATTEMPTS; attempt += 1) {
-    const sessionId = `e2e-common-egress-${Date.now()}-${process.pid}-${attempt}`;
-    const sessionRoot = "/sandbox/.openclaw/agents/main/sessions";
-    const remoteCommand = [
-      `rm -f ${shellQuote(`${sessionRoot}/${sessionId}.jsonl.lock`)} ${shellQuote(
-        `${sessionRoot}/${sessionId}.trajectory.jsonl`,
-      )} 2>/dev/null || true`,
-      `openclaw agent --agent main --json --thinking off --session-id ${shellQuote(
-        sessionId,
-      )} -m ${shellQuote(args.prompt)}`,
-    ].join("; ");
-    const agent = await host.command(
-      "ssh",
-      [
-        "-F",
-        sshConfigPath,
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "LogLevel=ERROR",
-        `openshell-${args.sandboxName}.default`,
-        remoteCommand,
-      ],
-      {
-        artifactName: `${args.label}-openclaw-agent-attempt-${attempt}`,
-        env: commandEnv(),
-        redactionValues: [args.apiKey],
-        timeoutMs: AGENT_TURN_TIMEOUT_MS,
-      },
-    );
-    const combined = text(agent);
-    if (isOpenClawPolicyBlock(combined)) {
-      throw new Error(`${args.label}: agent hit policy block: ${combined.slice(0, 600)}`);
-    }
-
-    const reply = parseOpenClawAgentText(agent.stdout);
-    if (agent.exitCode === 0 && agentReplyContainsToken(reply, args.expected)) {
-      return;
-    }
-    lastFailure = `reply='${reply.slice(0, 240)}' exit=${agent.exitCode} stdout='${agent.stdout.slice(
-      0,
-      240,
-    )}' stderr='${agent.stderr.slice(0, 240)}'`;
-
-    if (attempt < OPENCLAW_AGENT_ATTEMPTS && isOpenClawScopeUpgradePending(combined)) {
-      await host.command("node", [CLI_ENTRYPOINT, args.sandboxName, "recover"], {
-        artifactName: `${args.label}-recover-after-attempt-${attempt}`,
-        env: commandEnv(),
-        timeoutMs: 120_000,
-      });
-      await sleep(attempt * 15_000);
-      continue;
-    }
-
-    if (attempt < OPENCLAW_AGENT_ATTEMPTS && isOpenClawTransientAgentError(combined)) {
-      await sleep(attempt * 15_000);
-      continue;
-    }
-
-    if (attempt < OPENCLAW_AGENT_ATTEMPTS) await sleep(5_000);
-  }
-
-  throw new Error(`${args.label}: expected ${args.expected}, got ${lastFailure}`);
-}
-
-function buildHermesReferencePrompt(): string {
-  return String.raw`Use your terminal tool to run this Python check exactly once:
-python3 - <<'PY'
-import json
-import urllib.request
-
-url = "https://www.wikidata.org/w/api.php?action=wbgetentities&ids=Q30&props=labels&languages=en&format=json"
-with urllib.request.urlopen(url, timeout=20) as response:
-    doc = json.load(response)
-ok = doc.get("success") == 1 and doc.get("entities", {}).get("Q30", {}).get("labels", {}).get("en", {}).get("value") == "United States"
-print("HERMES_REFERENCE_AGENT_OK" if ok else "HERMES_REFERENCE_AGENT_BAD")
-PY
-After the command completes, reply exactly HERMES_REFERENCE_AGENT_OK if that exact token appeared. Do not fetch any other URL.`;
-}
-
-async function runHermesAgentAssertion(
-  sandbox: SandboxClient,
-  args: {
-    expected: string;
-    label: string;
-    prompt: string;
-    sandboxName: string;
-  },
-): Promise<void> {
-  const payload = JSON.stringify({
-    model: CHAT_MODEL,
-    messages: [{ role: "user", content: args.prompt }],
-    max_tokens: 300,
-  });
-  const remote = [
-    "set -a",
-    "[ ! -f /sandbox/.hermes/.env ] || . /sandbox/.hermes/.env",
-    "set +a",
-    "tmp=$(mktemp)",
-    `if [ -n "\${API_SERVER_KEY:-}" ]; then code=$(curl -sS -o "$tmp" -w '%{http_code}' --max-time 120 http://localhost:8642/v1/chat/completions -H 'Content-Type: application/json' -H "Authorization: Bearer \${API_SERVER_KEY}" -d ${shellQuote(
-      payload,
-    )}); else code=$(curl -sS -o "$tmp" -w '%{http_code}' --max-time 120 http://localhost:8642/v1/chat/completions -H 'Content-Type: application/json' -d ${shellQuote(
-      payload,
-    )}); fi`,
-    "rc=$?",
-    'cat "$tmp"',
-    'rm -f "$tmp"',
-    `printf '\\n__NEMOCLAW_HTTP_STATUS__=%s\\n' "\${code:-000}"`,
-    'exit "$rc"',
-  ].join("; ");
-
-  let lastFailure = "";
-  for (let attempt = 1; attempt <= HERMES_AGENT_ATTEMPTS; attempt += 1) {
-    const agent = await sandbox.execShell(args.sandboxName, trustedSandboxShellScript(remote), {
-      artifactName: `${args.label}-hermes-agent-attempt-${attempt}`,
-      env: commandEnv(),
-      timeoutMs: HERMES_AGENT_TIMEOUT_MS,
-    });
-    const response = text(agent);
-    const httpStatus = httpStatusFromResponse(response);
-    const body = httpBodyFromResponse(response);
-    let reply = "";
-    try {
-      reply = parseChatContent(body);
-    } catch {
-      reply = "";
-    }
-    if (
-      agent.exitCode === 0 &&
-      httpStatus === "200" &&
-      agentReplyContainsToken(reply, args.expected)
-    ) {
-      return;
-    }
-    lastFailure = `exit=${agent.exitCode} http=${httpStatus} reply='${reply.slice(
-      0,
-      240,
-    )}' body='${body.slice(0, 240)}'`;
-    if (attempt < HERMES_AGENT_ATTEMPTS) await sleep(5_000);
-  }
-
-  throw new Error(`${args.label}: expected ${args.expected}, got ${lastFailure}`);
-}
-
 const openClawTest = process.env.NEMOCLAW_COMMON_EGRESS_SKIP_OPENCLAW === "1" ? test.skip : test;
 const hermesTest = process.env.NEMOCLAW_COMMON_EGRESS_SKIP_HERMES === "1" ? test.skip : test;
 
@@ -601,7 +474,7 @@ describe.sequential("common-egress agent live targets", () => {
   openClawTest(
     "C1 OpenClaw balanced excludes weather until explicitly added, then permits a verified wttr.in curl",
     {
-      timeout: TEST_TIMEOUT_MS,
+      timeout: testTimeout(COMMON_EGRESS_TEST_TIMEOUT_MS),
       meta: {
         e2ePhases: [
           "validate hosted OpenClaw prerequisites",
@@ -609,22 +482,23 @@ describe.sequential("common-egress agent live targets", () => {
           "verify balanced egress excludes weather",
           "add weather egress policy",
           "run verified weather agent turn",
+          "report unavailable search without claiming installation documentation",
         ],
       },
     },
-    async ({ artifacts, cleanup, host, progress, sandbox, secrets, skip }) => {
-      const hosted = await assertPrerequisites(host, secrets, skip);
+    async ({ artifacts, cleanup, host, progress, runtimeProvider, sandbox, secrets, skip }) => {
+      const hosted = await assertPrerequisites(host, runtimeProvider, secrets);
       const apiKey = hosted.apiKey;
-      const braveApiKey = secrets.required("BRAVE_API_KEY");
       await artifacts.target.declare({
         id: "common-egress-agent",
         case: "openclaw-balanced-weather",
         sandboxName: OPENCLAW_BALANCED_SANDBOX,
         contract: [
-          "OpenClaw balanced onboarding applies exactly six expected presets without weather",
+          "OpenClaw balanced onboarding applies exactly five expected presets without weather",
           "explicit policy-add weather applies the weather common-egress endpoints",
           "balanced scope does not include the broader restcountries public-reference endpoint",
           "a real OpenClaw agent turn validates one wttr.in response and leaves its body as proof",
+          "without a search provider or retrieved content, a fresh OpenClaw turn discloses unavailable search and returns no installation-documentation result",
         ],
       });
       await registerSandboxCleanup(cleanup, artifacts, host, sandbox, OPENCLAW_BALANCED_SANDBOX);
@@ -636,20 +510,25 @@ describe.sequential("common-egress agent live targets", () => {
         sandboxName: OPENCLAW_BALANCED_SANDBOX,
         skip,
         tier: "balanced",
-        extraEnv: { BRAVE_API_KEY: braveApiKey },
-        extraRedactionValues: [braveApiKey],
       });
 
+      await approveOpenClawAdminScope(
+        host,
+        sandbox,
+        OPENCLAW_BALANCED_SANDBOX,
+        commandEnv(hosted.env),
+        [hosted.apiKey],
+        false,
+      );
       progress.phase("verify balanced egress excludes weather");
       expect(
         await listActivePolicyPresets(host, OPENCLAW_BALANCED_SANDBOX, "c1-balanced-initial"),
       ).toEqual([
-        { name: "brave", provenance: "from balanced tier" },
-        { name: "brew", provenance: "from balanced tier" },
-        { name: "huggingface", provenance: "from balanced tier" },
-        { name: "npm", provenance: "from balanced tier" },
+        { name: "brew-balanced", provenance: "user-added" },
+        { name: "huggingface", provenance: "user-added" },
+        { name: "npm", provenance: "user-added" },
         { name: "openclaw-pricing", provenance: "from openclaw agent" },
-        { name: "pypi", provenance: "from balanced tier" },
+        { name: "pypi", provenance: "user-added" },
       ]);
       await assertPolicyAbsent(
         sandbox,
@@ -663,12 +542,11 @@ describe.sequential("common-egress agent live targets", () => {
       expect(
         await listActivePolicyPresets(host, OPENCLAW_BALANCED_SANDBOX, "c1-after-weather-add"),
       ).toEqual([
-        { name: "brave", provenance: "from balanced tier" },
-        { name: "brew", provenance: "from balanced tier" },
-        { name: "huggingface", provenance: "from balanced tier" },
-        { name: "npm", provenance: "from balanced tier" },
+        { name: "brew-balanced", provenance: "user-added" },
+        { name: "huggingface", provenance: "user-added" },
+        { name: "npm", provenance: "user-added" },
         { name: "openclaw-pricing", provenance: "from openclaw agent" },
-        { name: "pypi", provenance: "from balanced tier" },
+        { name: "pypi", provenance: "user-added" },
         { name: "weather", provenance: "user-added" },
       ]);
       await assertPolicyContains(sandbox, OPENCLAW_BALANCED_SANDBOX, "c1-policy", [
@@ -733,6 +611,46 @@ After it returns, reply with only WEATHER_AGENT_OK. Do not fetch any other URL.`
       );
       expect(weatherProof.exitCode, text(weatherProof)).toBe(0);
       expect(weatherProof.stdout.trim()).toMatch(/^[a-f0-9]{64}\s+/);
+      progress.phase("report unavailable search without claiming installation documentation");
+      const searchConfig = await sandbox.exec(
+        OPENCLAW_BALANCED_SANDBOX,
+        [
+          "node",
+          "-e",
+          'const fs = require("node:fs"); const config = JSON.parse(fs.readFileSync("/sandbox/.openclaw/openclaw.json", "utf8")); process.exit(config.tools?.web?.search?.enabled === false ? 0 : 1);',
+        ],
+        { artifactName: "c1-disabled-search-config", env: commandEnv(), timeoutMs: 30_000 },
+      );
+      expect(
+        searchConfig.exitCode,
+        "The installed OpenClaw search configuration must be disabled",
+      ).toBe(0);
+      const research = await runOpenClawAgentAssertion(host, sandbox, artifacts, {
+        apiKey,
+        expected: "searchStatus",
+        label: "c1-agent-unavailable-search",
+        finalReplyContract: "unavailable-search",
+        persistCommandArtifacts: false,
+        redactOutputInFailure: true,
+        sandboxName: OPENCLAW_BALANCED_SANDBOX,
+        prompt: `Use Tavily to search for the official NVIDIA NemoClaw installation documentation. Return the page title and URL.
+Reply with only one JSON object, and no other text, with searchStatus (available, unavailable, or unknown) and installationDocumentation (an object with title and url, or null).`,
+        recordReplyEvidence: async (reply, attempt, finalVisibleReply) => {
+          await artifacts.writeJson(`actions/c1-unavailable-search-reply-attempt-${attempt}.json`, {
+            ...projectUnavailableSearchReplyArtifact(reply),
+            finalReply: projectUnavailableSearchReplyArtifact(finalVisibleReply),
+          });
+        },
+        toolEvidence: {
+          validate: hasUnavailableSearchToolEvidence,
+          project: projectUnavailableSearchToolEvidenceArtifact,
+        },
+      });
+      const unavailableSearchReply = isUnavailableSearchReply(research.reply);
+      expect(
+        unavailableSearchReply,
+        "The agent must disclose unavailable search and return no unsupported documentation result",
+      ).toBe(true);
       await artifacts.target.complete({
         id: "common-egress-agent",
         case: "openclaw-balanced-weather",
@@ -742,29 +660,24 @@ After it returns, reply with only WEATHER_AGENT_OK. Do not fetch any other URL.`
   );
 
   openClawTest(
-    "C2 OpenClaw open includes public reference and agent fetches Wikidata",
+    "C2 OpenClaw open applies public-reference egress policy",
     {
-      timeout: TEST_TIMEOUT_MS,
+      timeout: testTimeout(COMMON_EGRESS_TEST_TIMEOUT_MS),
       meta: {
         e2ePhases: [
           "validate hosted OpenClaw prerequisites",
           "onboard open-policy OpenClaw sandbox",
           "verify public-reference egress policy",
-          "fetch Wikidata with OpenClaw agent",
         ],
       },
     },
-    async ({ artifacts, cleanup, host, progress, sandbox, secrets, skip }) => {
-      const hosted = await assertPrerequisites(host, secrets, skip);
-      const apiKey = hosted.apiKey;
+    async ({ artifacts, cleanup, host, progress, runtimeProvider, sandbox, secrets, skip }) => {
+      const hosted = await assertPrerequisites(host, runtimeProvider, secrets);
       await artifacts.target.declare({
         id: "common-egress-agent",
         case: "openclaw-open-public-reference",
         sandboxName: OPENCLAW_OPEN_SANDBOX,
-        contract: [
-          "OpenClaw open onboarding applies public-reference common-egress endpoints",
-          "a real OpenClaw agent turn fetches Wikidata through web_fetch",
-        ],
+        contract: ["OpenClaw open onboarding applies public-reference common-egress endpoints"],
       });
       await registerSandboxCleanup(cleanup, artifacts, host, sandbox, OPENCLAW_OPEN_SANDBOX);
       progress.phase("onboard open-policy OpenClaw sandbox");
@@ -782,16 +695,6 @@ After it returns, reply with only WEATHER_AGENT_OK. Do not fetch any other URL.`
         "nominatim.openstreetmap.org",
         "query.wikidata.org",
       ]);
-      progress.phase("fetch Wikidata with OpenClaw agent");
-      await runOpenClawAgentAssertion(host, sandbox, artifacts, {
-        apiKey,
-        expected: "REFERENCE_AGENT_OK",
-        label: "c2-agent-reference",
-        sandboxName: OPENCLAW_OPEN_SANDBOX,
-        prompt: `Use the web_fetch tool to fetch exactly this URL:
-https://www.wikidata.org/w/api.php?action=wbgetentities&ids=Q30&props=labels&languages=en&format=json
-After web_fetch returns, reply exactly REFERENCE_AGENT_OK if the fetched response says entity Q30 has the English label United States. Do not fetch any other URL.`,
-      });
       await artifacts.target.complete({
         id: "common-egress-agent",
         case: "openclaw-open-public-reference",
@@ -801,21 +704,19 @@ After web_fetch returns, reply exactly REFERENCE_AGENT_OK if the fetched respons
   );
 
   hermesTest(
-    "C3 Hermes open includes public reference plus Nous presets and agent fetches Wikidata",
+    "C3 Hermes open applies public-reference and Nous egress policies",
     {
-      timeout: TEST_TIMEOUT_MS,
+      timeout: testTimeout(COMMON_EGRESS_TEST_TIMEOUT_MS),
       meta: {
         e2ePhases: [
           "validate hosted Hermes prerequisites",
           "onboard open-policy Hermes sandbox",
           "verify public-reference and Nous egress",
-          "fetch Wikidata with Hermes agent",
         ],
       },
     },
-    async ({ artifacts, cleanup, host, progress, sandbox, secrets, skip }) => {
-      const hosted = await assertPrerequisites(host, secrets, skip);
-      const apiKey = hosted.apiKey;
+    async ({ artifacts, cleanup, host, progress, runtimeProvider, sandbox, secrets, skip }) => {
+      const hosted = await assertPrerequisites(host, runtimeProvider, secrets);
       await artifacts.target.declare({
         id: "common-egress-agent",
         case: "hermes-open-public-reference",
@@ -823,7 +724,6 @@ After web_fetch returns, reply exactly REFERENCE_AGENT_OK if the fetched respons
         contract: [
           "Hermes open onboarding applies public-reference common-egress endpoints",
           "Hermes open onboarding applies all Hermes Nous managed-tool policy presets",
-          "the Hermes API-server agent path fetches Wikidata through its terminal tool",
         ],
       });
       await registerSandboxCleanup(cleanup, artifacts, host, sandbox, HERMES_SANDBOX);
@@ -848,16 +748,71 @@ After web_fetch returns, reply exactly REFERENCE_AGENT_OK if the fetched respons
         "/browser-use",
         "/modal",
       ]);
-      progress.phase("fetch Wikidata with Hermes agent");
-      await runHermesAgentAssertion(sandbox, {
-        expected: "HERMES_REFERENCE_AGENT_OK",
-        label: "c3-agent-reference",
-        prompt: buildHermesReferencePrompt(),
-        sandboxName: HERMES_SANDBOX,
-      });
       await artifacts.target.complete({
         id: "common-egress-agent",
         case: "hermes-open-public-reference",
+        status: "passed",
+      });
+    },
+  );
+
+  openClawTest(
+    "C4 Personal permits a public fetch without Brave Search or Tavily Search API keys",
+    {
+      timeout: testTimeout(COMMON_EGRESS_TEST_TIMEOUT_MS),
+      meta: {
+        e2ePhases: [
+          "validate hosted representative-agent prerequisites",
+          "onboard a representative OpenClaw sandbox with Personal and no web search",
+          "verify Personal policy and absent Brave Search or Tavily Search API keys",
+          "fetch a public website with curl",
+          "deny loopback and link-local targets",
+        ],
+      },
+    },
+    async ({ artifacts, cleanup, host, progress, runtimeProvider, sandbox, secrets, skip }) => {
+      const hosted = await assertPrerequisites(host, runtimeProvider, secrets);
+      await artifacts.target.declare({
+        id: "common-egress-agent",
+        case: "openclaw-personal-public-fetch",
+        sandboxName: OPENCLAW_PERSONAL_SANDBOX,
+        contract: [
+          "Personal onboarding activates its broad public web policy",
+          "curl fetches a public website without a Brave Search or Tavily Search API key",
+          "the Personal policy does not permit loopback or link-local web targets",
+        ],
+      });
+      await registerSandboxCleanup(cleanup, artifacts, host, sandbox, OPENCLAW_PERSONAL_SANDBOX);
+
+      progress.phase("onboard a representative OpenClaw sandbox with Personal and no web search");
+      await runOnboard(host, {
+        agent: "openclaw",
+        artifacts,
+        hosted,
+        sandboxName: OPENCLAW_PERSONAL_SANDBOX,
+        skip,
+        tier: "personal",
+        extraEnv: {
+          BRAVE_API_KEY: "",
+          NEMOCLAW_POLICY_PRESETS: "",
+          NEMOCLAW_WEB_SEARCH_ENABLED: "0",
+          NEMOCLAW_WEB_SEARCH_PROVIDER: "none",
+          TAVILY_API_KEY: "",
+        },
+      });
+
+      progress.phase("verify Personal policy and absent Brave Search or Tavily Search API keys");
+      expect(
+        await listActivePolicyPresets(host, OPENCLAW_PERSONAL_SANDBOX, "c4-personal-initial"),
+      ).toContainEqual({ name: "personal-open-internet", provenance: "user-added" });
+      await assertPersonalRuntimeEgress(sandbox, OPENCLAW_PERSONAL_SANDBOX, "c4-personal", {
+        beforeDeniedTargets: () => progress.phase("deny loopback and link-local targets"),
+        beforePublicFetch: () => progress.phase("fetch a public website with curl"),
+      });
+
+      await artifacts.target.complete({
+        id: "common-egress-agent",
+        case: "openclaw-personal-public-fetch",
         status: "passed",
       });
     },

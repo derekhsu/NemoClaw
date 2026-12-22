@@ -2,13 +2,12 @@
   "$comment": "SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\nSPDX-License-Identifier: Apache-2.0",
   "defaultMaxLines": 1500,
   "legacyMaxLines": {
-    "src/lib/inference/nim.test.ts": 2068,
-    "src/lib/onboard/preflight.test.ts": 1904,
-    "test/generate-openclaw-config.test.ts": 1802,
-    "test/install-preflight.test.ts": 3908,
-    "test/messaging-build-applier.test.ts": 1524,
-    "test/nemoclaw-start.test.ts": 4752,
-    "test/onboard-messaging.test.ts": 2036,
-    "test/onboard-selection.test.ts": 4767
+    "src/lib/inference/nim.test.ts": 2063,
+    "src/lib/onboard/preflight.test.ts": 1875,
+    "test/generation/generate-openclaw-config.test.ts": 1827,
+    "test/installer-integration/install-preflight.test.ts": 2995,
+    "test/agents/openclaw/runtime/nemoclaw-start.test.ts": 3181,
+    "test/onboarding/onboard-messaging.test.ts": 1960,
+    "test/onboarding/onboard-selection.test.ts": 4116
   }
 }

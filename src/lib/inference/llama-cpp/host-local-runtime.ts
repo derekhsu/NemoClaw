@@ -8,8 +8,6 @@ import { isSafeLlamaCppServedModelAlias } from "./contract";
 
 export const LLAMA_CPP_HOST_LOCAL_CONTAINER_API_KEY_PATH =
   "/run/secrets/llama-cpp-api-key" as const;
-export const LLAMA_CPP_HOST_LOCAL_REQUEST_GUARD_PATH =
-  "/usr/local/bin/nemoclaw-llama-cpp-request-guard" as const;
 export const LLAMA_CPP_HOST_LOCAL_SERVER_PATH = "/usr/local/bin/llama-server" as const;
 
 const SAFE_HOST_PATH = /^\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/u;
@@ -20,6 +18,9 @@ const IMAGE_DIGEST =
   /^(?:[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?\/)?(?:[a-z0-9]+(?:[._-][a-z0-9]+)*\/)*[a-z0-9]+(?:[._-][a-z0-9]+)*@sha256:[0-9a-f]{64}$/u;
 const GGUF_FILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}\.gguf$/u;
 const SHA256_DIGEST = /^sha256:[0-9a-f]{64}$/u;
+const GPU_UUID = /^GPU-[0-9a-f-]+$/iu;
+const CONTAINER_CHAT_TEMPLATE_FILE =
+  /^\/usr\/local\/share\/nemoclaw\/llama-cpp\/chat-templates\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.jinja$/u;
 const DOCKER_BUILTIN_NETWORKS = new Set(["bridge", "host", "none"]);
 
 export interface LlamaCppHostLocalLaunchContract {
@@ -53,7 +54,15 @@ export interface LlamaCppHostLocalLaunchContract {
   readonly serve: {
     readonly authentication: "bearer";
     readonly batchSize: number;
-    readonly chatTemplate: "nemotron-v3-embedded";
+    readonly chatTemplate: "nemotron-v3-embedded" | "container-jinja-file" | "model-embedded-jinja";
+    readonly chatTemplateFile?: string;
+    readonly chatTemplateArguments?: {
+      readonly reasoningStrength: "low" | "medium" | "high" | "xhigh";
+    };
+    readonly reasoning?: {
+      readonly format: "deepseek";
+      readonly mode: "auto";
+    };
     readonly contextSize: number;
     readonly flashAttention: "enabled";
     readonly idleSleepSeconds: -1;
@@ -62,14 +71,7 @@ export interface LlamaCppHostLocalLaunchContract {
       readonly value: "f16" | "q8_0" | "q4_0";
     };
     readonly limits: {
-      readonly maxRequestBodyBytes: number;
-      readonly maxRequestHeaderBytes: number;
-      readonly maxOutputTokens: number;
       readonly requestTimeoutSeconds: number;
-      readonly shutdownTimeoutSeconds: number;
-    };
-    readonly requestGuard: {
-      readonly upstreamPort: number;
     };
     readonly microBatchSize: number;
     readonly port: number;
@@ -92,8 +94,12 @@ export interface LlamaCppHostLocalRuntimeBindings {
   readonly apiKeyHostPath: string;
   readonly containerName: string;
   readonly imageReference: string;
-  /** Fixed host bridge port for product installs; omitted only by isolated qualification. */
+  /** Exact device selected from the provider-bound CUDA proof on Station WSL. */
+  readonly gpuDeviceUuid?: string;
+  /** Fixed host bridge port for product installs; omitted by isolated qualification. */
   readonly hostPort?: number;
+  /** Docker Desktop exposes the existing bridge through the distro loopback. */
+  readonly bridgeLoopbackOnly?: true;
   readonly model: VerifiedLocalModelArtifact;
   /** The caller must create this named Docker network with `--internal` before launch. */
   readonly network: {
@@ -171,39 +177,15 @@ function validateContract(contract: LlamaCppHostLocalLaunchContract): void {
   positiveInteger(contract.serve.batchSize, "llama.cpp batch size");
   positiveInteger(contract.serve.microBatchSize, "llama.cpp micro-batch size");
   positiveInteger(
-    contract.serve.limits.maxRequestBodyBytes,
-    "llama.cpp maximum request body bytes",
-    64 * 1_024 * 1_024,
-  );
-  positiveInteger(
-    contract.serve.limits.maxRequestHeaderBytes,
-    "llama.cpp maximum request header bytes",
-    1_024 * 1_024,
-  );
-  positiveInteger(
-    contract.serve.limits.maxOutputTokens,
-    "llama.cpp maximum output tokens",
-    1_024 * 1_024,
-  );
-  positiveInteger(contract.serve.limits.requestTimeoutSeconds, "llama.cpp request timeout", 86_400);
-  positiveInteger(
-    contract.serve.limits.shutdownTimeoutSeconds,
-    "llama.cpp shutdown timeout",
+    contract.serve.limits.requestTimeoutSeconds,
+    "llama.cpp native socket timeout",
     86_400,
   );
-  positiveInteger(contract.serve.requestGuard.upstreamPort, "llama.cpp upstream port", 65_535);
-  if (
-    contract.serve.limits.maxOutputTokens > contract.serve.contextSize ||
-    contract.serve.requestGuard.upstreamPort === contract.serve.port
-  ) {
-    throw new Error("llama.cpp request-guard limits or ports are invalid");
-  }
   if (contract.serve.microBatchSize > contract.serve.batchSize) {
     throw new Error("llama.cpp micro-batch size exceeds the batch size");
   }
   if (
     contract.serve.authentication !== "bearer" ||
-    contract.serve.chatTemplate !== "nemotron-v3-embedded" ||
     contract.serve.protocol !== "openai-completions" ||
     contract.serve.slots !== 1 ||
     contract.serve.idleSleepSeconds !== -1 ||
@@ -212,6 +194,36 @@ function validateContract(contract: LlamaCppHostLocalLaunchContract): void {
     Object.values(contract.surfaces).some((state) => state !== "disabled")
   ) {
     throw new Error("llama.cpp host-local serving or disabled-surface contract is invalid");
+  }
+  const { chatTemplate, chatTemplateFile, chatTemplateArguments, reasoning } = contract.serve;
+  const reasoningStrength = chatTemplateArguments?.reasoningStrength;
+  const chatTemplateArgumentsAreExact =
+    chatTemplateArguments !== undefined &&
+    chatTemplateArguments !== null &&
+    typeof chatTemplateArguments === "object" &&
+    Object.keys(chatTemplateArguments).length === 1 &&
+    ["low", "medium", "high", "xhigh"].includes(reasoningStrength ?? "");
+  if (
+    (chatTemplate === "nemotron-v3-embedded" &&
+      (chatTemplateFile !== undefined ||
+        chatTemplateArguments !== undefined ||
+        reasoning !== undefined)) ||
+    (chatTemplate === "container-jinja-file" &&
+      (chatTemplateFile === undefined ||
+        chatTemplateArguments !== undefined ||
+        !CONTAINER_CHAT_TEMPLATE_FILE.test(chatTemplateFile) ||
+        path.posix.normalize(chatTemplateFile) !== chatTemplateFile)) ||
+    (chatTemplate === "model-embedded-jinja" &&
+      (chatTemplateFile !== undefined ||
+        reasoning !== undefined ||
+        chatTemplateArguments === undefined ||
+        !chatTemplateArgumentsAreExact)) ||
+    (chatTemplate !== "nemotron-v3-embedded" &&
+      chatTemplate !== "container-jinja-file" &&
+      chatTemplate !== "model-embedded-jinja") ||
+    (reasoning !== undefined && (reasoning.format !== "deepseek" || reasoning.mode !== "auto"))
+  ) {
+    throw new Error("llama.cpp chat-template or reasoning contract is invalid");
   }
 }
 
@@ -281,7 +293,8 @@ function validateBindings(
     ) ||
     new Set(bindings.identityLabels?.map(({ name }) => name)).size !==
       (bindings.identityLabels?.length ?? 0) ||
-    !IMAGE_DIGEST.test(bindings.imageReference)
+    !IMAGE_DIGEST.test(bindings.imageReference) ||
+    (bindings.gpuDeviceUuid !== undefined && !GPU_UUID.test(bindings.gpuDeviceUuid))
   ) {
     throw new Error("llama.cpp host-local runtime binding is invalid");
   }
@@ -309,48 +322,69 @@ export function buildLlamaCppHostLocalDockerArgv(
   ];
 }
 
-/** Activate the request guard only for an image that declares the owned guard artifact. */
-export function buildLlamaCppRequestGuardDockerArgv(
-  contract: LlamaCppHostLocalLaunchContract,
-  bindings: LlamaCppHostLocalRuntimeBindings,
-): string[] {
-  validateContract(contract);
-  validateBindings(contract, bindings);
-  const { limits } = contract.serve;
-  return [
-    ...buildLlamaCppHostLocalDockerRunArgv(contract, bindings),
-    ...(bindings.hostPort === undefined
-      ? ["--publish", `127.0.0.1::${String(contract.serve.port)}`]
-      : []),
-    "--entrypoint",
-    LLAMA_CPP_HOST_LOCAL_REQUEST_GUARD_PATH,
-    bindings.imageReference,
-    "--listen-host",
-    "0.0.0.0",
-    "--listen-port",
-    String(contract.serve.port),
-    "--upstream-host",
-    "127.0.0.1",
-    "--upstream-port",
-    String(contract.serve.requestGuard.upstreamPort),
-    "--max-request-body-bytes",
-    String(limits.maxRequestBodyBytes),
-    "--max-request-header-bytes",
-    String(limits.maxRequestHeaderBytes),
-    "--max-output-tokens",
-    String(limits.maxOutputTokens),
-    "--request-timeout-seconds",
-    String(limits.requestTimeoutSeconds),
-    "--shutdown-timeout-seconds",
-    String(limits.shutdownTimeoutSeconds),
-    "--",
-    LLAMA_CPP_HOST_LOCAL_SERVER_PATH,
-    ...buildLlamaCppHostLocalServerArgvForAddress(contract, {
-      host: "127.0.0.1",
-      maxOutputTokens: limits.maxOutputTokens,
-      port: contract.serve.requestGuard.upstreamPort,
-    }),
-  ];
+const dockerLoopbackPublishAuthorityBrand = Symbol("DockerLoopbackPublishAuthority");
+const issuedDockerLoopbackPublishAuthorities = new WeakSet<object>();
+const consumedDockerLoopbackPublishAuthorities = new WeakSet<object>();
+const MINIMUM_SECURE_DOCKER_LOOPBACK_PUBLISH_VERSION = [28, 3, 3] as const;
+
+export interface DockerLoopbackPublishAuthority {
+  readonly serverVersion: string;
+  readonly [dockerLoopbackPublishAuthorityBrand]: true;
+}
+
+/**
+ * Admit Docker loopback publishing only after querying the live server through the launch endpoint.
+ * The trusted qualification host must retain Docker's default protected NAT and firewall behavior.
+ */
+export function qualifyDockerLoopbackPublishAuthority(
+  serverVersionOutput: string,
+): DockerLoopbackPublishAuthority {
+  const serverVersion = serverVersionOutput.trim();
+  const match = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z.-]+)?$/u.exec(
+    serverVersion,
+  );
+  const version = match?.slice(1, 4).map(Number);
+  const meetsMinimum =
+    version !== undefined &&
+    (version[0]! > MINIMUM_SECURE_DOCKER_LOOPBACK_PUBLISH_VERSION[0] ||
+      (version[0] === MINIMUM_SECURE_DOCKER_LOOPBACK_PUBLISH_VERSION[0] &&
+        (version[1]! > MINIMUM_SECURE_DOCKER_LOOPBACK_PUBLISH_VERSION[1] ||
+          (version[1] === MINIMUM_SECURE_DOCKER_LOOPBACK_PUBLISH_VERSION[1] &&
+            version[2]! >= MINIMUM_SECURE_DOCKER_LOOPBACK_PUBLISH_VERSION[2]))));
+  if (
+    !version ||
+    version.length !== 3 ||
+    version.some((part) => !Number.isSafeInteger(part)) ||
+    !meetsMinimum
+  ) {
+    throw new Error(
+      "llama.cpp qualification requires Docker Engine 28.3.3 or newer for loopback publishing.",
+    );
+  }
+  const authority = Object.freeze({
+    serverVersion,
+    [dockerLoopbackPublishAuthorityBrand]: true as const,
+  });
+  issuedDockerLoopbackPublishAuthorities.add(authority);
+  return authority;
+}
+
+/** Consume a single-use authority immediately before one Docker loopback publication. */
+export function consumeDockerLoopbackPublishAuthority(
+  authority: DockerLoopbackPublishAuthority,
+): void {
+  if (
+    typeof authority !== "object" ||
+    authority === null ||
+    authority[dockerLoopbackPublishAuthorityBrand] !== true ||
+    !issuedDockerLoopbackPublishAuthorities.has(authority)
+  ) {
+    throw new Error("llama.cpp Docker loopback publishing authority is invalid.");
+  }
+  if (consumedDockerLoopbackPublishAuthorities.has(authority)) {
+    throw new Error("llama.cpp Docker loopback publishing authority was already consumed.");
+  }
+  consumedDockerLoopbackPublishAuthorities.add(authority);
 }
 
 function buildLlamaCppHostLocalDockerRunArgv(
@@ -358,7 +392,7 @@ function buildLlamaCppHostLocalDockerRunArgv(
   bindings: LlamaCppHostLocalRuntimeBindings,
 ): string[] {
   const { resources } = contract.runtime;
-  const { serve } = contract;
+
   const containerModelPath = `/models/${contract.model.file.path}`;
   const runtimeIdentity = `${String(bindings.runtimeUid)}:${String(bindings.runtimeGid)}`;
   return [
@@ -383,6 +417,7 @@ function buildLlamaCppHostLocalDockerRunArgv(
     "ALL",
     "--security-opt",
     "no-new-privileges=true",
+    "--no-healthcheck",
     "--memory",
     `${String(resources.memoryBytes)}b`,
     "--memory-swap",
@@ -390,7 +425,9 @@ function buildLlamaCppHostLocalDockerRunArgv(
     "--pids-limit",
     String(resources.pidsLimit),
     "--gpus",
-    "driver=nvidia,count=1",
+    bindings.gpuDeviceUuid
+      ? `driver=nvidia,device=${bindings.gpuDeviceUuid}`
+      : "driver=nvidia,count=1",
     "--tmpfs",
     `/tmp:rw,noexec,nosuid,nodev,size=${String(resources.writableStorageBytes)},uid=${String(bindings.runtimeUid)},gid=${String(bindings.runtimeGid)},mode=1777`,
     "--mount",
@@ -414,7 +451,6 @@ function buildLlamaCppHostLocalServerArgvForAddress(
   contract: LlamaCppHostLocalLaunchContract,
   address: {
     readonly host: "0.0.0.0" | "127.0.0.1";
-    readonly maxOutputTokens?: number;
     readonly port: number;
   },
 ): readonly string[] {
@@ -451,9 +487,18 @@ function buildLlamaCppHostLocalServerArgvForAddress(
     "on",
     "--timeout",
     String(serve.limits.requestTimeoutSeconds),
-    ...(address.maxOutputTokens === undefined
-      ? []
-      : ["--n-predict", String(address.maxOutputTokens)]),
+    ...(serve.chatTemplate === "container-jinja-file"
+      ? ["--jinja", "--chat-template-file", serve.chatTemplateFile!]
+      : serve.chatTemplate === "model-embedded-jinja"
+        ? [
+            "--jinja",
+            "--chat-template-kwargs",
+            JSON.stringify({ reasoning_strength: serve.chatTemplateArguments!.reasoningStrength }),
+          ]
+        : []),
+    ...(serve.reasoning
+      ? ["--reasoning-format", serve.reasoning.format, "--reasoning", serve.reasoning.mode]
+      : []),
     "--api-key-file",
     LLAMA_CPP_HOST_LOCAL_CONTAINER_API_KEY_PATH,
     "--metrics",

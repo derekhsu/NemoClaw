@@ -1,13 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
+import { settleOrdinaryOpenClawPairing } from "../../../../src/lib/onboard/machine/finalization-deps";
 import { createCanonicalCliFixture, runOpenclaw } from "./auto-pair-settlement-fixture";
+import { extractShellFunctionFromSource } from "../../../helpers/shell-source";
 
 const START_SCRIPT = path.join(
   import.meta.dirname,
@@ -61,7 +65,78 @@ def _nemoclaw_test_sleep(seconds): _nemoclaw_test_clock.__setitem__(0, _nemoclaw
   return options.realTime ? script : simulatedTimeScript;
 }
 
+type SettlementDeps = NonNullable<Parameters<typeof settleOrdinaryOpenClawPairing>[1]>;
+type RaceTiming = "watcher-first" | "host-first";
+
 vi.setConfig({ maxConcurrency: 4 });
+
+describe("auto-pair startup ordering", () => {
+  const waitForStartup = extractShellFunctionFromSource(
+    fs.readFileSync(START_SCRIPT, "utf8"),
+    "wait_for_openclaw_auto_pair_startup",
+  );
+
+  it("waits through startup and redirects before admitting the pairing CLI", async () => {
+    const requests: string[] = [];
+    const statuses = [503, 302, 200];
+    const server = createServer((request, response) => {
+      requests.push(request.url ?? "");
+      response.writeHead(statuses[requests.length - 1] ?? 500);
+      response.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      assert(address && typeof address !== "string", "Expected a TCP listener");
+      const result = await runOpenclaw(
+        "bash",
+        [
+          "-c",
+          [
+            "set -eu",
+            waitForStartup,
+            "openclaw_supervised_pid_is_live() { return 0; }",
+            `GATEWAY_PID=1; GATEWAY_PID_START_IDENTITY=1; _DASHBOARD_PORT=${address.port}`,
+            "wait_for_openclaw_auto_pair_startup && printf 'pairing-admitted'",
+          ].join("\n"),
+        ],
+        { encoding: "utf8", timeout: 8000 },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toBe("pairing-admitted");
+      expect(requests).toEqual(["/startupz", "/startupz", "/startupz"]);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  });
+
+  it.each([
+    ["gateway-exited", 1, ""],
+    ["deadline", 0, "[auto-pair] gateway startup deadline reached\n"],
+  ] as const)("refuses pairing when %s", async (_failure, livenessExit, stderr) => {
+    const result = await runOpenclaw(
+      "bash",
+      [
+        "-c",
+        [
+          "set -eu",
+          waitForStartup,
+          `openclaw_supervised_pid_is_live() { return ${livenessExit}; }`,
+          "curl() { printf '503'; }",
+          "sleep() { SECONDS=$((SECONDS + 331)); }",
+          "GATEWAY_PID=1; GATEWAY_PID_START_IDENTITY=1; _DASHBOARD_PORT=18789",
+          "wait_for_openclaw_auto_pair_startup && printf 'pairing-admitted'",
+        ].join("\n"),
+      ],
+      { encoding: "utf8", timeout: 3000 },
+    );
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe(stderr);
+  });
+});
 
 describe("runOpenclaw", () => {
   it("preserves signal termination separately from exit status", async () => {
@@ -78,6 +153,235 @@ describe("runOpenclaw", () => {
 
 describe.concurrent("nemoclaw-start initial CLI auto-pair bootstrap (#6113)", () => {
   const src = fs.readFileSync(START_SCRIPT, "utf-8");
+
+  it.each([
+    ["watcher settles before the host observes the request", "watcher-first"],
+    ["host observes the request before the watcher settles", "host-first"],
+  ] as const)(
+    "keeps the watcher as the only scope approver when %s (#10269)",
+    async (_label, timing: RaceTiming) => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-single-approver-"));
+      const fakeOpenclaw = path.join(tmpDir, "openclaw");
+      const stateDir = path.join(tmpDir, "state");
+      const phaseFile = path.join(tmpDir, "phase");
+      const listLog = path.join(tmpDir, "list.log");
+      const approvalLog = path.join(tmpDir, "approvals.log");
+      const requestId = "scope-upgrade";
+      const canonicalCli = createCanonicalCliFixture(stateDir);
+      const pairingOnlyCli = {
+        ...canonicalCli,
+        scopes: ["operator.pairing"],
+        approvedScopes: ["operator.pairing"],
+        tokens: {
+          operator: {
+            role: "operator",
+            revokedAtMs: null,
+            scopes: ["operator.pairing"],
+          },
+        },
+      };
+      const pendingRequest = {
+        requestId,
+        deviceId: canonicalCli.deviceId,
+        publicKey: canonicalCli.publicKey,
+        clientId: "cli",
+        clientMode: "cli",
+        role: "operator",
+        roles: ["operator"],
+        scopes: ["operator.write"],
+        isRepair: false,
+      };
+      const pairingOnlyList = JSON.stringify({ pending: [], paired: [pairingOnlyCli] });
+      const pendingList = JSON.stringify({
+        pending: [pendingRequest],
+        paired: [pairingOnlyCli],
+      });
+      const settledList = JSON.stringify({ pending: [], paired: [canonicalCli] });
+      fs.writeFileSync(phaseFile, "pairing-only");
+      fs.writeFileSync(
+        fakeOpenclaw,
+        `#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "devices" ] && [ "\${2:-}" = "list" ]; then
+  printf 'list\n' >> ${JSON.stringify(listLog)}
+  phase="$(cat ${JSON.stringify(phaseFile)})"
+  if [ "$phase" = "pairing-only" ]; then printf '%s\n' ${JSON.stringify(pairingOnlyList)}
+  elif [ "$phase" = "scope-upgrade-pending" ]; then printf '%s\n' ${JSON.stringify(pendingList)}
+  else printf '%s\n' ${JSON.stringify(settledList)}; fi
+  exit 0
+fi
+if [ "\${1:-}" = "devices" ] && [ "\${2:-}" = "approve" ]; then
+  printf 'watcher:%s\n' "$3" >> ${JSON.stringify(approvalLog)}
+  [ "$3" = ${JSON.stringify(requestId)} ] || exit 7
+  printf 'settled' > ${JSON.stringify(phaseFile)}
+  printf '{}\n'
+  exit 0
+fi
+echo "unexpected: $*" >&2
+exit 2
+`,
+        { mode: 0o755 },
+      );
+
+      let watcher: ReturnType<typeof spawn> | undefined;
+      let watcherOutput = "";
+      let hostApprovalAttempts = 0;
+      let warmupRuns = 0;
+      let reportPendingObserved = () => {};
+      const pendingObserved = new Promise<void>((resolve) => {
+        reportPendingObserved = resolve;
+      });
+      const waitFor = async (predicate: () => boolean, label: string) => {
+        const deadline = Date.now() + 5_000;
+        while (!predicate()) {
+          expect(Date.now(), `Timed out waiting for ${label}.`).toBeLessThan(deadline);
+          await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        }
+      };
+      const startWatcher = () => {
+        const child = spawn(
+          "python3",
+          ["-u", "-c", autoPairPythonScript(src, tmpDir, { realTime: true })],
+          {
+            env: {
+              ...process.env,
+              OPENCLAW_BIN: fakeOpenclaw,
+              OPENCLAW_STATE_DIR: stateDir,
+              NEMOCLAW_AUTO_PAIR_DEADLINE_SECS: "6",
+              NEMOCLAW_AUTO_PAIR_SLOW_INTERVAL_SECS: "0.05",
+              NEMOCLAW_AUTO_PAIR_FAST_REENTRY_INTERVAL_SECS: "0.05",
+              NEMOCLAW_AUTO_PAIR_RUN_TIMEOUT_SECS: "1",
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        child.stdout?.on("data", (chunk) => {
+          watcherOutput += String(chunk);
+        });
+        child.stderr?.on("data", (chunk) => {
+          watcherOutput += String(chunk);
+        });
+        return child;
+      };
+      const timingStrategy = {
+        "watcher-first": {
+          prepare: async () => {
+            watcher = startWatcher();
+            await waitFor(() => fs.existsSync(listLog), "the watcher's first observation");
+          },
+          afterWarmup: async () => {
+            await waitFor(
+              () => fs.readFileSync(phaseFile, "utf-8").trim() === "settled",
+              "the watcher to settle before host observation",
+            );
+          },
+          afterSettlementStarted: async () => {},
+        },
+        "host-first": {
+          prepare: async () => {},
+          afterWarmup: async () => {},
+          afterSettlementStarted: async () => {
+            await pendingObserved;
+            watcher = startWatcher();
+          },
+        },
+      } satisfies Record<
+        RaceTiming,
+        {
+          prepare(): Promise<void>;
+          afterWarmup(): Promise<void>;
+          afterSettlementStarted(): Promise<void>;
+        }
+      >;
+
+      try {
+        await timingStrategy[timing].prepare();
+
+        const target = {
+          gatewayName: "nemoclaw",
+          lifecycleGeneration: "generation-1",
+          lifecycleLiveIdentityFingerprint: "fingerprint-1",
+          stateDirectory: stateDir,
+          version: "2026.9.1",
+        };
+        const deps: SettlementDeps & { runApproval(): void } = {
+          getTarget: () => target,
+          observePairing: () => {
+            const state = fs.readFileSync(phaseFile, "utf-8").trim() as
+              | "pairing-only"
+              | "scope-upgrade-pending"
+              | "settled";
+            const reportState = {
+              "pairing-only": () => {},
+              "scope-upgrade-pending": reportPendingObserved,
+              settled: () => {},
+            };
+            reportState[state]();
+            return { state, deviceIdentitySha256: canonicalCli.deviceId };
+          },
+          runWarmup: async () => {
+            warmupRuns += 1;
+            fs.writeFileSync(phaseFile, "scope-upgrade-pending");
+            await timingStrategy[timing].afterWarmup();
+            return "request-issued" as const;
+          },
+          readWatcherStatus: () => ({
+            schemaVersion: 1 as const,
+            state: "approval-completed" as const,
+            watcherActive: true,
+          }),
+          withSandboxLock: async (_name, operation) => operation(),
+          withGatewayLock: async (_name, operation) => operation(),
+          now: () => performance.now(),
+          sleep: async () => {
+            await new Promise<void>((resolve) => setTimeout(resolve, 10));
+          },
+          // The current state machine ignores this legacy dependency. Keeping
+          // it in the harness makes the test fail against the two-owner design.
+          runApproval: () => {
+            hostApprovalAttempts += 1;
+            fs.appendFileSync(approvalLog, `host:${requestId}\n`);
+            fs.writeFileSync(phaseFile, "settled");
+          },
+        };
+
+        const settlement = settleOrdinaryOpenClawPairing("alpha", deps);
+        await timingStrategy[timing].afterSettlementStarted();
+
+        await expect(settlement).resolves.toEqual({ kind: "settled" });
+        const approvalReceipt = `[auto-pair] approved request=${requestId} client=cli mode=cli`;
+        await waitFor(
+          () => watcherOutput.includes(approvalReceipt),
+          "the watcher approval receipt",
+        );
+        expect(warmupRuns).toBe(1);
+        expect(hostApprovalAttempts).toBe(0);
+        expect(fs.readFileSync(phaseFile, "utf-8").trim()).toBe("settled");
+        expect(fs.readFileSync(approvalLog, "utf-8").trim().split("\n")).toEqual([
+          `watcher:${requestId}`,
+        ]);
+        const publishedStatus = JSON.parse(
+          fs.readFileSync(path.join(tmpDir, "auto-pair-status.json"), "utf-8"),
+        ) as Record<string, unknown>;
+        expect(Object.keys(publishedStatus).sort()).toEqual(["schemaVersion", "state"]);
+        expect(publishedStatus.schemaVersion).toBe(1);
+        expect(["approval-completed", "canonical-settled"]).toContain(publishedStatus.state);
+        expect(watcherOutput).toContain(approvalReceipt);
+      } finally {
+        watcher?.kill("SIGTERM");
+        const watcherClosed =
+          watcher?.exitCode === null
+            ? new Promise<void>((resolve) => watcher?.once("close", () => resolve()))
+            : Promise.resolve();
+        await Promise.race([
+          watcherClosed,
+          new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+        ]);
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
 
   it("approves an initial CLI pairing request when device list is itself gated (#6113)", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-auto-pair-bootstrap-"));
@@ -976,57 +1280,62 @@ exit 2
     ["newline", "line\nnewline-request-secret", "newline-request-secret"],
     ["overlong", "x".repeat(129), "x".repeat(40)],
     ["option-like", "--help", "--help"],
-  ])("rejects a malformed %s request ID without approval or disclosure (#9844)", async (_name, requestId, secretMarker) => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-auto-pair-request-id-"));
-    const fakeOpenclaw = path.join(tmpDir, "openclaw");
-    const approvalMarker = path.join(tmpDir, "approval-called");
-    const response = JSON.stringify({
-      pending: [
-        {
-          requestId,
-          clientId: "cli",
-          clientMode: "cli",
-          role: "operator",
-          roles: ["operator"],
-          scopes: ["operator.pairing"],
-        },
-      ],
-      paired: [],
-    });
-    fs.writeFileSync(
-      fakeOpenclaw,
-      `#!/usr/bin/env bash
+  ])(
+    "rejects a malformed %s request ID without approval or disclosure (#9844)",
+    async (_name, requestId, secretMarker) => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-auto-pair-request-id-"));
+      const fakeOpenclaw = path.join(tmpDir, "openclaw");
+      const approvalMarker = path.join(tmpDir, "approval-called");
+      const response = JSON.stringify({
+        pending: [
+          {
+            requestId,
+            clientId: "cli",
+            clientMode: "cli",
+            role: "operator",
+            roles: ["operator"],
+            scopes: ["operator.pairing"],
+          },
+        ],
+        paired: [],
+      });
+      fs.writeFileSync(
+        fakeOpenclaw,
+        `#!/usr/bin/env bash
 if [ "\${1:-}" = "devices" ] && [ "\${2:-}" = "approve" ]; then
   touch ${JSON.stringify(approvalMarker)}
 fi
 printf '%s\n' ${JSON.stringify(response)}
 `,
-      { mode: 0o755 },
-    );
-
-    try {
-      const run = await runOpenclaw("python3", ["-c", autoPairPythonScript(src, tmpDir)], {
-        encoding: "utf-8",
-        env: {
-          ...process.env,
-          OPENCLAW_BIN: fakeOpenclaw,
-          NEMOCLAW_AUTO_PAIR_DEADLINE_SECS: "1",
-          NEMOCLAW_AUTO_PAIR_SLOW_INTERVAL_SECS: "1",
-        },
-        timeout: 10_000,
-      });
-
-      expect(run.status).toBe(0);
-      expect(run.stdout).toContain(
-        "[auto-pair] stage=validation rejected reason=malformed-request-id",
+        { mode: 0o755 },
       );
-      expect(run.stdout).toContain("[auto-pair] stage=request-creation waiting reason=no-request");
-      expect(`${run.stdout}\n${run.stderr}`).not.toContain(secretMarker);
-      expect(fs.existsSync(approvalMarker)).toBe(false);
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
+
+      try {
+        const run = await runOpenclaw("python3", ["-c", autoPairPythonScript(src, tmpDir)], {
+          encoding: "utf-8",
+          env: {
+            ...process.env,
+            OPENCLAW_BIN: fakeOpenclaw,
+            NEMOCLAW_AUTO_PAIR_DEADLINE_SECS: "1",
+            NEMOCLAW_AUTO_PAIR_SLOW_INTERVAL_SECS: "1",
+          },
+          timeout: 10_000,
+        });
+
+        expect(run.status).toBe(0);
+        expect(run.stdout).toContain(
+          "[auto-pair] stage=validation rejected reason=malformed-request-id",
+        );
+        expect(run.stdout).toContain(
+          "[auto-pair] stage=request-creation waiting reason=no-request",
+        );
+        expect(`${run.stdout}\n${run.stderr}`).not.toContain(secretMarker);
+        expect(fs.existsSync(approvalMarker)).toBe(false);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("does not treat an incomplete paired CLI record as the canonical baseline (#10269)", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-auto-pair-malformed-pending-"));

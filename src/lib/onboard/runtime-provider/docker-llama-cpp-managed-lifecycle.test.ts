@@ -1,26 +1,34 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ContainerEngine } from "../../adapters/container-engine";
+import * as httpProbe from "../../adapters/http/probe";
 import { LLAMA_CPP_PORT } from "../../inference/llama-cpp/contract";
 import type { LlamaCppGgufCachePlan } from "../../inference/llama-cpp/gguf-cache-plan";
-import { buildLlamaCppHostLocalServerArgv } from "../../inference/llama-cpp/host-local-runtime";
-import type { DockerLlamaCppManagedLifecycleOptions } from "./docker-llama-cpp-managed-lifecycle";
+import type {
+  DockerLlamaCppManagedLifecycleDependencies,
+  DockerLlamaCppManagedLifecycleOptions,
+} from "./docker-llama-cpp-managed-lifecycle";
 import {
   contract,
+  createTestDockerLlamaCppManagedLifecycle as createLifecycle,
+  plan,
   digest,
   IMAGE,
   invariant,
   MODEL_CONTENT,
   MODEL_DIGEST,
   MODEL_FILENAME,
+  modelFilesystemIdentity,
+  keyRootIdentitySha256,
+  journalStore,
+  privateBridgeFixture,
+  replaceModelWithSameSizeContent,
   NETWORK_ID,
   PROBE_IMAGE,
   RECEIPT_TARGET_SHA256,
@@ -30,14 +38,12 @@ import {
   TRANSACTION_ID,
 } from "./docker-llama-cpp-managed-lifecycle.test-support";
 import {
-  createTestDockerLlamaCppManagedLifecycle as createLifecycle,
-  privateBridgeFixture,
-} from "./docker-llama-cpp-private-bridge.test-support";
-import type {
-  HostLocalCreateJournalExecutionLease,
-  HostLocalCreateJournalRecord,
-  HostLocalCreateJournalStore,
-} from "./host-local-create-journal";
+  createDockerFixture,
+  dockerCommandPrefixes,
+  hostNetworkRuns,
+  type DockerFixture,
+} from "./docker-llama-cpp-managed-lifecycle-engine.test-support";
+import type { HostLocalCreateJournalRecord } from "./host-local-create-journal";
 import {
   type HostLocalInferenceReceiptWriter,
   serializeHostLocalInferenceReceipt,
@@ -62,6 +68,14 @@ function receiptWriter(
 }
 
 beforeEach(() => {
+  vi.spyOn(httpProbe, "runCurlProbe").mockReturnValue({
+    ok: true,
+    httpStatus: 200,
+    curlStatus: 0,
+    body: "ok",
+    stderr: "",
+    message: "",
+  });
   temporaryRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-llama-life-")));
   cacheRoot = path.join(temporaryRoot, "cache");
   modelPath = path.join(
@@ -80,71 +94,10 @@ beforeEach(() => {
   fs.writeFileSync(apiKeyPath, "test-only-secret\n", { mode: 0o600 });
 });
 
-afterEach(() => fs.rmSync(temporaryRoot, { force: true, recursive: true }));
-
-function plan(): LlamaCppGgufCachePlan {
-  const payload = {
-    schemaVersion: 1 as const,
-    recipeId: "llama-cpp.nemotron.spark.v1",
-    acquisition: {
-      ref: "hugging-face-exact-file/v1" as const,
-      downloaderImage: `nvcr.io/nvidia/vllm@sha256:${"d".repeat(64)}`,
-      url: `https://huggingface.co/example/model/resolve/${REVISION}/${MODEL_FILENAME}`,
-      authentication: {
-        mode: "optional" as const,
-        environment: "HF_TOKEN" as const,
-      },
-      source: {
-        repository: "example/model",
-        revision: REVISION,
-        file: {
-          path: MODEL_FILENAME,
-          digest: MODEL_DIGEST,
-          sizeBytes: MODEL_CONTENT.length,
-        },
-      },
-    },
-    cache: {
-      ref: "hugging-face-shared-cache/v1" as const,
-      root: "user-cache" as const,
-      key: "sha256-model",
-      reuse: "verify-exact-file" as const,
-      sharing: "host-user" as const,
-      cleanup: "preserve" as const,
-    },
-  };
-  return { ...payload, planDigest: digest(payload) };
-}
-
-function identity() {
-  const status = fs.lstatSync(modelPath, { bigint: true });
-  return {
-    ctimeNs: status.ctimeNs,
-    dev: status.dev,
-    ino: status.ino,
-    mtimeNs: status.mtimeNs,
-    size: status.size,
-  };
-}
-
-function keyRootIdentitySha256(): string {
-  const status = fs.lstatSync(apiKeyRoot, { bigint: true });
-  return rawDigest({
-    schemaVersion: 1,
-    identities: [
-      {
-        dev: status.dev.toString(),
-        ino: status.ino.toString(),
-        uid: status.uid.toString(),
-        gid: status.gid.toString(),
-        nlink: status.nlink.toString(),
-        mode: (status.mode & 0o777n).toString(8),
-        mtimeNs: status.mtimeNs.toString(),
-        ctimeNs: status.ctimeNs.toString(),
-      },
-    ],
-  });
-}
+afterEach(() => {
+  vi.restoreAllMocks();
+  fs.rmSync(temporaryRoot, { force: true, recursive: true });
+});
 
 function bindings(): DockerLlamaCppManagedLifecycleOptions["bindings"] {
   return {
@@ -154,7 +107,7 @@ function bindings(): DockerLlamaCppManagedLifecycleOptions["bindings"] {
     imageReference: IMAGE,
     model: {
       digest: MODEL_DIGEST,
-      filesystemIdentity: identity(),
+      filesystemIdentity: modelFilesystemIdentity(modelPath),
       hostPath: modelPath,
       sizeBytes: MODEL_CONTENT.length,
     },
@@ -178,477 +131,21 @@ function authorityStore(): PersistedEngineAuthorityStore {
     record: (next) => (authority = next),
   };
 }
-interface TestJournalStore extends HostLocalCreateJournalStore {
-  readonly abandonExecution: () => void;
-  readonly hasExecution: () => boolean;
-  readonly failNextPrepareReceipt: () => void;
-  readonly failNextPrepareReceiptAfterCommit: () => void;
-  readonly failNextFinalize: () => void;
-}
-
-function journalStore(): TestJournalStore {
-  const records = new Map<string, HostLocalCreateJournalRecord>();
-  let activeLease: HostLocalCreateJournalExecutionLease | null = null;
-  let prepareReceiptFails = false;
-  let prepareReceiptFailsAfterCommit = false;
-  let finalizeFails = false;
-  const update = (
-    id: string,
-    mutate: (value: HostLocalCreateJournalRecord) => HostLocalCreateJournalRecord,
-  ) => {
-    const current = records.get(id);
-    invariant(current, "missing journal");
-    const next = Object.freeze(mutate(current));
-    records.set(id, next);
-    return next;
-  };
-  return {
-    load: (id) => records.get(id) ?? null,
-    list: () => [...records.values()],
-    create: (record) => {
-      records.set(record.transactionId, Object.freeze(record));
-      return record;
-    },
-    recordNetworkCreated: (id, networkId) =>
-      update(id, (record) => ({
-        ...record,
-        phase: "prepared",
-        networkId,
-        createIntentUnixMs: null,
-      })),
-    recordCreating: (id, createIntentUnixMs) =>
-      update(id, (record) => ({ ...record, phase: "creating", createIntentUnixMs })),
-    recordCreated: (id, runtimeId) =>
-      update(id, (record) => ({ ...record, phase: "created", runtimeId })),
-    recordStarted: (id) => update(id, (record) => ({ ...record, phase: "started" })),
-    prepareReceipt: (id, serializedReceipt) => {
-      switch (prepareReceiptFails) {
-        case true:
-          prepareReceiptFails = false;
-          throw new Error("prepare receipt failed");
-      }
-      const prepared = update(id, (record) => ({
-        ...record,
-        phase: "receipt-prepared",
-        serializedReceipt,
-        receiptSha256: createHash("sha256").update(serializedReceipt).digest("hex"),
-      }));
-      switch (prepareReceiptFailsAfterCommit) {
-        case true:
-          prepareReceiptFailsAfterCommit = false;
-          throw new Error("prepare receipt outcome unknown");
-      }
-      return prepared;
-    },
-    finalize: (id) => {
-      switch (finalizeFails) {
-        case true:
-          finalizeFails = false;
-          throw new Error("finalize failed");
-      }
-      return update(id, (record) => ({
-        ...record,
-        phase: "finalized",
-      }));
-    },
-    retire: (id) => void records.delete(id),
-    acquireExecution: (transactionId) => {
-      invariant(activeLease === null, "execution is already owned by a live process");
-      activeLease = Object.freeze({
-        schemaVersion: 1,
-        transactionId,
-        ownerId: "12345678-1234-4123-8123-123456789abc",
-        ownerPid: process.pid,
-        ownerStartIdentity: "test-process-start-identity",
-      });
-      return activeLease;
-    },
-    assertExecution: (lease) => {
-      invariant(activeLease === lease, "execution ownership changed");
-    },
-    releaseExecution: (lease) => {
-      invariant(activeLease === lease, "execution ownership changed");
-      activeLease = null;
-    },
-    abandonExecution: () => (activeLease = null),
-    hasExecution: () => activeLease !== null,
-    failNextPrepareReceipt: () => (prepareReceiptFails = true),
-    failNextPrepareReceiptAfterCommit: () => (prepareReceiptFailsAfterCommit = true),
-    failNextFinalize: () => (finalizeFails = true),
-  };
-}
-
-interface DockerFixture {
-  readonly engine: ContainerEngine;
-  readonly capture: ReturnType<typeof vi.fn>;
-  readonly setNetworkId: (value: string) => void;
-  readonly setNetworkTransactionId: (value: string) => void;
-  readonly removeNetwork: () => void;
-  readonly failNetworkCreateUncertain: (networkAppears: boolean) => void;
-  readonly setCreateStdout: (value: string) => void;
-  readonly failCreateUncertain: () => void;
-  readonly failProbe: () => void;
-  readonly driftHardening: () => void;
-  readonly dropTmpfs: () => void;
-  readonly driftGpuRequest: (driver: string | undefined, count: number) => void;
-  readonly driftExtraDeviceAuthority: (kind: "cap-add" | "legacy-device") => void;
-  readonly failInspectWithDaemonError: () => void;
-  readonly setAbsentNetworkInspectError: (value: string) => void;
-  readonly onAbsentInspect: (callback: () => void) => void;
-  readonly onAbsentNetworkInspect: (callback: () => void) => void;
-  readonly onNetworkCreate: (callback: () => void) => void;
-  readonly onStart: (callback: () => void) => void;
-  readonly onProbe: (callback: () => void) => void;
-  readonly onCreate: (callback: () => void) => void;
-  readonly setContainerState: (running: boolean, status: string) => void;
-  readonly seedNetwork: (journal: HostLocalCreateJournalRecord) => void;
-  readonly seed: (journal: HostLocalCreateJournalRecord, running: boolean) => void;
-}
-
 function dockerFixture(
   configuredHostPort = "",
   publishedHostPort?: string,
   publishedHostIp = "127.0.0.1",
   publishedBindingCount = 0,
+  imageReference = IMAGE,
 ): DockerFixture {
-  const effectivePublishedHostPort = publishedHostPort ?? (configuredHostPort || "49152");
-  let networkId = NETWORK_ID;
-  let networkPresent = false;
-  let networkTransactionId = TRANSACTION_ID;
-  let networkCreateUncertain = false;
-  let uncertainNetworkAppears = false;
-  let createStdout = `${RUNTIME_ID}\n`;
-  let createUncertain = false;
-  let probeFails = false;
-  let hardeningDrift = false;
-  let tmpfs: Record<string, string> | null = {
-    "/tmp": "rw,noexec,nosuid,nodev,size=1024,uid=1001,gid=1001,mode=1777",
-  };
-  let gpuDriver: string | undefined = "nvidia";
-  let gpuCount = 1;
-  let capAdd: null | string[] = null;
-  let legacyDevices: null | object[] = null;
-  let inspectDaemonError = false;
-  let absentNetworkInspectError: string | null = null;
-  let absentInspectHook: (() => void) | undefined;
-  let absentNetworkInspectHook: (() => void) | undefined;
-  let networkCreateHook: (() => void) | undefined;
-  let startHook: (() => void) | undefined;
-  let probeHook: (() => void) | undefined;
-  let createHook: (() => void) | undefined;
-  let startedOnce = false;
-  let container:
-    | {
-        labels: Record<string, string>;
-        running: boolean;
-        status: string;
-        transactionId: string;
-        command: string[];
-      }
-    | undefined;
-  const inspection = () => [
-    {
-      Id: RUNTIME_ID,
-      Name: "/nemoclaw-llama-cpp",
-      Config: {
-        Image: IMAGE,
-        User: "1001:1001",
-        Cmd: container?.command ?? [],
-        Labels: container?.labels ?? {},
-      },
-      HostConfig: {
-        NetworkMode: "nemoclaw-llama-cpp-internal",
-        RestartPolicy: { Name: "unless-stopped", MaximumRetryCount: 0 },
-        PortBindings: configuredHostPort
-          ? { "8081/tcp": [{ HostIp: "127.0.0.1", HostPort: configuredHostPort }] }
-          : {},
-        ReadonlyRootfs: !hardeningDrift,
-        CapDrop: ["ALL"],
-        SecurityOpt: ["no-new-privileges:true"],
-        Memory: 51_539_607_552,
-        MemorySwap: 51_539_607_552,
-        PidsLimit: 256,
-        DeviceRequests: [
-          {
-            ...(gpuDriver === undefined ? {} : { Driver: gpuDriver }),
-            Count: gpuCount,
-            DeviceIDs: null,
-            Capabilities: [["gpu"]],
-            Options: {},
-          },
-        ],
-        CapAdd: capAdd,
-        Devices: legacyDevices,
-        Privileged: false,
-        Tmpfs: tmpfs,
-      },
-      State: {
-        Running: container?.running ?? false,
-        Status: container?.status ?? "created",
-      },
-      NetworkSettings: {
-        Networks: {
-          [bindings().network.name]: {
-            NetworkID: startedOnce ? networkId : "",
-            IPAddress: container?.running ? "172.30.0.2" : "",
-          },
-        },
-        Ports: {
-          "8081/tcp":
-            startedOnce && publishedBindingCount > 0
-              ? Array.from({ length: publishedBindingCount }, () => ({
-                  HostIp: publishedHostIp,
-                  HostPort: effectivePublishedHostPort,
-                }))
-              : null,
-        },
-      },
-      Mounts: [
-        {
-          Type: "bind",
-          Source: modelPath,
-          Destination: `/models/${MODEL_FILENAME}`,
-          RW: false,
-        },
-        {
-          Type: "bind",
-          Source: apiKeyPath,
-          Destination: "/run/secrets/llama-cpp-api-key",
-          RW: false,
-        },
-      ],
-    },
-  ];
-  const capture = vi.fn((args: readonly string[]) => {
-    const unexpected = `unexpected Docker command: ${args.join(" ")}`;
-    switch (args[0]) {
-      case "network":
-        switch (args[1]) {
-          case "inspect":
-            switch (args[2]) {
-              case "openshell-docker":
-                return {
-                  status: 0,
-                  stdout: JSON.stringify([
-                    {
-                      Name: "openshell-docker",
-                      Internal: false,
-                      Driver: "bridge",
-                      Scope: "local",
-                      IPAM: { Config: [{ Subnet: "172.29.0.0/16", Gateway: "172.29.0.1" }] },
-                    },
-                  ]),
-                  stderr: "",
-                };
-            }
-            switch (networkPresent) {
-              case false:
-                absentNetworkInspectHook?.();
-            }
-            return networkPresent
-              ? {
-                  status: 0,
-                  stdout: JSON.stringify([
-                    {
-                      Id: networkId,
-                      Name: args[2],
-                      Internal: true,
-                      Driver: "bridge",
-                      Scope: "local",
-                      Labels: {
-                        "io.nvidia.nemoclaw.llama-cpp-owner": "gateway.primary",
-                        "io.nvidia.nemoclaw.host-local-inference.network-transaction-sha256":
-                          networkTransactionId,
-                      },
-                    },
-                  ]),
-                  stderr: "",
-                }
-              : {
-                  status: 1,
-                  stdout: "",
-                  stderr:
-                    absentNetworkInspectError ??
-                    `Error response from daemon: No such network: ${String(args[2])}`,
-                };
-          case "create": {
-            networkCreateHook?.();
-            const labelIndex = args.lastIndexOf("--label");
-            networkTransactionId = String(args[labelIndex + 1]).split("=")[1] ?? "";
-            networkPresent = !networkCreateUncertain || uncertainNetworkAppears;
-            switch (networkCreateUncertain) {
-              case true:
-                return {
-                  status: 1,
-                  stdout: "",
-                  stderr: "",
-                  error: new Error("Docker network create capture timed out"),
-                };
-            }
-            return { status: 0, stdout: `${networkId}\n`, stderr: "" };
-          }
-          case "rm":
-            invariant(args[2] === networkId, unexpected);
-            networkPresent = false;
-            return { status: 0, stdout: `${networkId}\n`, stderr: "" };
-          default:
-            throw new Error(unexpected);
-        }
-      case "container": {
-        invariant(args[1] === "inspect", unexpected);
-        switch (inspectDaemonError) {
-          case true:
-            return { status: 1, stdout: "", stderr: "daemon unavailable" };
-        }
-        const target = args[2];
-        switch (Boolean(container && (target === RUNTIME_ID || target === "nemoclaw-llama-cpp"))) {
-          case true:
-            return { status: 0, stdout: JSON.stringify(inspection()), stderr: "" };
-        }
-        absentInspectHook?.();
-        return {
-          status: 1,
-          stdout: "",
-          stderr: `Error response from daemon: No such container: ${String(target)}`,
-        };
-      }
-      case "create": {
-        switch (createUncertain) {
-          case true:
-            return {
-              status: 1,
-              stdout: "",
-              stderr: "",
-              error: new Error("Docker create capture timed out"),
-            };
-        }
-        const labels = Object.fromEntries(
-          args
-            .flatMap((argument, index) =>
-              argument === "--label" ? [String(args[index + 1]).split("=")] : [],
-            )
-            .filter(([name, value]) => Boolean(name && value)),
-        );
-        container = {
-          labels,
-          running: false,
-          status: "created",
-          transactionId: labels["io.nvidia.nemoclaw.host-local-inference.transaction-sha256"] ?? "",
-          command: args.slice(args.indexOf(IMAGE) + 1),
-        };
-        createHook?.();
-        return { status: 0, stdout: createStdout, stderr: "" };
-      }
-      case "start":
-        startHook?.();
-        switch (container) {
-          case undefined:
-            break;
-          default:
-            startedOnce = true;
-            container.running = true;
-            container.status = "running";
-        }
-        return { status: 0, stdout: `${RUNTIME_ID}\n`, stderr: "" };
-      case "stop":
-        switch (container) {
-          case undefined:
-            break;
-          default:
-            container.running = false;
-            container.status = "exited";
-        }
-        return { status: 0, stdout: RUNTIME_ID, stderr: "" };
-      case "rm":
-        invariant(args[1] === "--force", unexpected);
-        container = undefined;
-        return { status: 0, stdout: RUNTIME_ID, stderr: "" };
-      case "run":
-        invariant(args[1] === "--rm", unexpected);
-        probeHook?.();
-        return probeFails
-          ? { status: 1, stdout: "", stderr: "not ready" }
-          : { status: 0, stdout: "ok", stderr: "" };
-      default:
-        throw new Error(unexpected);
-    }
-  });
-  return {
-    engine: {
-      operation: "host-local-inference",
-      engineId: "docker",
-      displayName: "Docker",
-      authorityId: "docker:local",
-      capture,
-      captureHost: capture,
-    },
-    capture,
-    setNetworkId: (value) => (networkId = value),
-    setNetworkTransactionId: (value) => (networkTransactionId = value),
-    removeNetwork: () => (networkPresent = false),
-    failNetworkCreateUncertain: (networkAppears) => {
-      networkCreateUncertain = true;
-      uncertainNetworkAppears = networkAppears;
-    },
-    setCreateStdout: (value) => (createStdout = value),
-    failCreateUncertain: () => (createUncertain = true),
-    failProbe: () => (probeFails = true),
-    driftHardening: () => (hardeningDrift = true),
-    dropTmpfs: () => (tmpfs = null),
-    driftGpuRequest: (driver, count) => {
-      gpuDriver = driver;
-      gpuCount = count;
-    },
-    driftExtraDeviceAuthority: (kind) => {
-      kind === "cap-add"
-        ? (capAdd = ["SYS_ADMIN"])
-        : (legacyDevices = [{ PathOnHost: "/dev/nvidia0" }]);
-    },
-    failInspectWithDaemonError: () => (inspectDaemonError = true),
-    setAbsentNetworkInspectError: (value) => (absentNetworkInspectError = value),
-    onAbsentInspect: (callback) => (absentInspectHook = callback),
-    onAbsentNetworkInspect: (callback) => (absentNetworkInspectHook = callback),
-    onNetworkCreate: (callback) => (networkCreateHook = callback),
-    onStart: (callback) => (startHook = callback),
-    onProbe: (callback) => (probeHook = callback),
-    onCreate: (callback) => (createHook = callback),
-    setContainerState: (running, status) => {
-      invariant(container !== undefined, "cannot change an absent fixture container");
-      container.running = running;
-      container.status = status;
-    },
-    seedNetwork: (journal) => {
-      invariant(journal.networkId !== null, "seeded network identity is missing");
-      networkId = journal.networkId;
-      networkTransactionId = journal.transactionId;
-      networkPresent = true;
-    },
-    seed: (journal, running) => {
-      invariant(journal.networkId !== null, "seeded network identity is missing");
-      networkId = journal.networkId;
-      networkTransactionId = journal.transactionId;
-      networkPresent = true;
-      startedOnce = journal.phase !== "creating" && journal.phase !== "created";
-      container = {
-        labels: {
-          "io.nvidia.nemoclaw.host-local-inference.managed": "true",
-          "io.nvidia.nemoclaw.host-local-inference.provider": "docker",
-          "io.nvidia.nemoclaw.host-local-inference.service": "llama-cpp",
-          "io.nvidia.nemoclaw.host-local-inference.spec-sha256": journal.specSha256,
-          "io.nvidia.nemoclaw.host-local-inference.transaction-sha256": journal.transactionId,
-          "io.nvidia.nemoclaw.llama-cpp-owner": "gateway.primary",
-        },
-        running,
-        status: running ? "running" : "created",
-        transactionId: journal.transactionId,
-        command: [...buildLlamaCppHostLocalServerArgv(contract())],
-      };
-    },
-  };
-}
-
-function dockerCommandPrefixes(fixture: DockerFixture): unknown[] {
-  return fixture.capture.mock.calls.map((call) => call[0]?.slice(0, 2));
+  return createDockerFixture(
+    { apiKeyPath, modelPath, networkName: bindings().network.name },
+    configuredHostPort,
+    publishedHostPort,
+    publishedHostIp,
+    publishedBindingCount,
+    imageReference,
+  );
 }
 
 function options(
@@ -678,6 +175,24 @@ function controller(fixture: DockerFixture, store = journalStore(), now: () => n
   });
 }
 
+type HostLoopbackProbe = NonNullable<
+  DockerLlamaCppManagedLifecycleDependencies["hostLoopbackProbe"]
+>;
+
+function hostProbeLifecycle(
+  probe: HostLoopbackProbe = () => ({ status: 0, stdout: "", stderr: "" }),
+  store = journalStore(),
+  readinessTimeoutSeconds = 1_800,
+) {
+  const fixture = dockerFixture();
+  const hostLoopbackProbe = vi.fn<HostLoopbackProbe>(probe);
+  const lifecycle = createLifecycle(
+    { ...options(fixture, store), readinessTimeoutSeconds },
+    { hostLoopbackProbe },
+  );
+  return { fixture, hostLoopbackProbe, lifecycle, store };
+}
+
 function preparedJournal(): HostLocalCreateJournalRecord {
   return {
     schemaVersion: 1,
@@ -690,19 +205,20 @@ function preparedJournal(): HostLocalCreateJournalRecord {
     createIntentUnixMs: null,
     specSha256: rawDigest({
       contract: contract(),
-      apiKeyRootIdentitySha256: keyRootIdentitySha256(),
+      apiKeyRootIdentitySha256: keyRootIdentitySha256(apiKeyRoot),
       containerName: "nemoclaw-llama-cpp",
+      hostPort: LLAMA_CPP_PORT,
       imageReference: IMAGE,
       model: {
         planDigest: plan().planDigest,
         recipeId: plan().recipeId,
         digest: MODEL_DIGEST,
         filesystemIdentitySha256: rawDigest({
-          dev: identity().dev.toString(),
-          ino: identity().ino.toString(),
-          size: identity().size.toString(),
-          mtimeNs: identity().mtimeNs.toString(),
-          ctimeNs: identity().ctimeNs.toString(),
+          dev: modelFilesystemIdentity(modelPath).dev.toString(),
+          ino: modelFilesystemIdentity(modelPath).ino.toString(),
+          size: modelFilesystemIdentity(modelPath).size.toString(),
+          mtimeNs: modelFilesystemIdentity(modelPath).mtimeNs.toString(),
+          ctimeNs: modelFilesystemIdentity(modelPath).ctimeNs.toString(),
         }),
         sizeBytes: MODEL_CONTENT.length,
       },
@@ -727,7 +243,7 @@ function preparedJournal(): HostLocalCreateJournalRecord {
       bindingSha256: "1".repeat(64),
     },
     apiKeyIdentitySha256: "3".repeat(64),
-    apiKeyRootIdentitySha256: keyRootIdentitySha256(),
+    apiKeyRootIdentitySha256: keyRootIdentitySha256(apiKeyRoot),
     receiptTargetSha256: RECEIPT_TARGET_SHA256,
     serializedReceipt: null,
     receiptSha256: null,
@@ -735,15 +251,11 @@ function preparedJournal(): HostLocalCreateJournalRecord {
 }
 
 describe("dormant Docker llama.cpp managed lifecycle", () => {
-  it("journals a product install on its declared loopback host port (#8544)", () => {
+  it("journals a product install without publishing container ports (#8544)", () => {
     const fixture = dockerFixture();
     const store = journalStore();
-    const privateBridge = privateBridgeFixture();
-    const lifecycle = createLifecycle(
-      options(fixture, store, { ...bindings(), hostPort: 8081 }),
-      {},
-      privateBridge,
-    );
+    const runtimeBindings = { ...bindings(), hostPort: 8081 };
+    const lifecycle = createLifecycle(options(fixture, store, runtimeBindings), {});
     const writer = receiptWriter();
     const receipt = lifecycle.start(writer);
     const serialized = serializeHostLocalInferenceReceipt(receipt);
@@ -758,16 +270,28 @@ describe("dormant Docker llama.cpp managed lifecycle", () => {
       networkId: NETWORK_ID,
     });
     expect(writer.writeExact).toHaveBeenCalledExactlyOnceWith(serialized);
-    expect(privateBridge.start).toHaveBeenCalledWith(
-      expect.objectContaining({
-        transactionId: TRANSACTION_ID,
-        targetHost: "172.30.0.2",
-        bindAddresses: ["127.0.0.1", "172.29.0.1"],
-      }),
-    );
     expect(serialized).not.toContain(modelPath);
     expect(serialized).not.toContain("filesystemIdentity");
     expect(serialized).not.toContain("test-only-secret");
+    expect(fixture.capture.mock.calls.map(([argv]) => argv)).toContainEqual(
+      expect.arrayContaining(["create", "--no-healthcheck"]),
+    );
+    const create = fixture.capture.mock.calls
+      .map(([argv]) => argv)
+      .find(([operation]) => operation === "create");
+    expect(create).toBeDefined();
+    expect(create).not.toContain("--publish");
+    const command = create?.slice(create.indexOf(IMAGE) + 1) ?? [];
+    expect(command.slice(0, 6)).toEqual([
+      "--model",
+      `/models/${MODEL_FILENAME}`,
+      "--alias",
+      contract().model.servedName,
+      "--host",
+      "0.0.0.0",
+    ]);
+    expect(command[command.indexOf("--port") + 1]).toBe(String(contract().serve.port));
+    expect(command[command.indexOf("--api-key-file") + 1]).toBe("/run/secrets/llama-cpp-api-key");
     expect(lifecycle.runtime.inspectManaged(receipt).running).toBe(true);
     expect(lifecycle.runtime.stopManaged(receipt).running).toBe(false);
     expect(lifecycle.runtime.prepareDestroy(receipt)).toEqual(receipt);
@@ -775,34 +299,279 @@ describe("dormant Docker llama.cpp managed lifecycle", () => {
     expect(lifecycle.runtime.destroy(receipt).status).toBe("already-absent");
   });
 
-  it("resumes an already-running receipt without creating or starting resources (#8144)", () => {
+  it("accepts managed reachability through the authoritative OpenShell bridge (#8712)", () => {
     const fixture = dockerFixture();
-    const lifecycle = controller(fixture);
-    const receipt = lifecycle.start(receiptWriter());
-    fixture.capture.mockClear();
+    createLifecycle(options(fixture)).start(receiptWriter());
 
-    expect(lifecycle.resume(receipt)).toEqual(receipt);
-    const calls = fixture.capture.mock.calls.map((call) => call[0]);
-    expect(calls).toContainEqual(expect.arrayContaining(["container", "inspect", RUNTIME_ID]));
-    expect(calls).toContainEqual(expect.arrayContaining(["run", "--rm"]));
-    expect(calls).not.toContainEqual(expect.arrayContaining(["start"]));
-    expect(calls).not.toContainEqual(expect.arrayContaining(["create"]));
-    expect(calls).not.toContainEqual(expect.arrayContaining(["network", "create"]));
+    expect(fixture.capture.mock.calls.map((call) => call[0])).toContainEqual(
+      expect.arrayContaining([
+        "--network",
+        "openshell-docker",
+        "--add-host",
+        "host.openshell.internal:172.29.0.1",
+        "http://host.openshell.internal:8081/health",
+      ]),
+    );
   });
 
-  it("resumes only the receipt-bound stopped runtime and rechecks readiness (#8144)", () => {
+  it.each([
+    { failure: "connection refusal", status: 7, stderr: "curl: (7) failed to connect" },
+    { failure: "timeout", status: 28, stderr: "curl: (28) timed out" },
+  ])("rolls back after native OpenShell reachability $failure (#8712)", ({ status, stderr }) => {
     const fixture = dockerFixture();
-    const lifecycle = controller(fixture);
+    const store = journalStore();
+    fixture.failSandboxBridgeProbe({ status, stderr });
+
+    let failure: Error | undefined;
+    try {
+      createLifecycle(options(fixture, store), {}).start(receiptWriter());
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error(String(error));
+    }
+
+    expect(failure?.message).toContain(
+      "host-loopback health check passed, but the OpenShell Docker bridge health check failed",
+    );
+    expect(failure?.message).toContain("sudo ufw");
+    expect(failure?.message).toContain("172.29.0.0/16");
+    expect(failure?.message).toContain("172.29.0.1");
+    expect(failure?.message).not.toContain("test-only-secret");
+    expect(store.list()).toEqual([]);
+    expect(dockerCommandPrefixes(fixture)).toContainEqual(["rm", "--force"]);
+    expect(dockerCommandPrefixes(fixture)).toContainEqual(["network", "rm"]);
+  });
+
+  it("does not report UFW remediation for a Docker probe command failure (#8712)", () => {
+    const fixture = dockerFixture();
+    fixture.failSandboxBridgeProbe({ status: 125, stderr: "docker run failed" });
+
+    let failure: Error | undefined;
+    try {
+      createLifecycle(options(fixture)).start(receiptWriter());
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error(String(error));
+    }
+
+    expect(failure?.message).toBe(
+      "Docker llama.cpp private sandbox bridge probe failed (exit 125).",
+    );
+    expect(failure?.message).not.toContain("sudo ufw");
+  });
+
+  it("does not print unvalidated bridge topology in UFW remediation (#8712)", () => {
+    const fixture = dockerFixture();
+    fixture.setOpenShellBridgeSubnet("0.0.0.0/0");
+    fixture.failSandboxBridgeProbe({ status: 28, stderr: "curl: (28) timed out" });
+
+    let failure: Error | undefined;
+    try {
+      createLifecycle(options(fixture)).start(receiptWriter());
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error(String(error));
+    }
+
+    expect(failure?.message).toBe(
+      "Docker llama.cpp private sandbox bridge probe failed (exit 28).",
+    );
+    expect(failure?.message).not.toContain("sudo ufw");
+    expect(failure?.message).not.toContain("0.0.0.0/0");
+  });
+
+  it("probes the private bridge endpoint through the default host curl boundary", () => {
+    const probe = vi.mocked(httpProbe.runCurlProbe);
+    const fixture = dockerFixture();
+    const store = journalStore();
+    const lifecycle = createLifecycle({
+      ...options(fixture, store),
+      readinessTimeoutSeconds: 86_400,
+    });
+
+    const receipt = lifecycle.start(receiptWriter());
+    expect(receipt.runtime).toMatchObject({ kind: "container", runtimeId: RUNTIME_ID });
+    expect(probe).toHaveBeenCalledExactlyOnceWith(
+      ["--fail", "--silent", "--show-error", "--max-time", "86400", "http://127.0.0.1:8081/health"],
+      { timeoutMs: 86_415_000, pinnedAddresses: [] },
+    );
+    expect(fixture.capture.mock.calls.map(([argv]) => argv[0])).not.toContain("curl");
+    expect(hostNetworkRuns(fixture)).toEqual([]);
+    expect(fixture.capture.mock.calls.map(([argv]) => argv)).toContainEqual(
+      expect.arrayContaining([
+        "--network",
+        "openshell-docker",
+        "http://host.openshell.internal:8081/health",
+      ]),
+    );
+    probe.mockReturnValue({
+      ok: false,
+      httpStatus: 0,
+      curlStatus: 28,
+      body: "",
+      stderr: "curl timed out",
+      message: "curl timed out",
+    });
+    expect(() => lifecycle.resume(receipt)).toThrow(
+      "Docker llama.cpp private loopback bridge probe failed (exit 28).",
+    );
+    expect(store.load(TRANSACTION_ID)?.phase).toBe("finalized");
+    expect(dockerCommandPrefixes(fixture)).not.toContainEqual(["rm", "--force"]);
+  });
+
+  it.each([
+    [
+      "is refused",
+      () => ({ status: 7, stdout: "", stderr: "connection refused test-only-secret" }),
+      "Docker llama.cpp private loopback bridge probe failed (exit 7).",
+    ],
+    [
+      "reports a spawn error",
+      () => ({ status: 1, stdout: "", stderr: "", error: new Error("spawnSync ETIMEDOUT") }),
+      "Docker llama.cpp private loopback bridge probe failed (exit 1).",
+    ],
+    [
+      "throws",
+      () => {
+        throw new Error("probe process unavailable");
+      },
+      "probe process unavailable",
+    ],
+  ] as const)(
+    "rolls back and releases execution when the host-process loopback probe %s",
+    (_kind, probe, message) => {
+      const { fixture, lifecycle, store } = hostProbeLifecycle(probe);
+
+      expect(() => lifecycle.start(receiptWriter())).toThrow(new Error(message));
+      expect(store.list()).toEqual([]);
+      expect(store.hasExecution()).toBe(false);
+      expect(dockerCommandPrefixes(fixture)).toContainEqual(["rm", "--force"]);
+      expect(dockerCommandPrefixes(fixture)).toContainEqual(["network", "rm"]);
+    },
+  );
+
+  it.each(["resume", "preserveForRebuild"] as const)(
+    "re-proves the private bridge endpoint from the host process during %s",
+    (entry) => {
+      const { fixture, hostLoopbackProbe, lifecycle } = hostProbeLifecycle();
+      const receipt = lifecycle.start(receiptWriter());
+      const run = {
+        resume: () => {
+          lifecycle.runtime.stopManaged(receipt);
+          return lifecycle.resume(receipt);
+        },
+        preserveForRebuild: () => lifecycle.runtime.preserveForRebuild(receipt),
+      }[entry];
+      fixture.capture.mockClear();
+      hostLoopbackProbe.mockClear();
+
+      expect(run()).toEqual(receipt);
+      expect(hostLoopbackProbe).toHaveBeenCalledExactlyOnceWith(
+        "http://127.0.0.1:8081/health",
+        1_800,
+      );
+      expect(hostNetworkRuns(fixture)).toEqual([]);
+      expect(fixture.capture.mock.calls.map(([argv]) => argv)).toContainEqual(
+        expect.arrayContaining(["--network", "openshell-docker"]),
+      );
+    },
+  );
+
+  it.each(["resume", "preserveForRebuild"] as const)(
+    "preserves receipt-bound resources when the host-process loopback probe is refused during %s",
+    (entry) => {
+      const { fixture, hostLoopbackProbe, lifecycle, store } = hostProbeLifecycle();
+      const receipt = lifecycle.start(receiptWriter());
+      const run = {
+        resume: () => lifecycle.resume(receipt),
+        preserveForRebuild: () => lifecycle.runtime.preserveForRebuild(receipt),
+      }[entry];
+      fixture.capture.mockClear();
+      hostLoopbackProbe.mockReturnValue({ status: 7, stdout: "", stderr: "connection refused" });
+
+      expect(run).toThrow("Docker llama.cpp private loopback bridge probe failed (exit 7).");
+      expect(store.load(TRANSACTION_ID)).toMatchObject({
+        phase: "finalized",
+        runtimeId: RUNTIME_ID,
+      });
+      expect(store.hasExecution()).toBe(false);
+      expect(dockerCommandPrefixes(fixture)).not.toContainEqual(["rm", "--force"]);
+      expect(dockerCommandPrefixes(fixture)).not.toContainEqual(["network", "rm"]);
+    },
+  );
+
+  it("re-proves the private bridge endpoint from the host process when replaying a prepared receipt", () => {
+    const { fixture, hostLoopbackProbe, lifecycle, store } = hostProbeLifecycle();
+    const unavailableWriter = receiptWriter(() => {
+      throw new Error("writer unavailable");
+    });
+    expect(() => lifecycle.start(unavailableWriter)).toThrow("writer unavailable");
+    fixture.capture.mockClear();
+    hostLoopbackProbe.mockClear();
+    const replayWriter = receiptWriter();
+
+    const recovery = lifecycle.recoverUnfinished(replayWriter);
+
+    expect(recovery).toEqual({ recovered: [TRANSACTION_ID], failures: [] });
+    expect(replayWriter.writeExact).toHaveBeenCalledOnce();
+    expect(store.load(TRANSACTION_ID)?.phase).toBe("finalized");
+    expect(hostLoopbackProbe).toHaveBeenCalledExactlyOnceWith(
+      "http://127.0.0.1:8081/health",
+      1_800,
+    );
+    expect(hostNetworkRuns(fixture)).toEqual([]);
+  });
+
+  it.each([true, false] as const)(
+    "resumes an owned native runtime with running=%s (#12285)",
+    (running) => {
+      const fixture = dockerFixture();
+      const input = options(fixture);
+      const receipt = createLifecycle(input, {}).start(receiptWriter());
+      fixture.setContainerState(running, running ? "running" : "exited");
+      fixture.capture.mockClear();
+      const updated = createLifecycle({ ...input, bindings: { ...input.bindings } }, {});
+      expect(updated.resume(receipt)).toEqual(receipt);
+      const calls = fixture.capture.mock.calls.map((call) => call[0]);
+      expect(calls).toContainEqual(expect.arrayContaining(["container", "inspect", RUNTIME_ID]));
+      expect(calls.filter((args) => args[0] === "start")).toEqual(
+        running ? [] : [["start", RUNTIME_ID]],
+      );
+      expect(calls).toContainEqual(expect.arrayContaining(["run", "--rm"]));
+      expect(calls).not.toContainEqual(expect.arrayContaining(["create"]));
+      expect(calls).not.toContainEqual(expect.arrayContaining(["network", "create"]));
+      expect(updated.runtime.inspectManaged(receipt).running).toBe(true);
+      updated.runtime.preserveForRebuild(receipt);
+      updated.runtime.stopManaged(receipt);
+      updated.runtime.prepareDestroy(receipt);
+      expect(updated.runtime.destroy(receipt).status).toBe("removed");
+    },
+  );
+
+  it("preserves receipt-bound resources after bridge refusal during resume (#8712)", () => {
+    const fixture = dockerFixture();
+    const store = journalStore();
+    const lifecycle = createLifecycle(options(fixture, store), {});
     const receipt = lifecycle.start(receiptWriter());
     lifecycle.runtime.stopManaged(receipt);
     fixture.capture.mockClear();
+    fixture.failSandboxBridgeProbe({ status: 7, stderr: "curl: (7) failed to connect" });
 
-    expect(lifecycle.resume(receipt)).toEqual(receipt);
-    const calls = fixture.capture.mock.calls.map((call) => call[0]);
-    expect(calls.filter((args) => args[0] === "start")).toEqual([["start", RUNTIME_ID]]);
-    expect(calls).toContainEqual(expect.arrayContaining(["run", "--rm"]));
-    expect(calls).not.toContainEqual(expect.arrayContaining(["create"]));
-    expect(calls).not.toContainEqual(expect.arrayContaining(["network", "create"]));
+    let failure: Error | undefined;
+    try {
+      lifecycle.resume(receipt);
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error(String(error));
+    }
+
+    expect(failure?.message).toContain(
+      "host-loopback health check passed, but the OpenShell Docker bridge health check failed",
+    );
+    expect(store.load(TRANSACTION_ID)).toMatchObject({
+      phase: "finalized",
+      runtimeId: RUNTIME_ID,
+      networkId: NETWORK_ID,
+    });
+    expect(lifecycle.runtime.inspectManaged(receipt).running).toBe(true);
+    expect(dockerCommandPrefixes(fixture)).not.toContainEqual(["rm", "--force"]);
+    expect(dockerCommandPrefixes(fixture)).not.toContainEqual(["network", "rm"]);
   });
 
   it("rejects a non-resumable exact runtime without lifecycle mutation (#8144)", () => {
@@ -837,36 +606,45 @@ describe("dormant Docker llama.cpp managed lifecycle", () => {
       (fixture: DockerFixture) => fixture.onProbe(() => fixture.setNetworkId("6".repeat(64))),
       /network identity/u,
     ],
-  ] as const)("fails closed on post-readiness %s drift without replacement (#8144)", (_kind, drift, expected) => {
-    const fixture = dockerFixture();
-    const store = journalStore();
-    const lifecycle = controller(fixture, store);
-    const receipt = lifecycle.start(receiptWriter());
-    lifecycle.runtime.stopManaged(receipt);
-    drift(fixture);
-    fixture.capture.mockClear();
+  ] as const)(
+    "fails closed on post-readiness %s drift without replacement (#8144)",
+    (_kind, drift, expected) => {
+      const fixture = dockerFixture();
+      const store = journalStore();
+      const lifecycle = controller(fixture, store);
+      const receipt = lifecycle.start(receiptWriter());
+      lifecycle.runtime.stopManaged(receipt);
+      drift(fixture);
+      fixture.capture.mockClear();
 
-    expect(() => lifecycle.resume(receipt)).toThrow(expected);
-    const calls = fixture.capture.mock.calls.map((call) => call[0]);
-    expect(calls.filter((args) => args[0] === "start")).toEqual([["start", RUNTIME_ID]]);
-    expect(calls).toContainEqual(expect.arrayContaining(["run", "--rm"]));
-    expect(calls).not.toContainEqual(expect.arrayContaining(["create"]));
-    expect(calls).not.toContainEqual(expect.arrayContaining(["network", "create"]));
-    expect(store.load(TRANSACTION_ID)).toMatchObject({ phase: "finalized", runtimeId: RUNTIME_ID });
-  });
+      expect(() => lifecycle.resume(receipt)).toThrow(expected);
+      const calls = fixture.capture.mock.calls.map((call) => call[0]);
+      expect(calls.filter((args) => args[0] === "start")).toEqual([["start", RUNTIME_ID]]);
+      expect(calls).toContainEqual(expect.arrayContaining(["run", "--rm"]));
+      expect(calls).not.toContainEqual(expect.arrayContaining(["create"]));
+      expect(calls).not.toContainEqual(expect.arrayContaining(["network", "create"]));
+      expect(store.load(TRANSACTION_ID)).toMatchObject({
+        phase: "finalized",
+        runtimeId: RUNTIME_ID,
+      });
+    },
+  );
   it.each([
-    ["configured", "8081", undefined, "127.0.0.1", 0, /must not configure/u],
-    ["runtime", "", "8081", "127.0.0.1", 1, /must not publish/u],
-    ["runtime-wide", "", "8081", "0.0.0.0", 1, /must not publish/u],
-  ] as const)("rolls back exact ownership for unexpected %s Docker publication (#8544)", (_kind, configured, published, ip, count, expectedError) => {
-    const [fixture, store] = [dockerFixture(configured, published, ip, count), journalStore()];
-    const lifecycle = createLifecycle(options(fixture, store));
-    expect(() => lifecycle.start(receiptWriter())).toThrow(expectedError);
-    const calls = fixture.capture.mock.calls.map((call) => call[0]);
-    expect(calls).toContainEqual(["rm", "--force", RUNTIME_ID]);
-    expect(calls).toContainEqual(["network", "rm", NETWORK_ID]);
-    expect(store.list()).toEqual([]);
-  });
+    ["configured", "8081", undefined, "127.0.0.1", 0, /must not configure published ports/u],
+    ["injected loopback", "", "8081", "127.0.0.1", 1, /must not publish ports/u],
+    ["injected wildcard", "", "8081", "0.0.0.0", 1, /must not publish ports/u],
+  ] as const)(
+    "rolls back exact ownership for unexpected %s Docker publication (#8544)",
+    (_kind, configured, published, ip, count, expectedError) => {
+      const [fixture, store] = [dockerFixture(configured, published, ip, count), journalStore()];
+      const lifecycle = createLifecycle(options(fixture, store));
+      expect(() => lifecycle.start(receiptWriter())).toThrow(expectedError);
+      const calls = fixture.capture.mock.calls.map((call) => call[0]);
+      expect(calls).toContainEqual(["rm", "--force", RUNTIME_ID]);
+      expect(calls).toContainEqual(["network", "rm", NETWORK_ID]);
+      expect(store.list()).toEqual([]);
+    },
+  );
   it("uses the declarative readiness timeout as both curl retry budget and capture budget", () => {
     const fixture = dockerFixture();
     const lifecycle = createLifecycle({
@@ -1044,20 +822,22 @@ describe("dormant Docker llama.cpp managed lifecycle", () => {
     expect(dockerCommandPrefixes(fixture)).toContainEqual(["rm", "--force"]);
   });
 
-  it("rolls back malformed create output and readiness failure before receipt prepare (#8395)", () => {
-    const arrangeFailure = {
-      stdout: (fixture: DockerFixture) => fixture.setCreateStdout("short-id\n"),
-      probe: (fixture: DockerFixture) => fixture.failProbe(),
-    } as const;
-    for (const failure of ["stdout", "probe"] as const) {
+  it.each(["stdout", "probe"] as const)(
+    "rolls back malformed create output and readiness failure before receipt prepare [%s] (#8395)",
+    (failure) => {
+      const arrangeFailure = {
+        stdout: (fixture: DockerFixture) => fixture.setCreateStdout("short-id\n"),
+        probe: (fixture: DockerFixture) => fixture.failProbe(),
+      } as const;
+
       const fixture = dockerFixture();
       const store = journalStore();
       arrangeFailure[failure](fixture);
       expect(() => controller(fixture, store).start(receiptWriter())).toThrow();
       expect(store.list()).toEqual([]);
       expect(dockerCommandPrefixes(fixture)).toContainEqual(["rm", "--force"]);
-    }
-  });
+    },
+  );
 
   it("rolls back when durable receipt preparation fails before publication is possible (#8414)", () => {
     const fixture = dockerFixture();
@@ -1071,18 +851,23 @@ describe("dormant Docker llama.cpp managed lifecycle", () => {
     expect(dockerCommandPrefixes(fixture)).toContainEqual(["rm", "--force"]);
   });
 
-  it("preserves and replays when receipt preparation commits then throws (#8414)", () => {
+  it("replays a prepared native receipt (#12285)", () => {
     const fixture = dockerFixture();
     const store = journalStore();
     const writer = receiptWriter();
-    const lifecycle = controller(fixture, store);
+    const base = options(fixture, store);
+    const lifecycle = createLifecycle(base);
     store.failNextPrepareReceiptAfterCommit();
 
     expect(() => lifecycle.start(writer)).toThrow("prepare receipt outcome unknown");
     expect(store.load(TRANSACTION_ID)?.phase).toBe("receipt-prepared");
     expect(writer.writeExact).not.toHaveBeenCalled();
     expect(dockerCommandPrefixes(fixture)).not.toContainEqual(["rm", "--force"]);
-    expect(lifecycle.recoverUnfinished(writer)).toEqual({
+    const updated = createLifecycle({
+      ...base,
+      bindings: { ...base.bindings },
+    });
+    expect(updated.recoverUnfinished(writer)).toEqual({
       recovered: [TRANSACTION_ID],
       failures: [],
     });
@@ -1138,8 +923,9 @@ describe("dormant Docker llama.cpp managed lifecycle", () => {
     expect(writer.writeExact).toHaveBeenCalledTimes(2);
   });
 
-  it("fails closed on receipt writer target or existing-value drift (#8414)", () => {
-    for (const drift of ["transaction", "target", "value"] as const) {
+  it.each(["transaction", "target", "value"] as const)(
+    "fails closed on receipt writer target or existing-value drift [case %#] (#8414)",
+    (drift) => {
       const fixture = dockerFixture();
       const store = journalStore();
       const initialWriter = receiptWriter(() => {
@@ -1168,8 +954,8 @@ describe("dormant Docker llama.cpp managed lifecycle", () => {
         case "target":
           expect(fixture.capture.mock.calls).toHaveLength(writesBeforeRecovery);
       }
-    }
-  });
+    },
+  );
 
   it("rejects a malformed receipt writer before engine or journal mutation (#8414)", () => {
     const fixture = dockerFixture();
@@ -1195,7 +981,7 @@ describe("dormant Docker llama.cpp managed lifecycle", () => {
     });
     const lifecycle = controller(fixture, store);
     expect(() => lifecycle.start(unavailableWriter)).toThrow("writer unavailable");
-    fs.writeFileSync(modelPath, Buffer.alloc(MODEL_CONTENT.length, 0x62));
+    replaceModelWithSameSizeContent(modelPath);
     const replayWriter = receiptWriter();
 
     const recovery = lifecycle.recoverUnfinished(replayWriter);
@@ -1349,8 +1135,9 @@ describe("dormant Docker llama.cpp managed lifecycle", () => {
     expect(dockerCommandPrefixes(fixture)).not.toContainEqual(["network", "rm"]);
   });
 
-  it("recovers prepared and exact creating/created/started journals without touching finalized ownership (#8395)", () => {
-    for (const phase of ["prepared", "creating", "created", "started"] as const) {
+  it.each(["prepared", "creating", "created", "started"] as const)(
+    "recovers prepared and exact creating/created/started journals without touching finalized ownership [case %#] (#8395)",
+    (phase) => {
       const fixture = dockerFixture();
       const store = journalStore();
       const base = preparedJournal();
@@ -1377,11 +1164,12 @@ describe("dormant Docker llama.cpp managed lifecycle", () => {
       }).recoverUnfinished(receiptWriter());
       expect(recovery).toEqual({ recovered: [TRANSACTION_ID], failures: [] });
       expect(store.list()).toEqual([]);
-    }
-  });
+    },
+  );
 
-  it("refuses unfinished recovery when protected engine authority is missing or drifted (#8395)", () => {
-    for (const state of ["missing", "drifted"] as const) {
+  it.each(["missing", "drifted"] as const)(
+    "refuses unfinished recovery when protected engine authority is missing or drifted [case %#] (#8395)",
+    (state) => {
       const fixture = dockerFixture();
       const store = journalStore();
       const base = preparedJournal();
@@ -1406,8 +1194,8 @@ describe("dormant Docker llama.cpp managed lifecycle", () => {
       expect(recovery.failures).toHaveLength(1);
       expect(store.load(TRANSACTION_ID)).not.toBeNull();
       expect(dockerCommandPrefixes(fixture)).not.toContainEqual(["rm", "--force"]);
-    }
-  });
+    },
+  );
 
   it("fails re-prove on Docker network identity drift (#8395)", () => {
     const fixture = dockerFixture();
@@ -1419,33 +1207,55 @@ describe("dormant Docker llama.cpp managed lifecycle", () => {
     );
   });
 
-  it("rejects effective hardening drift after creation (#8395)", () => {
+  it("inspects the exact Station GPU request and rejects UUID drift (#13026)", () => {
+    const uuid = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee1";
+    const fixture = dockerFixture();
+    const lifecycle = createLifecycle(
+      options(fixture, journalStore(), { ...bindings(), gpuDeviceUuid: uuid }),
+    );
+    const receipt = lifecycle.start(receiptWriter());
+    expect(lifecycle.runtime.inspectManaged(receipt)).toBeDefined();
+    expect(
+      fixture.capture.mock.calls.some(
+        ([args]) => args[0] === "create" && args.includes(`driver=nvidia,device=${uuid}`),
+      ),
+    ).toBe(true);
+    fixture.driftGpuDeviceIds(["GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee0"]);
+    expect(() => lifecycle.runtime.inspectManaged(receipt)).toThrow("exact journal authority");
+  });
+
+  it.each(
+    Array.from(
+      [
+        (candidate: DockerFixture) => candidate.driftGpuRequest(undefined, 1),
+        (candidate: DockerFixture) => candidate.driftGpuRequest("nvidia", 2),
+        (candidate: DockerFixture) => candidate.driftExtraDeviceAuthority("cap-add"),
+        (candidate: DockerFixture) => candidate.driftExtraDeviceAuthority("legacy-device"),
+        (candidate: DockerFixture) => candidate.dropTmpfs(),
+        (candidate: DockerFixture) => candidate.driftEntrypoint(),
+      ],
+      (value) => [value],
+    ),
+  )("rejects effective hardening drift after creation [case %#] (#8395)", (mutate) => {
     const fixture = dockerFixture();
     const lifecycle = controller(fixture);
     const receipt = lifecycle.start(receiptWriter());
     fixture.driftHardening();
     expect(() => lifecycle.runtime.inspectManaged(receipt)).toThrow("exact journal authority");
-    for (const mutate of [
-      (candidate: DockerFixture) => candidate.driftGpuRequest(undefined, 1),
-      (candidate: DockerFixture) => candidate.driftGpuRequest("nvidia", 2),
-      (candidate: DockerFixture) => candidate.driftExtraDeviceAuthority("cap-add"),
-      (candidate: DockerFixture) => candidate.driftExtraDeviceAuthority("legacy-device"),
-      (candidate: DockerFixture) => candidate.dropTmpfs(),
-    ]) {
-      const candidate = dockerFixture();
-      const candidateLifecycle = controller(candidate);
-      const candidateReceipt = candidateLifecycle.start(receiptWriter());
-      mutate(candidate);
-      expect(() => candidateLifecycle.runtime.inspectManaged(candidateReceipt)).toThrow(
-        "exact journal authority",
-      );
-    }
+
+    const candidate = dockerFixture();
+    const candidateLifecycle = controller(candidate);
+    const candidateReceipt = candidateLifecycle.start(receiptWriter());
+    mutate(candidate);
+    expect(() => candidateLifecycle.runtime.inspectManaged(candidateReceipt)).toThrow(
+      "exact journal authority",
+    );
   });
   it("rejects model and API-key filesystem identity drift during exact inspection", () => {
     const modelFixture = dockerFixture();
     const modelLifecycle = controller(modelFixture);
     const modelReceipt = modelLifecycle.start(receiptWriter());
-    fs.writeFileSync(modelPath, Buffer.alloc(MODEL_CONTENT.length, 0x62));
+    replaceModelWithSameSizeContent(modelPath);
     expect(() => modelLifecycle.runtime.inspectManaged(modelReceipt)).toThrow(
       "filesystem identity",
     );
@@ -1466,11 +1276,13 @@ describe("dormant Docker llama.cpp managed lifecycle", () => {
     const fixture = dockerFixture();
     const store = journalStore();
     const persistedAuthority = authorityStore();
-    const initial = createLifecycle(options(fixture, store, bindings(), persistedAuthority));
+    const initial = createLifecycle(options(fixture, store, bindings(), persistedAuthority), {});
     const receipt = initial.start(receiptWriter());
-    fs.writeFileSync(modelPath, Buffer.alloc(MODEL_CONTENT.length, 0x62));
+    expect(initial.runtime.inspectManaged(receipt).running).toBe(true);
+    replaceModelWithSameSizeContent(modelPath);
     const currentIdentityInspector = createLifecycle(
       options(fixture, store, bindings(), persistedAuthority),
+      {},
     );
     expect(() => currentIdentityInspector.runtime.inspectManaged(receipt)).toThrow(
       "durable create journal",
@@ -1497,4 +1309,70 @@ describe("dormant Docker llama.cpp managed lifecycle", () => {
     );
     expect(unavailableStore.list()).toEqual([]);
   });
+});
+
+it("keeps a native receipt bound to its image across lifecycle controllers (#12285)", () => {
+  const formerImage = `ghcr.io/nvidia/nemoclaw/llama-cpp-server@sha256:${"c".repeat(64)}`;
+  const fixture = dockerFixture("", undefined, "127.0.0.1", 0, formerImage);
+  const bridge = privateBridgeFixture();
+  const store = journalStore();
+  const former = options(fixture, store, { ...bindings(), imageReference: formerImage });
+  const receipt = createLifecycle(former, {}, bridge).start(receiptWriter());
+  fixture.capture.mockClear();
+  const updated = createLifecycle(
+    {
+      ...former,
+      bindings: { ...former.bindings },
+    },
+    { hostLoopbackProbe: () => ({ status: 0, stdout: "", stderr: "" }) },
+    bridge,
+  );
+  expect(updated.runtime.inspectManaged(receipt).running).toBe(true);
+  expect(updated.resume(receipt)).toEqual(receipt);
+  expect(updated.runtime.destroy(receipt).status).toBe("removed");
+  expect(dockerCommandPrefixes(fixture)).not.toContainEqual(["create", "--pull=never"]);
+});
+
+it("recovers an unfinished native journal without creating a new runtime (#12285)", () => {
+  const formerImage = `ghcr.io/nvidia/nemoclaw/llama-cpp-server@sha256:${"c".repeat(64)}`;
+  const fixture = dockerFixture("", undefined, "127.0.0.1", 0, formerImage);
+  const store = journalStore();
+  const former = options(fixture, store, { ...bindings(), imageReference: formerImage });
+  expect(() =>
+    createLifecycle(former, {}).start(
+      receiptWriter(() => {
+        throw new Error("writer unavailable");
+      }),
+    ),
+  ).toThrow("writer unavailable");
+  fixture.capture.mockClear();
+  const updated = createLifecycle(
+    {
+      ...former,
+      bindings: { ...former.bindings },
+    },
+    { hostLoopbackProbe: () => ({ status: 0, stdout: "", stderr: "" }) },
+  );
+  expect(updated.recoverUnfinished(receiptWriter())).toEqual({
+    recovered: [TRANSACTION_ID],
+    failures: [],
+  });
+  expect(store.load(TRANSACTION_ID)?.phase).toBe("finalized");
+  expect(dockerCommandPrefixes(fixture)).not.toContainEqual(["create", "--pull=never"]);
+});
+
+it("accepts a newly pinned native image (#12285)", () => {
+  const nextImage = `ghcr.io/nvidia/nemoclaw/llama-cpp-server@sha256:${"a".repeat(64)}`;
+  const fixture = dockerFixture("", undefined, "127.0.0.1", 0, nextImage);
+  const base = options(fixture);
+  const lifecycle = createLifecycle(
+    {
+      ...base,
+      bindings: { ...base.bindings, imageReference: nextImage },
+    },
+    { hostLoopbackProbe: () => ({ status: 0, stdout: "", stderr: "" }) },
+  );
+  const receipt = lifecycle.start(receiptWriter());
+  expect(receipt.runtime).toMatchObject({ imageRef: nextImage });
+  expect(lifecycle.runtime.destroy(receipt).status).toBe("removed");
 });

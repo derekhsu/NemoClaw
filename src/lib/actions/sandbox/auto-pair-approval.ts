@@ -57,8 +57,8 @@ import {
   CONNECT_AUTO_PAIR_POST_TIMEOUT_OBSERVE_S,
   CONNECT_AUTO_PAIR_TIMEOUT_MS,
 } from "./connect-autopair-budget";
-import { buildTrustedProxyEnvSourceShell } from "./trusted-proxy-env";
 import { WARMUP_SESSION_ID_PREFIX } from "./warmup-session";
+import { buildTrustedProxyEnvSourceShell } from "./trusted-proxy-env";
 
 // Bound the in-sandbox work: 2s list + 1s × MAX_APPROVALS attempts plus
 // shell/python startup slack fits inside the outer spawnSync cap, so a wedged

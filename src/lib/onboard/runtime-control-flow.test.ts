@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSession } from "../state/onboard-session";
 import {
   applyOnboardRuntimeControlRequests,
-  applySelectedAgentTransition,
+  planSelectedAgentTransition,
   updateSessionAgent,
 } from "./runtime-control-flow";
 
@@ -76,17 +76,16 @@ describe("onboard runtime control flow", () => {
     expect(session).toEqual(before);
   });
 
-  it("rejects an invalid resumed agent transition before router or session mutation", async () => {
+  it("rejects an invalid resumed agent transition before router or session mutation", () => {
     const session = createSession({
       agent: "langchain-deepagents-code",
       observabilityEnabled: true,
       provider: "nvidia",
       routerPid: 1234,
+      routerPort: 14000,
     });
     const before = structuredClone(session);
-    const stopTrackedModelRouterForAgentChange = vi.fn(async () => undefined);
     const clearAgentScopedResumeState = vi.fn((current) => current);
-    const setOnboardBrandingAgent = vi.fn();
     const updateSession = vi.fn((mutator) => mutator(session) ?? session);
     const note = vi.fn();
     const error = vi.fn();
@@ -94,31 +93,69 @@ describe("onboard runtime control flow", () => {
       throw new Error("exit 1");
     });
 
-    await expect(
-      applySelectedAgentTransition(
+    expect(() =>
+      planSelectedAgentTransition(
         {
           resume: true,
           session,
           selectedAgentName: "openclaw",
-          routerPort: 4000,
           note,
         },
         {
-          stopTrackedModelRouterForAgentChange,
           clearAgentScopedResumeState,
-          setOnboardBrandingAgent,
           updateSession,
           error,
           exitProcess,
         },
       ),
-    ).rejects.toThrow("exit 1");
+    ).toThrow("exit 1");
 
-    expect(stopTrackedModelRouterForAgentChange).not.toHaveBeenCalled();
     expect(clearAgentScopedResumeState).not.toHaveBeenCalled();
-    expect(setOnboardBrandingAgent).not.toHaveBeenCalled();
     expect(updateSession).not.toHaveBeenCalled();
     expect(note).not.toHaveBeenCalled();
     expect(session).toEqual(before);
+  });
+
+  it.each([
+    { provider: "nvidia-router" },
+    { provider: "custom-router", routerPid: 1234 },
+    { provider: "nvidia", routerPort: 14000 },
+    { provider: "nvidia", routerCredentialHash: "recorded-hash" },
+  ])("preserves legacy router state on agent change: %j", (routerState) => {
+    const session = createSession({ agent: "hermes", ...routerState });
+    const before = structuredClone(session);
+    const updateSession = vi.fn();
+    expect(() =>
+      planSelectedAgentTransition(
+        {
+          resume: true,
+          session,
+          selectedAgentName: "openclaw",
+          note: vi.fn(),
+        },
+        { updateSession },
+      ),
+    ).toThrow("Model Router has been removed");
+    expect(updateSession).not.toHaveBeenCalled();
+    expect(session).toEqual(before);
+  });
+
+  it("commits an ordinary agent transition once", async () => {
+    const session = createSession({ agent: "hermes", provider: "nvidia" });
+    const updateSession = vi.fn((mutator) => mutator(session) ?? session);
+    const plan = planSelectedAgentTransition(
+      {
+        resume: true,
+        session,
+        selectedAgentName: "openclaw",
+        note: vi.fn(),
+      },
+      { updateSession },
+    );
+    expect(session.agent).toBe("hermes");
+    await plan.commit();
+    await plan.commit();
+    expect(updateSession).toHaveBeenCalledTimes(1);
+    expect(session.agent).toBe("openclaw");
   });
 });

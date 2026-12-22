@@ -6,9 +6,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   connectSandbox: vi.fn(),
   getSessionAgent: vi.fn(),
+  inspectPortableAgentReceiptDisposition: vi.fn(),
   prepareHermesCronRestoreRecovery: vi.fn(),
   recoverHermesCronRestore: vi.fn(),
-  withMcpLifecycleLock: vi.fn(
+  waitForGatedHermesGatewayRecovery: vi.fn(),
+  withSandboxLifecycleLock: vi.fn(
     async (_sandboxName: string, operation: () => Promise<void>, _options: unknown) => operation(),
   ),
 }));
@@ -18,12 +20,20 @@ vi.mock("../../../agent/runtime", async (importOriginal) => ({
   getSessionAgent: mocks.getSessionAgent,
 }));
 
-vi.mock("../../../state/mcp-lifecycle-lock", () => ({
-  withMcpLifecycleLock: mocks.withMcpLifecycleLock,
+vi.mock("../lifecycle/lock", () => ({
+  withSandboxLifecycleLock: mocks.withSandboxLifecycleLock,
+}));
+
+vi.mock("../../../onboard/experimental/portable-agent-lifecycle", () => ({
+  inspectPortableAgentReceiptDisposition: mocks.inspectPortableAgentReceiptDisposition,
 }));
 
 vi.mock("../connect", () => ({
   connectSandbox: mocks.connectSandbox,
+}));
+
+vi.mock("./hermes-lifecycle", () => ({
+  waitForGatedHermesGatewayRecovery: mocks.waitForGatedHermesGatewayRecovery,
 }));
 
 vi.mock("../rebuild-hermes-post-restore", () => ({
@@ -37,8 +47,13 @@ describe("sandbox recovery with a Hermes cron restore gate", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.connectSandbox.mockResolvedValue(undefined);
-    mocks.prepareHermesCronRestoreRecovery.mockReturnValue("not-required");
+    mocks.inspectPortableAgentReceiptDisposition.mockReturnValue({ kind: "absent" });
+    mocks.prepareHermesCronRestoreRecovery.mockReturnValue({
+      disposition: "not-required",
+      gatewayRecoveryRequested: false,
+    });
     mocks.recoverHermesCronRestore.mockReturnValue("not-required");
+    mocks.waitForGatedHermesGatewayRecovery.mockResolvedValue(true);
   });
 
   it("prepares the Hermes gate before gateway repair under the sandbox mutation lock", async () => {
@@ -46,7 +61,11 @@ describe("sandbox recovery with a Hermes cron restore gate", () => {
     const events: string[] = [];
     mocks.prepareHermesCronRestoreRecovery.mockImplementation(() => {
       events.push("prepare");
-      return "gate-prepared";
+      return { disposition: "gate-prepared", gatewayRecoveryRequested: true };
+    });
+    mocks.waitForGatedHermesGatewayRecovery.mockImplementation(async () => {
+      events.push("start");
+      return true;
     });
     mocks.connectSandbox.mockImplementation(async () => {
       events.push("connect");
@@ -58,13 +77,49 @@ describe("sandbox recovery with a Hermes cron restore gate", () => {
 
     await recoverSandboxWithHermesCronRestore("alpha");
 
-    expect(mocks.withMcpLifecycleLock).toHaveBeenCalledWith("alpha", expect.any(Function), {
+    expect(mocks.withSandboxLifecycleLock).toHaveBeenCalledWith("alpha", expect.any(Function), {
       timeoutMs: 30_000,
     });
-    expect(events).toEqual(["prepare", "connect", "recover"]);
+    expect(events).toEqual(["prepare", "start", "connect", "recover"]);
     expect(mocks.prepareHermesCronRestoreRecovery).toHaveBeenCalledWith("alpha");
-    expect(mocks.connectSandbox).toHaveBeenCalledWith("alpha", { probeOnly: true });
+    expect(mocks.waitForGatedHermesGatewayRecovery).toHaveBeenCalledWith("alpha");
+    expect(mocks.connectSandbox).toHaveBeenCalledWith("alpha", {
+      probeOnly: true,
+      requireLaunchReadinessPublication: false,
+    });
     expect(mocks.recoverHermesCronRestore).toHaveBeenCalledWith("alpha");
+  });
+
+  it("does not wait for a relaunch when preparation published no recovery request", async () => {
+    mocks.getSessionAgent.mockReturnValue({ name: "hermes" });
+
+    await recoverSandboxWithHermesCronRestore("alpha");
+
+    expect(mocks.prepareHermesCronRestoreRecovery).toHaveBeenCalledWith("alpha");
+    expect(mocks.waitForGatedHermesGatewayRecovery).not.toHaveBeenCalled();
+    expect(mocks.connectSandbox).toHaveBeenCalledWith("alpha", {
+      probeOnly: true,
+      requireLaunchReadinessPublication: false,
+    });
+    expect(mocks.recoverHermesCronRestore).toHaveBeenCalledWith("alpha");
+  });
+
+  it("routes schema-5 recovery directly to receipt-owned probe without cron mutation (#9203)", async () => {
+    mocks.inspectPortableAgentReceiptDisposition.mockReturnValue({
+      kind: "hermes",
+      phase: "active",
+    });
+    mocks.getSessionAgent.mockReturnValue({ name: "hermes" });
+
+    await recoverSandboxWithHermesCronRestore("alpha");
+
+    expect(mocks.connectSandbox).toHaveBeenCalledWith("alpha", {
+      probeOnly: true,
+      requireLaunchReadinessPublication: false,
+    });
+    expect(mocks.prepareHermesCronRestoreRecovery).not.toHaveBeenCalled();
+    expect(mocks.waitForGatedHermesGatewayRecovery).not.toHaveBeenCalled();
+    expect(mocks.recoverHermesCronRestore).not.toHaveBeenCalled();
   });
 
   it("does not repair the gateway when Hermes gate preparation fails", async () => {
@@ -76,8 +131,8 @@ describe("sandbox recovery with a Hermes cron restore gate", () => {
     await expect(recoverSandboxWithHermesCronRestore("alpha")).rejects.toThrow(
       "recovery authority is unsafe",
     );
-
     expect(mocks.connectSandbox).not.toHaveBeenCalled();
+    expect(mocks.waitForGatedHermesGatewayRecovery).not.toHaveBeenCalled();
     expect(mocks.recoverHermesCronRestore).not.toHaveBeenCalled();
   });
 
@@ -89,8 +144,29 @@ describe("sandbox recovery with a Hermes cron restore gate", () => {
     await recoverSandboxWithHermesCronRestore("alpha");
 
     expect(mocks.prepareHermesCronRestoreRecovery).toHaveBeenCalledWith("alpha");
-    expect(mocks.connectSandbox).toHaveBeenCalledWith("alpha", { probeOnly: true });
+    expect(mocks.waitForGatedHermesGatewayRecovery).not.toHaveBeenCalled();
+    expect(mocks.connectSandbox).toHaveBeenCalledWith("alpha", {
+      probeOnly: true,
+      requireLaunchReadinessPublication: false,
+    });
     expect(mocks.recoverHermesCronRestore).toHaveBeenCalledWith("alpha");
+  });
+
+  it("does not probe or release the cron gate when the gateway remains unobservable", async () => {
+    mocks.getSessionAgent.mockReturnValue({ name: "hermes" });
+    mocks.prepareHermesCronRestoreRecovery.mockReturnValue({
+      disposition: "not-required",
+      gatewayRecoveryRequested: true,
+    });
+    mocks.waitForGatedHermesGatewayRecovery.mockResolvedValue(false);
+
+    await expect(recoverSandboxWithHermesCronRestore("alpha")).rejects.toThrow(
+      "Hermes gateway did not become observable after its gated recovery request in sandbox 'alpha'",
+    );
+
+    expect(mocks.prepareHermesCronRestoreRecovery).toHaveBeenCalledWith("alpha");
+    expect(mocks.connectSandbox).not.toHaveBeenCalled();
+    expect(mocks.recoverHermesCronRestore).not.toHaveBeenCalled();
   });
 
   it("does not invoke Hermes control for another agent", async () => {
@@ -98,8 +174,12 @@ describe("sandbox recovery with a Hermes cron restore gate", () => {
 
     await recoverSandboxWithHermesCronRestore("alpha");
 
-    expect(mocks.connectSandbox).toHaveBeenCalledWith("alpha", { probeOnly: true });
+    expect(mocks.connectSandbox).toHaveBeenCalledWith("alpha", {
+      probeOnly: true,
+      requireLaunchReadinessPublication: false,
+    });
     expect(mocks.prepareHermesCronRestoreRecovery).not.toHaveBeenCalled();
+    expect(mocks.waitForGatedHermesGatewayRecovery).not.toHaveBeenCalled();
     expect(mocks.recoverHermesCronRestore).not.toHaveBeenCalled();
   });
 

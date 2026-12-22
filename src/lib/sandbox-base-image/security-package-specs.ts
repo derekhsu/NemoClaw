@@ -5,12 +5,9 @@ const CURRENT_PYTHON_HTMLPARSER_FIX_PACKAGE =
   "nemoclaw-python3.13-htmlparser-fix=3.13.5-2+deb13u5+nemoclaw1";
 const PINNED_HERMES_BASE_PYTHON_HTMLPARSER_FIX_PACKAGE =
   "nemoclaw-python3.13-htmlparser-fix=3.13.5-2+deb13u4+nemoclaw1";
-// The digest-pinned Hermes sandbox base predates these Debian updates.
+// The digest-pinned Hermes sandbox base predates this Debian update.
 const PINNED_HERMES_BASE_SECURITY_PACKAGE_OVERRIDES: ReadonlyMap<string, string> = new Map([
   [CURRENT_PYTHON_HTMLPARSER_FIX_PACKAGE, PINNED_HERMES_BASE_PYTHON_HTMLPARSER_FIX_PACKAGE],
-  ["libc6=2.41-12+deb13u6", "libc6=2.41-12+deb13u4"],
-  ["libc-bin=2.41-12+deb13u6", "libc-bin=2.41-12+deb13u4"],
-  ["libssl3t64=3.5.10-1~deb13u1", "libssl3t64=3.5.7-1~deb13u3"],
 ]);
 const SHARED_LIBEXPAT_PACKAGE = "libexpat1=2.8.3-1";
 // The OpenClaw (#19) and Hermes 0.1.x base images install the Debian security

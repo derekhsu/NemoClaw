@@ -51,7 +51,7 @@ const PUBLIC_DISPLAY_LAYOUT: Record<string, readonly PublicDisplayLayout[]> = {
     {
       group: "Credentials",
       order: 39,
-      description: "Remove a stored credential so onboard re-prompts",
+      description: "Remove a provider credential from the OpenShell gateway",
       flags: "<PROVIDER> [--yes|-y]",
     },
   ],
@@ -62,11 +62,11 @@ const PUBLIC_DISPLAY_LAYOUT: Record<string, readonly PublicDisplayLayout[]> = {
       flags: "[--quick] [--output FILE|-o FILE] [--sandbox NAME]",
     },
   ],
-  deploy: [
+  doctor: [
     {
-      group: "Compatibility Commands",
-      order: 31,
-      deprecated: true,
+      group: "Troubleshooting",
+      order: 36,
+      flags: "[--json|--text]",
     },
   ],
   gc: [
@@ -214,7 +214,7 @@ const PUBLIC_DISPLAY_LAYOUT: Record<string, readonly PublicDisplayLayout[]> = {
       order: 25,
       usage: "nemoclaw <name> channels status",
       description: "Messaging channel status",
-      flags: "[--channel <channel>] [--json]",
+      flags: "[--channel <channel>] [--wait] [--timeout <seconds>] [--json]",
     },
   ],
   ...SANDBOX_MCP_DISPLAY_LAYOUT,
@@ -253,6 +253,8 @@ const PUBLIC_DISPLAY_LAYOUT: Record<string, readonly PublicDisplayLayout[]> = {
     {
       group: "Sandbox Management",
       order: 3.2,
+      description:
+        "Print the dashboard URL (not supported for the experimental Hermes portable profile)",
       flags: "[--quiet|-q]",
     },
   ],
@@ -261,7 +263,7 @@ const PUBLIC_DISPLAY_LAYOUT: Record<string, readonly PublicDisplayLayout[]> = {
       group: "Sandbox Management",
       order: 15,
       description: "Stop NIM + delete sandbox",
-      flags: "[--yes|-y|--force] [--cleanup-gateway|--no-cleanup-gateway]",
+      flags: "[--yes|-y|--force] [--cleanup-gateway|--no-cleanup-gateway] [--keep-vllm]",
     },
   ],
   "sandbox:download": [
@@ -404,7 +406,7 @@ const PUBLIC_DISPLAY_LAYOUT: Record<string, readonly PublicDisplayLayout[]> = {
       group: "Policy Presets",
       order: 21,
       usage: "nemoclaw <name> policy exclude <key>",
-      description: "Exclude a baseline policy entry (persisted, replayed on rebuild)",
+      description: "Remove a baseline entry from the current OpenShell policy",
       flags: "(--force, --yes, -y, --dry-run)",
     },
   ],
@@ -466,28 +468,6 @@ const PUBLIC_DISPLAY_LAYOUT: Record<string, readonly PublicDisplayLayout[]> = {
       flags: "[local-mount-point]",
     },
   ],
-  "sandbox:shields:down": [
-    {
-      group: "Sandbox Management",
-      order: 25,
-      flags: "[--timeout 5m] [--reason <text>] [--policy permissive]",
-      hidden: true,
-    },
-  ],
-  "sandbox:shields:status": [
-    {
-      group: "Sandbox Management",
-      order: 27,
-      hidden: true,
-    },
-  ],
-  "sandbox:shields:up": [
-    {
-      group: "Sandbox Management",
-      order: 26,
-      hidden: true,
-    },
-  ],
   "sandbox:skill:install": [
     {
       group: "Skills",
@@ -502,24 +482,10 @@ const PUBLIC_DISPLAY_LAYOUT: Record<string, readonly PublicDisplayLayout[]> = {
       flags: "<skill>",
     },
   ],
-  "sandbox:snapshot:create": [
+  "sandbox:skill:list": [
     {
-      group: "Sandbox Management",
-      order: 7,
-      flags: "[--name <name>]",
-    },
-  ],
-  "sandbox:snapshot:list": [
-    {
-      group: "Sandbox Management",
-      order: 8,
-    },
-  ],
-  "sandbox:snapshot:restore": [
-    {
-      group: "Sandbox Management",
-      order: 9,
-      flags: "[selector] [--to <dst>] [--force] [--yes|-y]",
+      group: "Skills",
+      order: 16.2,
     },
   ],
   "sandbox:status": [

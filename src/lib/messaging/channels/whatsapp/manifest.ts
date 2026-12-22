@@ -19,6 +19,23 @@ export const whatsappManifest = {
   },
   inputs: [
     {
+      id: "mode",
+      kind: "config",
+      required: false,
+      envKey: "WHATSAPP_MODE",
+      statePath: "whatsappConfig.mode",
+      validValues: ["self-chat", "bot"],
+      // Hermes adapter default. `self-chat` replies only to messages the paired
+      // account sends to itself and reads no allowlist, so a paired sandbox works
+      // with nothing else set. `bot` serves other senders.
+      defaultValue: "self-chat",
+      prompt: {
+        label: "WhatsApp reply mode",
+        help: "self-chat replies only to messages the paired account sends to itself. bot replies to other senders and stops replying to that self-chat: an unknown sender receives a pairing code you approve with `hermes pairing approve whatsapp <code>`, unless you set WHATSAPP_ALLOWED_IDS to a fixed sender list before this command.",
+        emptyValueMessage: "the sandbox replies only in your own self-chat",
+      },
+    },
+    {
       id: "allowedIds",
       kind: "config",
       required: false,
@@ -27,6 +44,16 @@ export const whatsappManifest = {
     },
   ],
   credentials: [],
+  // Channel removal owns these cleanup paths. Rebuild persistence captures the
+  // complete native home and intentionally has no per-agent path inventory.
+  state: {
+    openclaw: ["whatsapp"],
+    hermes: [
+      "platforms/whatsapp",
+      "profiles/dashboard-home/platforms/whatsapp/session",
+      "dashboard-home/platforms/whatsapp/session",
+    ],
+  },
   policyPresets: ["whatsapp"],
   render: [
     {
@@ -68,7 +95,8 @@ export const whatsappManifest = {
       target: "~/.hermes/.env",
       lines: [
         "WHATSAPP_ENABLED=true",
-        "WHATSAPP_MODE=bot",
+        "WHATSAPP_MODE={{whatsappConfig.mode}}",
+        "WHATSAPP_DM_POLICY={{whatsappConfig.dmPolicy}}",
         "WHATSAPP_ALLOWED_USERS={{allowedIds.whatsapp.csv}}",
       ],
     },
@@ -111,16 +139,41 @@ export const whatsappManifest = {
       spec: "npm:@openclaw/whatsapp@{{openclaw.version}}",
       pin: true,
       integrityByVersion: {
+        "2026.10.5":
+          "sha512-3Dbv0p60yuz6tzuZNUMHzIYjhGL816BfOPBfz2YIpszQ7kx2j1uZfgpa0xTaxH4Spbg0AFakIp0kIcWOU1ODEQ==",
         "2026.9.2":
           "sha512-vOWQIk7FpLHrhMmO+FaLi+pnFB82hiWNJJFJONkBuofERh2SMEz7EMut/vECFFEjFnmOZSVlYfRlxhbNkd/R6g==",
+        "2026.9.5":
+          "sha512-V7o/ckrk0N0iN4fKk5jMBs4nqe4Ftc4/drJWY374fREY8gEMzmdvXMB2pfM2VrmptJfoPMMhI78C+1+mGUtwJw==",
+        "2026.9.1":
+          "sha512-llIcoMa6FM4SgYn7GG1FQIeTTA5JDdcHW5D7PT+3aGYT3/E2eLFutKwDvD/w7G0hvDwSftzZgLi3iA8dzK7a3A==",
       },
       tarballUrlByVersion: {
+        "2026.10.5": "https://registry.npmjs.org/@openclaw/whatsapp/-/whatsapp-2026.10.5.tgz",
         "2026.9.2": "https://registry.npmjs.org/@openclaw/whatsapp/-/whatsapp-2026.9.2.tgz",
+        "2026.9.5": "https://registry.npmjs.org/@openclaw/whatsapp/-/whatsapp-2026.9.5.tgz",
+        "2026.9.1": "https://registry.npmjs.org/@openclaw/whatsapp/-/whatsapp-2026.9.1.tgz",
       },
       required: true,
     },
   ],
   hooks: [
+    {
+      // Only Hermes reads a reply mode: NemoClaw renders `WHATSAPP_MODE` and
+      // `WHATSAPP_DM_POLICY` into the Hermes env, and the OpenClaw fragment
+      // carries no sender policy, so prompting an OpenClaw operator would
+      // collect an answer nothing consumes.
+      id: "whatsapp-config-prompt",
+      phase: "enroll",
+      handler: "common.configPrompt",
+      agents: ["hermes"],
+      outputs: [
+        {
+          id: "mode",
+          kind: "config",
+        },
+      ],
+    },
     {
       id: "whatsapp-status-health",
       phase: "status",

@@ -176,12 +176,31 @@ describe("sandbox base-image source identity", () => {
       "scripts/lib/sandbox-rlimits.sh",
       "agents/openclaw/mcporter-runtime/package.json",
       "agents/openclaw/mcporter-runtime/package-lock.json",
-      "scripts/security/build-perl-security-packages.sh",
+      "scripts/security/",
+      "src/lib/sandbox-base-image/security-package-specs.ts",
+      "scripts/lib/openclaw-backup/",
       "scripts/lib/openclaw-npm-remediation.mts",
+      "scripts/lib/patch-openclaw-dependency-overrides.mts",
+      "scripts/lib/patch-openclaw-backup-archive.mts",
+      "scripts/lib/managed-archive.mts",
+      "scripts/lib/patch-npm-archive-ingress.mts",
+      "scripts/lib/managed-tar8.mts",
+      "scripts/lib/npm-tar8-migration.mts",
+      "scripts/lib/openclaw-tar8-backup-reader.mts",
+      "scripts/lib/openclaw-tar8-bootstrap.mts",
+      "scripts/lib/openclaw-tar8-library.mts",
+      "scripts/lib/openclaw-tar8-migration.mts",
+      "scripts/lib/openclaw-tar8-worker-reader.mts",
+      "scripts/lib/managed-worker-archive.mts",
+      "scripts/lib/managed-backup-archive.mts",
+      "scripts/lib/patch-openclaw-archive-ingress.mts",
+      "scripts/lib/validate-managed-archive.py",
       "scripts/lib/reviewed-npm-archive.mts",
+      "scripts/lib/bundled-npm-package.mts",
       "scripts/patch-bundled-npm-brace-expansion.mts",
       "scripts/lib/patch-bundled-npm-ip-address.mts",
       "scripts/lib/patch-bundled-npm-undici.mts",
+      "scripts/lib/remediate-openclaw-runtime-dependencies.mts",
       "scripts/patch-bundled-npm-tar.mts",
       "scripts/upgrade-bundled-npm.mts",
       agentDockerfile,
@@ -373,6 +392,21 @@ describe("sandbox base-image source identity", () => {
     writeFixture(root, "scripts/security/build-perl-security-packages.sh", "#!/bin/sh\nexit 0\n");
     git(root, ["add", "scripts/security/build-perl-security-packages.sh"]);
     git(root, ["commit", "-m", "change Perl package builder"]);
+
+    expect(baseImageInputsDirty(root, gitEnv)).toBe(false);
+    expect(baseImageInputsChangedSinceMain(root, gitEnv)).toBe(true);
+  });
+
+  it("detects committed Perl test patch changes relative to origin/main (#9028)", () => {
+    const root = createGitFixture();
+    git(root, ["switch", "-c", "feature"]);
+    writeFixture(
+      root,
+      "scripts/security/patches/perl-5.44.0-net-ping-capability-tests.patch",
+      "changed test patch\n",
+    );
+    git(root, ["add", "scripts/security/patches/perl-5.44.0-net-ping-capability-tests.patch"]);
+    git(root, ["commit", "-m", "change Perl test patch"]);
 
     expect(baseImageInputsDirty(root, gitEnv)).toBe(false);
     expect(baseImageInputsChangedSinceMain(root, gitEnv)).toBe(true);

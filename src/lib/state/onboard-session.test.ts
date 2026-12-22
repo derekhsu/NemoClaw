@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -9,6 +8,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { makeMessagingPlan } from "../../../test/helpers/messaging-plan-fixtures";
+import { decisionSelected } from "./onboard-checkpoint-decision";
 
 const require = createRequire(import.meta.url);
 const distPath = require.resolve("./onboard-session");
@@ -57,14 +57,6 @@ function requireDebugSummary(
     throw new Error("Expected debug session summary to be present");
   }
   return summary;
-}
-
-function normalizeLegacySession(
-  legacy: unknown,
-): ReturnType<OnboardSessionModule["normalizeSession"]> {
-  return session.normalizeSession(
-    legacy as Parameters<OnboardSessionModule["normalizeSession"]>[0],
-  );
 }
 
 beforeEach(() => {
@@ -124,24 +116,36 @@ describe("onboard session", () => {
     expect(dirStat.mode & 0o777).toBe(0o700);
   });
 
-  it.each([
-    true,
-    false,
-  ])("persists explicit observability intent when enabled=$enabled", (observabilityEnabled) => {
-    session.saveSession(
-      session.createSession({
-        observabilityEnabled,
-        observabilityRequestedExplicitly: true,
-      }),
+  it("refuses malformed persisted APF compatibility selection without replacing it (#9833)", () => {
+    session.saveSession(session.createSession({ apfInterceptorRequested: true }));
+    const malformed = JSON.parse(fs.readFileSync(session.SESSION_FILE, "utf8"));
+    malformed.apfInterceptorRequested = "true";
+    fs.writeFileSync(session.SESSION_FILE, JSON.stringify(malformed), { mode: 0o600 });
+    const refusal = /saved APF selection is invalid/u;
+    expect(() => session.loadSession()).toThrow(refusal);
+    expect(fs.readFileSync(session.SESSION_FILE, "utf8")).toContain(
+      '"apfInterceptorRequested":"true"',
     );
-    const loaded = requireLoadedSession(session.loadSession());
-    const summary = requireDebugSummary(session.summarizeForDebug());
-
-    expect(loaded.observabilityEnabled).toBe(observabilityEnabled);
-    expect(loaded.observabilityRequestedExplicitly).toBe(true);
-    expect(summary.observabilityEnabled).toBe(observabilityEnabled);
-    expect(summary.observabilityRequestedExplicitly).toBe(true);
   });
+
+  it.each([true, false])(
+    "persists explicit observability intent when enabled=$enabled",
+    (observabilityEnabled) => {
+      session.saveSession(
+        session.createSession({
+          observabilityEnabled,
+          observabilityRequestedExplicitly: true,
+        }),
+      );
+      const loaded = requireLoadedSession(session.loadSession());
+      const summary = requireDebugSummary(session.summarizeForDebug());
+
+      expect(loaded.observabilityEnabled).toBe(observabilityEnabled);
+      expect(loaded.observabilityRequestedExplicitly).toBe(true);
+      expect(summary.observabilityEnabled).toBe(observabilityEnabled);
+      expect(summary.observabilityRequestedExplicitly).toBe(true);
+    },
+  );
 
   it("defaults legacy observability intent and provenance off", () => {
     const legacy = session.createSession() as unknown as Record<string, unknown>;
@@ -252,6 +256,63 @@ describe("onboard session", () => {
     expect(loaded.machine).toMatchObject({ state: "init", revision: 0 });
   });
 
+  it("clears provider selection authority when a review is rejected", () => {
+    session.saveSession(
+      session.createSession({
+        provider: "ollama-local",
+        model: "qwen3.5:9b",
+        endpointUrl: "http://127.0.0.1:11435/v1",
+        credentialEnv: "NEMOCLAW_OLLAMA_PROXY_TOKEN",
+        preferredInferenceApi: "openai-completions",
+        sandboxName: "rejected-review",
+        sandboxPromptProgress: {
+          sandboxName: true,
+          webSearch: false,
+          messaging: false,
+          resourceProfile: false,
+        },
+      }),
+    );
+    session.markStepStarted("provider_selection");
+    session.updateSession((current) => {
+      current.checkpoint = {
+        schemaVersion: 4,
+        profile: { kind: "selected", value: "default" },
+        runtimeAuthority: { kind: "unset" },
+        sessionId: current.sessionId,
+        machineState: "init",
+        updatedAt: new Date().toISOString(),
+        sandboxIdentity: decisionSelected({ name: "rejected-review", agent: "openclaw" }),
+        webSearch: { kind: "unset" },
+        messaging: { kind: "unset" },
+        resourceProfile: { kind: "unset" },
+        gatewayAuthority: { kind: "unset" },
+        effectGroups: {},
+        bindings: { credentialEnvs: [], registeredProviders: [] },
+        sandboxRecreate: null,
+      };
+      return current;
+    });
+
+    const rejected = session.markStepRejected("provider_selection");
+
+    expect(rejected).toMatchObject({
+      provider: null,
+      model: null,
+      endpointUrl: null,
+      credentialEnv: null,
+      preferredInferenceApi: null,
+      sandboxName: null,
+      sandboxPromptProgress: { sandboxName: false },
+      lastStepStarted: null,
+      resumable: false,
+      status: "failed",
+      failure: null,
+      steps: { provider_selection: { status: "skipped" } },
+      checkpoint: { sandboxIdentity: { kind: "unset" } },
+    });
+  });
+
   it("can record step boundaries without mutating the machine snapshot", () => {
     const emitted: OnboardMachineEvent[] = [];
     machineEvents.addOnboardMachineEventListener((event) => emitted.push(event));
@@ -295,83 +356,6 @@ describe("onboard session", () => {
     loaded = requireLoadedSession(session.loadSession());
     expect(loaded.machine).toMatchObject({ state: "init", revision: 0 });
     expect(requireDebugSummary(session.summarizeForDebug()).machine).toEqual(loaded.machine);
-  });
-
-  it("normalizes old sessions without machine snapshots", () => {
-    type LegacySession = Omit<ReturnType<OnboardSessionModule["createSession"]>, "machine"> & {
-      machine?: unknown;
-    };
-    const legacy = session.createSession({
-      sessionId: "legacy-session",
-      startedAt: "2026-01-01T00:00:00.000Z",
-      updatedAt: "2026-01-01T00:05:00.000Z",
-    }) as unknown as LegacySession;
-    delete legacy.machine;
-    legacy.steps.gateway.status = "in_progress";
-    legacy.steps.gateway.startedAt = "2026-01-01T00:02:00.000Z";
-    legacy.lastStepStarted = "gateway";
-
-    let normalized = requireLoadedSession(normalizeLegacySession(legacy));
-    expect(normalized.machine).toEqual({
-      version: 1,
-      state: "gateway",
-      stateEnteredAt: "2026-01-01T00:02:00.000Z",
-      revision: 0,
-    });
-
-    legacy.steps.gateway.status = "complete";
-    legacy.steps.gateway.completedAt = "2026-01-01T00:03:00.000Z";
-    legacy.lastCompletedStep = "gateway";
-    normalized = requireLoadedSession(normalizeLegacySession(legacy));
-    expect(normalized.machine).toEqual({
-      version: 1,
-      state: "provider_selection",
-      stateEnteredAt: "2026-01-01T00:03:00.000Z",
-      revision: 0,
-    });
-
-    legacy.status = "failed";
-    legacy.failure = {
-      step: "gateway",
-      message: "boom",
-      recordedAt: "2026-01-01T00:04:00.000Z",
-    };
-    normalized = requireLoadedSession(normalizeLegacySession(legacy));
-    expect(normalized.machine).toEqual({
-      version: 1,
-      state: "failed",
-      stateEnteredAt: "2026-01-01T00:04:00.000Z",
-      revision: 0,
-    });
-
-    legacy.status = "complete";
-    normalized = requireLoadedSession(normalizeLegacySession(legacy));
-    expect(normalized.machine.state).toBe("complete");
-  });
-
-  it("normalizes invalid machine snapshots from old sessions", () => {
-    type LegacySession = Omit<ReturnType<OnboardSessionModule["createSession"]>, "machine"> & {
-      machine?: unknown;
-    };
-    const legacy = session.createSession({
-      lastCompletedStep: "policies",
-    }) as unknown as LegacySession;
-    legacy.steps.policies.status = "complete";
-    legacy.steps.policies.completedAt = "2026-01-01T00:08:00.000Z";
-    legacy.machine = {
-      version: 1,
-      state: "not-a-state",
-      stateEnteredAt: "2026-01-01T00:09:00.000Z",
-      revision: -1,
-    };
-
-    const normalized = requireLoadedSession(normalizeLegacySession(legacy));
-    expect(normalized.machine).toEqual({
-      version: 1,
-      state: "finalizing",
-      stateEnteredAt: "2026-01-01T00:08:00.000Z",
-      revision: 0,
-    });
   });
 
   it("does not emit machine events for direct step mutations", () => {
@@ -445,7 +429,6 @@ describe("onboard session", () => {
       preferredInferenceApi: "openai-completions",
       compatibleEndpointReasoning: "true",
       nimContainer: "nim-123",
-      policyPresets: ["pypi", "npm"],
       apiKey: "nvapi-secret",
       metadata: {
         gatewayName: "nemoclaw",
@@ -463,7 +446,6 @@ describe("onboard session", () => {
     expect(loaded.preferredInferenceApi).toBe("openai-completions");
     expect(loaded.compatibleEndpointReasoning).toBe("true");
     expect(loaded.nimContainer).toBe("nim-123");
-    expect(loaded.policyPresets).toEqual(["pypi", "npm"]);
     expect(requireDebugSummary(session.summarizeForDebug()).compatibleEndpointReasoning).toBe(
       "true",
     );
@@ -533,31 +515,18 @@ describe("onboard session", () => {
   // Session secret boundary from #6225. Endpoint query coverage for #6224
   // lives in onboard-session-redaction.test.ts.
 
-  it("round-trips writer-shaped legacy migration hashes and drops non-string entries (#6225)", () => {
-    // Digest shape mirrors legacyValueHash() in src/lib/onboard.ts, the only
-    // production writer of this map. This test covers session filtering and
-    // persistence; the writer owns converting credential values to digests.
-    const legacyValue = "nvapi-sentinel6225-legacy-value-do-not-persist";
-    const digest = createHash("sha256").update(legacyValue).digest("hex");
-    session.saveSession(session.createSession());
-    expect(
-      JSON.parse(fs.readFileSync(session.SESSION_FILE, "utf8")).migratedLegacyValueHashes,
-    ).toBeNull();
+  it("drops legacy migration hashes when a session is resumed (#12859)", () => {
+    const stale = {
+      ...session.createSession(),
+      migratedLegacyValueHashes: { NVIDIA_API_KEY: "a".repeat(64) },
+    };
+    const resumed = requireLoadedSession(session.normalizeSession(stale));
+    expect(resumed).not.toHaveProperty("migratedLegacyValueHashes");
 
-    session.markStepComplete("provider_selection", {
-      migratedLegacyValueHashes: {
-        NVIDIA_API_KEY: digest,
-        BROKEN_NUMERIC: 123,
-        BROKEN_NULL: null,
-      } as unknown as Record<string, string>,
-    });
-
-    const raw = fs.readFileSync(session.SESSION_FILE, "utf8");
-    expect(raw).toContain(digest);
-    expect(raw).not.toContain("BROKEN_NUMERIC");
-    const loaded = requireLoadedSession(session.loadSession());
-    expect(loaded.migratedLegacyValueHashes).toEqual({ NVIDIA_API_KEY: digest });
-    expect(loaded.migratedLegacyValueHashes?.NVIDIA_API_KEY).toMatch(/^[0-9a-f]{64}$/);
+    session.saveSession(resumed);
+    expect(JSON.parse(fs.readFileSync(session.SESSION_FILE, "utf8"))).not.toHaveProperty(
+      "migratedLegacyValueHashes",
+    );
   });
 
   it("serializes missing and explicit-null credentialEnv identically (#6228)", () => {
@@ -767,7 +736,7 @@ describe("onboard session", () => {
     session.saveSession(created);
 
     const raw = JSON.parse(fs.readFileSync(session.SESSION_FILE, "utf-8"));
-    expect(raw.messagingPlan.networkPolicy).toEqual({ presets: [], entries: [] });
+    expect(raw.messagingPlan.networkPolicy).toBeUndefined();
     expect(raw.messagingPlan.agentRender).toBeUndefined();
     expect(raw.messagingPlan.buildSteps).toBeUndefined();
     expect(raw.messagingPlan.runtimeSetup).toBeUndefined();
@@ -992,6 +961,80 @@ describe("onboard session", () => {
     expect("token" in loaded.metadata).toBe(false);
   });
 
+  it("round-trips secret-free read-only host mount metadata", () => {
+    const hostMounts = [
+      { source: "/srv/project", target: "/sandbox/project", readOnly: true as const },
+    ];
+    session.saveSession(
+      session.createSession({
+        metadata: { gatewayName: "nemoclaw", fromDockerfile: null, hostMounts },
+      }),
+    );
+
+    const loaded = requireLoadedSession(session.loadSession());
+    expect(loaded.metadata.hostMounts).toEqual(hostMounts);
+    expect(loaded.metadata.hostMounts).not.toBe(hostMounts);
+  });
+
+  it("keeps only the selected GPU mode and device in persisted GPU intent", () => {
+    session.saveSession(session.createSession());
+    const persisted = JSON.parse(fs.readFileSync(session.SESSION_FILE, "utf8"));
+    persisted.sandboxGpuSelection = { mode: "auto", device: null, token: "do-not-retain" };
+    fs.writeFileSync(session.SESSION_FILE, JSON.stringify(persisted));
+
+    const loaded = requireLoadedSession(session.loadSession());
+    expect(loaded.sandboxGpuSelection).toEqual({ mode: "auto", device: null });
+    session.saveSession(loaded);
+    expect(fs.readFileSync(session.SESSION_FILE, "utf8")).not.toContain("do-not-retain");
+  });
+
+  it("preserves a fail-closed marker for malformed host mount metadata", () => {
+    const malformed = session.createSession();
+    fs.mkdirSync(path.dirname(session.SESSION_FILE), { recursive: true });
+    fs.writeFileSync(
+      session.SESSION_FILE,
+      JSON.stringify({
+        ...malformed,
+        metadata: {
+          ...malformed.metadata,
+          hostMounts: [
+            { source: "/srv/project", target: "/sandbox/project", readOnly: true },
+            { source: "/srv/private", target: "/sandbox/private", readOnly: false },
+          ],
+        },
+      }),
+    );
+
+    const loaded = requireLoadedSession(session.loadSession());
+    expect(session.hasInvalidSessionHostMounts(loaded)).toBe(true);
+    expect(loaded.metadata.hostMounts).toBeUndefined();
+  });
+
+  it("preserves a fail-closed marker for terminal-control host mount metadata", () => {
+    const malformed = session.createSession();
+    fs.mkdirSync(path.dirname(session.SESSION_FILE), { recursive: true });
+    fs.writeFileSync(
+      session.SESSION_FILE,
+      JSON.stringify({
+        ...malformed,
+        metadata: {
+          ...malformed.metadata,
+          hostMounts: [
+            {
+              source: "/srv/project",
+              target: "/sandbox/project\u2028forged",
+              readOnly: true,
+            },
+          ],
+        },
+      }),
+    );
+
+    const loaded = requireLoadedSession(session.loadSession());
+    expect(session.hasInvalidSessionHostMounts(loaded)).toBe(true);
+    expect(loaded.metadata.hostMounts).toBeUndefined();
+  });
+
   it("drops non-string gatewayName during normalization", () => {
     fs.mkdirSync(path.dirname(session.SESSION_FILE), { recursive: true });
     fs.writeFileSync(
@@ -1006,6 +1049,31 @@ describe("onboard session", () => {
     fs.mkdirSync(path.dirname(session.SESSION_FILE), { recursive: true });
     fs.writeFileSync(session.SESSION_FILE, "not-json");
     expect(session.loadSession()).toBeNull();
+  });
+
+  it("keeps completed legacy checkpoint sessions readable as status evidence", () => {
+    const completed = session.createSession({ sessionId: "legacy-completed" });
+    completed.status = "complete";
+    completed.resumable = false;
+    completed.machine = {
+      version: 1,
+      state: "complete",
+      stateEnteredAt: completed.updatedAt,
+      revision: 8,
+    };
+    const raw = JSON.parse(JSON.stringify(completed)) as Record<string, unknown>;
+    raw.checkpoint = { schemaVersion: 3, sessionId: completed.sessionId };
+    fs.mkdirSync(path.dirname(session.SESSION_FILE), { recursive: true });
+    fs.writeFileSync(session.SESSION_FILE, JSON.stringify(raw, null, 2), { mode: 0o600 });
+
+    const loaded = requireLoadedSession(session.loadSession());
+    expect(loaded).toMatchObject({
+      sessionId: "legacy-completed",
+      status: "complete",
+      resumable: false,
+      machine: { state: "complete", revision: 8 },
+      checkpoint: null,
+    });
   });
 
   it("acquires and releases the onboard lock", () => {
@@ -1164,31 +1232,25 @@ describe("onboard session", () => {
     }
   });
 
-  it("treats recent malformed lock as transient and does not remove it", () => {
-    fs.mkdirSync(path.dirname(session.LOCK_FILE), { recursive: true });
-    // Write a malformed lock with the current timestamp (< 30 s old).
-    fs.writeFileSync(session.LOCK_FILE, "{not-json", { mode: 0o600 });
+  it.each(["", "{not-json"])(
+    "preserves a fresh incomplete lock and reclaims abandoned debris: %j",
+    (contents) => {
+      fs.mkdirSync(path.dirname(session.LOCK_FILE), { recursive: true });
+      fs.writeFileSync(session.LOCK_FILE, contents, { mode: 0o600 });
+      expect(session.acquireOnboardLock("nemoclaw onboard --resume")).toMatchObject({
+        acquired: false,
+        stale: true,
+      });
+      expect(fs.readFileSync(session.LOCK_FILE, "utf8")).toBe(contents);
 
-    const acquired = session.acquireOnboardLock("nemoclaw onboard --resume");
-    expect(acquired.acquired).toBe(false);
-    expect(acquired.stale).toBe(true);
-    // Recent malformed lock is preserved because another process may be mid-write.
-    expect(fs.existsSync(session.LOCK_FILE)).toBe(true);
-  });
-
-  it("removes a stale malformed lock file older than 30 seconds (#2765)", () => {
-    fs.mkdirSync(path.dirname(session.LOCK_FILE), { recursive: true });
-    fs.writeFileSync(session.LOCK_FILE, "{not-json", { mode: 0o600 });
-    const past = new Date(Date.now() - 60_000);
-    fs.utimesSync(session.LOCK_FILE, past, past);
-
-    const acquired = session.acquireOnboardLock("nemoclaw onboard --resume");
-    expect(acquired.acquired).toBe(true);
-    expect(fs.existsSync(session.LOCK_FILE)).toBe(true);
-    const written = JSON.parse(fs.readFileSync(session.LOCK_FILE, "utf8"));
-    expect(written.pid).toBe(process.pid);
-    session.releaseOnboardLock();
-  });
+      const past = new Date(Date.now() - 60_000);
+      fs.utimesSync(session.LOCK_FILE, past, past);
+      expect(session.acquireOnboardLock("nemoclaw onboard --resume").acquired).toBe(true);
+      expect(JSON.parse(fs.readFileSync(session.LOCK_FILE, "utf8")).pid).toBe(process.pid);
+      session.releaseOnboardLock();
+      expect(fs.existsSync(session.LOCK_FILE)).toBe(false);
+    },
+  );
 
   it("does not remove a fresh lock that replaces stale malformed lock debris during cleanup", () => {
     fs.mkdirSync(path.dirname(session.LOCK_FILE), { recursive: true });
@@ -1229,12 +1291,20 @@ describe("onboard session", () => {
     }
   });
 
-  it("ignores malformed lock files when releasing the onboard lock", () => {
+  it("preserves a foreign lock that uses the local PID when no descriptor is held", () => {
     fs.mkdirSync(path.dirname(session.LOCK_FILE), { recursive: true });
-    fs.writeFileSync(session.LOCK_FILE, "{not-json", { mode: 0o600 });
+    const contents = JSON.stringify({
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+      command: "foreign owner",
+      processGeneration: "foreign-generation",
+      hostIdentity: "foreign-host",
+      pidNamespaceIdentity: "foreign-namespace",
+    });
+    fs.writeFileSync(session.LOCK_FILE, contents, { mode: 0o600 });
 
     session.releaseOnboardLock();
-    expect(fs.existsSync(session.LOCK_FILE)).toBe(true);
+    expect(fs.readFileSync(session.LOCK_FILE, "utf8")).toBe(contents);
   });
 
   it("redacts sensitive values from persisted failure messages", () => {
@@ -1365,14 +1435,6 @@ describe("onboard session", () => {
     const created = session.createSession({ messagingPlan: plan });
     expect(created.messagingPlan).toEqual(plan);
     expect(created.provider).toBeNull();
-  });
-
-  it("filters non-string array entries in createSession overrides", () => {
-    const created = session.createSession({
-      policyPresets: ["pypi", 7, null, "npm"] as unknown as string[],
-    });
-
-    expect(created.policyPresets).toEqual(["pypi", "npm"]);
   });
 
   it("summarizes the session for debug output", () => {

@@ -75,15 +75,16 @@ afterEach(() => {
 });
 
 describe("Deep Agents Code Dockerfile corporate CA validation", () => {
-  it.each([
-    ...DEEP_AGENTS_DOCKERFILES,
-  ])("requires CA:TRUE at the X.509 certificate parser in %s (#8119)", (dockerfile) => {
-    const source = readFileSync(dockerfile, "utf8");
-    const parsedCertificates = source.match(/new X509Certificate\(/g) ?? [];
-    const caChecks = source.match(/new X509Certificate\([^)]*\)\.ca/g) ?? [];
-    expect(parsedCertificates.length).toBeGreaterThan(0);
-    expect(caChecks).toHaveLength(parsedCertificates.length);
-  });
+  it.each([...DEEP_AGENTS_DOCKERFILES])(
+    "requires CA:TRUE at the X.509 certificate parser in %s (#8119)",
+    (dockerfile) => {
+      const source = readFileSync(dockerfile, "utf8");
+      const parsedCertificates = source.match(/new X509Certificate\(/g) ?? [];
+      const caChecks = source.match(/new X509Certificate\([^)]*\)\.ca/g) ?? [];
+      expect(parsedCertificates.length).toBeGreaterThan(0);
+      expect(caChecks).toHaveLength(parsedCertificates.length);
+    },
+  );
 });
 
 describe.skipIf(!canRunDecodeBlock)("Deep Agents Code corporate CA constraint", () => {

@@ -4,6 +4,17 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { TextDecoder } from "node:util";
+import { isLoopbackDashboardUrl } from "../../dashboard/url.ts";
+import {
+  type HermesSwitchyardRoutingIntent,
+  type SwitchyardProviderBindings,
+  validateHermesSwitchyardRoutingIntent,
+  validateSwitchyardProviderBindings,
+} from "../../hermes-switchyard-routing.ts";
+import { listMessagingCredentialEnvAssignments } from "../../messaging/channels/metadata.ts";
+import { upgradeLegacyTeamsOpenClawWebhookRender } from "../../messaging/channels/teams/contract.ts";
+import { authorizeMessagingManagedStartupFields } from "../../messaging/managed-startup-placeholders.ts";
+import { isValidDcodeUpstreamProvider } from "./dcode-upstream-provider.ts";
 
 /**
  * Versioned, bounded schema for managed-image startup intent.
@@ -56,9 +67,24 @@ const NON_SECRET_KEY_METADATA_NAMES = new Set([
   "installCacheEnvKey",
   "providerEnvKey",
   "stateKey",
+  "targetEnvKey",
 ]);
 const MESSAGING_CREDENTIAL_PLACEHOLDER_RE =
-  /^(?:openshell:resolve:env:|[A-Za-z0-9]+-OPENSHELL-RESOLVE-ENV-)(?:v[0-9]+_)?[A-Z][A-Z0-9_]*$/u;
+  /^(?:openshell:resolve:env:|[A-Za-z0-9]+-OPENSHELL-RESOLVE-ENV-)(?:(?:v[0-9]{1,20}|s[a-f0-9]{64})_)?[A-Z][A-Z0-9_]*$/u;
+const MESSAGING_CREDENTIAL_ENV_ALIASES = new Set(
+  listMessagingCredentialEnvAssignments()
+    .filter(({ sourceEnvKey, targetEnvKey }) => sourceEnvKey !== targetEnvKey)
+    .map(({ agent, sourceEnvKey, targetEnvKey }) => `${agent}\0${sourceEnvKey}\0${targetEnvKey}`),
+);
+const MESSAGING_CREDENTIAL_RUNTIME_ENV_ALIASES = new Set(
+  listMessagingCredentialEnvAssignments()
+    .filter(({ sourceEnvKey, targetEnvKey }) => sourceEnvKey !== targetEnvKey)
+    .map(
+      ({ agent, channelId, sourceEnvKey, targetEnvKey }) =>
+        `${agent}\0${channelId}\0${sourceEnvKey}\0${targetEnvKey}`,
+    ),
+);
+const JSON_ARRAY_INDEX_SEGMENT_RE = /^\[(?:0|[1-9][0-9]*)\]$/u;
 const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /nvapi-[A-Za-z0-9_-]{10,}/u,
   /nvcf-[A-Za-z0-9_-]{10,}/u,
@@ -93,6 +119,7 @@ export type ManagedStartupReasoningEffort = (typeof MANAGED_STARTUP_REASONING_EF
 export const MANAGED_STARTUP_DCODE_AUTO_APPROVAL_MODES = ["disabled", "thread-opt-in"] as const;
 export type ManagedStartupDcodeAutoApprovalMode =
   (typeof MANAGED_STARTUP_DCODE_AUTO_APPROVAL_MODES)[number];
+
 export const MANAGED_STARTUP_HERMES_TOOL_GATEWAYS = [
   "nous-web",
   "nous-image",
@@ -103,8 +130,12 @@ export const MANAGED_STARTUP_HERMES_TOOL_GATEWAYS = [
 export type ManagedStartupHermesToolGateway = (typeof MANAGED_STARTUP_HERMES_TOOL_GATEWAYS)[number];
 export type ManagedStartupInputModality = "text" | "image";
 export type ManagedStartupWebSearchProvider = "brave" | "tavily";
-
-export const MANAGED_STARTUP_AGENTS = ["openclaw", "hermes", "langchain-deepagents-code"] as const;
+export const MANAGED_STARTUP_AGENTS = [
+  "openclaw",
+  "hermes",
+  "langchain-deepagents-code",
+  "pi",
+] as const;
 
 export type ManagedStartupAgent = (typeof MANAGED_STARTUP_AGENTS)[number];
 export const MANAGED_STARTUP_MESSAGING_AGENTS = ["openclaw", "hermes"] as const;
@@ -166,8 +197,10 @@ export interface ManagedStartupOpenClawDashboard {
 export interface ManagedStartupHermesDashboardDisabled {
   readonly agent: "hermes";
   readonly mode: "disabled";
-  /** CHAT_UI_URL remains a stock image input even when host forwarding is off. */
+  /** Loopback URL retained for the OpenShell forwarding contract. */
   readonly url: string;
+  /** Browser-facing URL supplied to Hermes. Absent only in profiles created before this field. */
+  readonly browserUrl?: string;
   readonly publicPort: null;
   readonly internalPort: null;
   readonly tuiEnabled: false;
@@ -176,7 +209,10 @@ export interface ManagedStartupHermesDashboardDisabled {
 export interface ManagedStartupHermesDashboardForwarded {
   readonly agent: "hermes";
   readonly mode: "loopback-forwarded";
+  /** Loopback URL retained for the OpenShell forwarding contract. */
   readonly url: string;
+  /** Browser-facing URL supplied to Hermes. Absent only in profiles created before this field. */
+  readonly browserUrl?: string;
   readonly publicPort: number;
   readonly internalPort: number;
   readonly tuiEnabled: boolean;
@@ -191,10 +227,16 @@ export interface ManagedStartupDcodeDashboard {
   readonly mode: "disabled";
 }
 
+export interface ManagedStartupPiDashboard {
+  readonly agent: "pi";
+  readonly mode: "disabled";
+}
+
 export type ManagedStartupDashboard =
   | ManagedStartupOpenClawDashboard
   | ManagedStartupHermesDashboard
-  | ManagedStartupDcodeDashboard;
+  | ManagedStartupDcodeDashboard
+  | ManagedStartupPiDashboard;
 
 export interface ManagedStartupWebSearch {
   readonly enabled: boolean;
@@ -268,6 +310,9 @@ export interface ManagedStartupOpenClawConfig {
 export interface ManagedStartupHermesConfig {
   readonly agent: "hermes";
   readonly webSearch: ManagedStartupWebSearch;
+  /** Absent only on canonical profiles created before Switchyard integration. */
+  readonly switchyardRouting?: HermesSwitchyardRoutingIntent | null;
+  readonly switchyardBindings?: SwitchyardProviderBindings | null;
 }
 
 export interface ManagedStartupDcodeConfig {
@@ -276,16 +321,21 @@ export interface ManagedStartupDcodeConfig {
   readonly observabilityEnabled: boolean;
 }
 
+export interface ManagedStartupPiConfig {
+  readonly agent: "pi";
+}
+
 export type ManagedStartupAgentConfig =
   | ManagedStartupOpenClawConfig
   | ManagedStartupHermesConfig
-  | ManagedStartupDcodeConfig;
+  | ManagedStartupDcodeConfig
+  | ManagedStartupPiConfig;
 
 export interface ManagedStartupProfile {
   readonly schemaVersion: typeof MANAGED_STARTUP_PROFILE_SCHEMA_VERSION;
   readonly agent: ManagedStartupAgent;
   readonly agentConfig: ManagedStartupAgentConfig;
-  readonly inference: ManagedStartupInference;
+  readonly inference: ManagedStartupInference | null;
   readonly proxy: ManagedStartupProxy;
   readonly dashboard: ManagedStartupDashboard;
   readonly tools: ManagedStartupTools;
@@ -398,6 +448,25 @@ const PROFILE_CAPABILITIES = {
     observability: "dcode-marker",
     supportsMinimalBootstrap: false,
   },
+  pi: {
+    inferenceApis: ["openai-completions"],
+    dashboardModes: ["disabled"],
+    inputModalities: [],
+    webSearchProviders: [],
+    toolGateways: [],
+    tuningFields: ["contextWindow", "maxTokens", "reasoning"],
+    supportsMessaging: false,
+    supportsInferenceCompatibility: false,
+    supportsUpstreamEndpoint: false,
+    supportsHostProxyIntent: true,
+    supportsPrimaryModelRef: false,
+    supportsAgentTimeout: false,
+    supportsHeartbeat: false,
+    supportsExtraAgents: false,
+    supportsDeviceAuth: false,
+    observability: "none",
+    supportsMinimalBootstrap: false,
+  },
 } satisfies Record<ManagedStartupAgent, ManagedStartupAgentCapabilities>;
 
 for (const agent of MANAGED_STARTUP_AGENTS) {
@@ -499,10 +568,20 @@ export const MANAGED_STARTUP_PROFILE_AFFORDANCE_INVENTORY = {
       "derived",
     ),
     affordance("NEMOCLAW_HERMES_TOOL_GATEWAY_PRESETS_B64", "tools.enabledGateways"),
+    affordance(
+      "NEMOCLAW_HERMES_SWITCHYARD_ROUTING_B64",
+      "agentConfig.switchyardRouting",
+      "runtime-env",
+    ),
+    affordance(
+      "NEMOCLAW_HERMES_SWITCHYARD_BINDINGS_B64",
+      "agentConfig.switchyardBindings",
+      "runtime-env",
+    ),
     affordance("NEMOCLAW_WEB_SEARCH_ENABLED", "agentConfig.webSearch.enabled"),
     affordance("NEMOCLAW_WEB_SEARCH_PROVIDER", "agentConfig.webSearch.provider"),
     affordance("NEMOCLAW_MESSAGING_PLAN_B64", "messaging.plan"),
-    affordance("CHAT_UI_URL", "dashboard.url"),
+    affordance("CHAT_UI_URL", "dashboard.browserUrl"),
     affordance("NEMOCLAW_DASHBOARD_PORT", "dashboard.publicPort", "runtime-env"),
     affordance("NEMOCLAW_HERMES_DASHBOARD", "dashboard.mode", "runtime-env"),
     affordance("NEMOCLAW_HERMES_DASHBOARD_PORT", "dashboard.publicPort", "runtime-env"),
@@ -531,6 +610,26 @@ export const MANAGED_STARTUP_PROFILE_AFFORDANCE_INVENTORY = {
     affordance("NEMOCLAW_PROXY_HOST", "proxy.managedHost"),
     affordance("NEMOCLAW_PROXY_PORT", "proxy.managedPort"),
     affordance("NEMOCLAW_OBSERVABILITY", "agentConfig.observabilityEnabled", "runtime-env"),
+    affordance(
+      "NEMOCLAW_CORPORATE_CA_B64",
+      "corporateCa.bundleSha256",
+      "host-material",
+      "digest-handoff",
+    ),
+    ...HOST_PROXY_AFFORDANCES,
+  ],
+  pi: [
+    affordance("NEMOCLAW_MODEL", "inference.model"),
+    affordance("NEMOCLAW_INFERENCE_PROVIDER_ID", "inference.routeProvider"),
+    affordance("NEMOCLAW_UPSTREAM_PROVIDER", "inference.upstreamProvider"),
+    affordance("NEMOCLAW_INFERENCE_BASE_URL", "inference.routedBaseUrl"),
+    affordance("NEMOCLAW_INFERENCE_API", "inference.api"),
+    affordance("NEMOCLAW_CONTEXT_WINDOW", "tuning.contextWindow"),
+    affordance("NEMOCLAW_MAX_TOKENS", "tuning.maxTokens"),
+    affordance("NEMOCLAW_REASONING", "tuning.reasoning"),
+    affordance("NEMOCLAW_TOOL_DISCLOSURE", "tools.disclosure"),
+    affordance("NEMOCLAW_PROXY_HOST", "proxy.managedHost"),
+    affordance("NEMOCLAW_PROXY_PORT", "proxy.managedPort"),
     affordance(
       "NEMOCLAW_CORPORATE_CA_B64",
       "corporateCa.bundleSha256",
@@ -656,6 +755,13 @@ export const MANAGED_STARTUP_PROFILE_DEFERRED_RUNTIME_INPUTS = Object.freeze({
       "credential provider construction owns key metadata outside the secret-free profile",
     ),
   ]),
+  pi: Object.freeze([
+    deferredRuntimeInput(
+      "NEMOCLAW_EXTRA_PLACEHOLDER_KEYS",
+      "credential-plumbing",
+      "credential provider construction owns key metadata outside the secret-free profile",
+    ),
+  ]),
 }) satisfies Readonly<Record<ManagedStartupAgent, readonly ManagedStartupDeferredRuntimeInput[]>>;
 
 export interface ManagedStartupRuntimeCleanupObligation {
@@ -721,80 +827,174 @@ export const MANAGED_STARTUP_PROFILE_EXCLUDED_DOCKER_INPUTS = {
   openclaw: [
     { input: "BASE_IMAGE", reason: "release-composition" },
     { input: "OPENCLAW_VERSION", reason: "release-composition" },
-    { input: "OPENCLAW_2026_9_2_INTEGRITY", reason: "integrity-pin" },
-    { input: "OPENCLAW_2026_9_2_TARBALL", reason: "release-composition" },
-    { input: "OPENCLAW_DIAGNOSTICS_OTEL_2026_9_2_INTEGRITY", reason: "integrity-pin" },
-    { input: "OPENCLAW_BRAVE_PLUGIN_2026_9_2_INTEGRITY", reason: "integrity-pin" },
-    { input: "OPENCLAW_TAVILY_PLUGIN_2026_9_2_INTEGRITY", reason: "integrity-pin" },
-    { input: "NEMOCLAW_E2E_FIXTURE_LEGACY_OPENCLAW", reason: "release-composition" },
-    { input: "NEMOCLAW_MANAGED_IMAGE_CAPABILITY_UNION", reason: "release-composition" },
+    { input: "OPENCLAW_2026_10_5_INTEGRITY", reason: "integrity-pin" },
+    { input: "OPENCLAW_2026_10_5_TARBALL", reason: "release-composition" },
+    {
+      input: "OPENCLAW_DIAGNOSTICS_OTEL_2026_10_5_INTEGRITY",
+      reason: "integrity-pin",
+    },
+    {
+      input: "OPENCLAW_BRAVE_PLUGIN_2026_10_5_INTEGRITY",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_MANAGED_IMAGE_CAPABILITY_UNION",
+      reason: "release-composition",
+    },
     // OpenShell release line of a published image (NemoClaw#33); onboarding
     // keeps the 0.0 default.
     { input: "NEMOCLAW_OPENSHELL_LINE", reason: "release-composition" },
-    { input: "OPENCLAW_2026_3_11_INTEGRITY", reason: "integrity-pin" },
-    { input: "OPENCLAW_2026_3_11_TARBALL", reason: "release-composition" },
-    { input: "OPENCLAW_2026_4_24_INTEGRITY", reason: "integrity-pin" },
-    { input: "OPENCLAW_2026_4_24_TARBALL", reason: "release-composition" },
     { input: "CODEX_ACP_0_11_1_INTEGRITY", reason: "integrity-pin" },
-    { input: "CODEX_ACP_LINUX_AMD64_0_11_1_INTEGRITY", reason: "integrity-pin" },
-    { input: "CODEX_ACP_LINUX_ARM64_0_11_1_INTEGRITY", reason: "integrity-pin" },
+    {
+      input: "CODEX_ACP_LINUX_AMD64_0_11_1_INTEGRITY",
+      reason: "integrity-pin",
+    },
+    {
+      input: "CODEX_ACP_LINUX_ARM64_0_11_1_INTEGRITY",
+      reason: "integrity-pin",
+    },
     { input: "MCPORTER_VERSION", reason: "release-composition" },
     { input: "MCPORTER_0_7_3_INTEGRITY", reason: "integrity-pin" },
     { input: "MCPORTER_0_7_3_TARBALL", reason: "release-composition" },
-    { input: "NEMOCLAW_MCPORTER_AUDIT_RECEIPT_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_MCPORTER_AUDIT_POLICY_RESULT_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_DISABLE_DEVICE_AUTH", reason: "fixed-image-contract" },
-    { input: "NEMOCLAW_DEVICE_AUTH_OPT_OUT_SOURCE", reason: "fixed-image-contract" },
     { input: "NEMOCLAW_BUILD_ID", reason: "build-provenance" },
     { input: "NEMOCLAW_DARWIN_VM_COMPAT", reason: "platform-build" },
     { input: "TARGETARCH", reason: "platform-build" },
-    { input: "NEMOCLAW_MANAGED_IMAGE_RUNTIME_USER", reason: "fixed-image-contract" },
+    {
+      input: "NEMOCLAW_MANAGED_IMAGE_RUNTIME_USER",
+      reason: "fixed-image-contract",
+    },
   ],
   hermes: [
     { input: "BASE_IMAGE", reason: "release-composition" },
     { input: "SSL_CERT_FILE", reason: "fixed-image-contract" },
-    { input: "NEMOCLAW_MANAGED_IMAGE_CAPABILITY_UNION", reason: "release-composition" },
-    { input: "NEMOCLAW_HERMES_PROFILE_POLICY_PATCHER_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_GATEWAY_RUNTIME_METADATA_PATCHER_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_GATEWAY_PROCESS_IDENTITY_PATCHER_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_CRON_RESTORE_DRAIN_PATCHER_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_DRAIN_CONTROL_SOURCE_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_GATEWAY_RUN_SOURCE_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_GATEWAY_SHUTDOWN_SOURCE_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_DRAIN_CONTROL_PATCHED_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_GATEWAY_RUN_DRAIN_PATCHED_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_GATEWAY_SHUTDOWN_DRAIN_PATCHED_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_CRON_RESTORE_CONTROLLER_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_CRON_RUNTIME_PATCHER_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_IMAGE_BUILD_PROBES_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_CRON_EXECUTIONS_SOURCE_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_CRON_INCIDENTS_SOURCE_SHA256", reason: "integrity-pin" },
+    {
+      input: "NEMOCLAW_MANAGED_IMAGE_CAPABILITY_UNION",
+      reason: "release-composition",
+    },
+    {
+      input: "NEMOCLAW_HERMES_PROFILE_POLICY_PATCHER_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_GATEWAY_RUNTIME_METADATA_PATCHER_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_GATEWAY_PROCESS_IDENTITY_PATCHER_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_CRON_RESTORE_DRAIN_PATCHER_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_DRAIN_CONTROL_SOURCE_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_GATEWAY_RUN_SOURCE_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_DRAIN_CONTROL_PATCHED_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_GATEWAY_RUN_DRAIN_PATCHED_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_CRON_RESTORE_CONTROLLER_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_CRON_RUNTIME_PATCHER_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_IMAGE_BUILD_PROBES_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_AUXILIARY_TOKEN_LIMIT_PATCHER_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_CRON_EXECUTIONS_SOURCE_SHA256",
+      reason: "integrity-pin",
+    },
     { input: "NEMOCLAW_HERMES_BACKUP_SOURCE_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_SESSION_LIST_PREVIEW_PATCHER_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_SQLITE_TEMP_STORE_PATCHER_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_MCP_HTTP_PROXY_PATCHER_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_DISCORD_RECOVERY_PATCHER_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_LANGFUSE_PATCHER_SHA256", reason: "integrity-pin" },
+    {
+      input: "NEMOCLAW_HERMES_SQLITE_TEMP_STORE_PATCHER_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_DISCORD_RECOVERY_PATCHER_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_LANGFUSE_PATCHER_SHA256",
+      reason: "integrity-pin",
+    },
     { input: "NEMOCLAW_HERMES_WRAPPER_SHA256", reason: "integrity-pin" },
     { input: "NEMOCLAW_HERMES_CLI_ADAPTER_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_CLI_ADAPTER_VALIDATOR_SHA256", reason: "integrity-pin" },
+    {
+      input: "NEMOCLAW_HERMES_CLI_ADAPTER_VALIDATOR_SHA256",
+      reason: "integrity-pin",
+    },
     { input: "NEMOCLAW_HERMES_VALIDATOR_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_TIRITH_FINALIZER_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_NEUTRAL_PLATFORM_PATCHER_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_POST_PROFILE_GATEWAY_CONFIG_SHA256", reason: "integrity-pin" },
-    { input: "NEMOCLAW_HERMES_NEUTRAL_PLATFORM_OUTPUT_SHA256", reason: "integrity-pin" },
+    {
+      input: "NEMOCLAW_HERMES_TIRITH_FINALIZER_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_NEUTRAL_PLATFORM_PATCHER_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_POST_PROFILE_GATEWAY_CONFIG_SHA256",
+      reason: "integrity-pin",
+    },
+    {
+      input: "NEMOCLAW_HERMES_NEUTRAL_PLATFORM_OUTPUT_SHA256",
+      reason: "integrity-pin",
+    },
     { input: "NEMOCLAW_BUILD_ID", reason: "build-provenance" },
     { input: "NEMOCLAW_DARWIN_VM_COMPAT", reason: "platform-build" },
     { input: "TARGETARCH", reason: "platform-build" },
-    { input: "NEMOCLAW_MANAGED_IMAGE_RUNTIME_USER", reason: "fixed-image-contract" },
+    {
+      input: "NEMOCLAW_MANAGED_IMAGE_RUNTIME_USER",
+      reason: "fixed-image-contract",
+    },
   ],
   "langchain-deepagents-code": [
     { input: "BASE_IMAGE", reason: "release-composition" },
-    { input: "NEMOCLAW_MANAGED_IMAGE_CAPABILITY_UNION", reason: "release-composition" },
+    {
+      input: "NEMOCLAW_MANAGED_IMAGE_CAPABILITY_UNION",
+      reason: "release-composition",
+    },
     { input: "NEMOCLAW_BUILD_ID", reason: "build-provenance" },
     { input: "NEMOCLAW_DARWIN_VM_COMPAT", reason: "platform-build" },
     { input: "TARGETARCH", reason: "platform-build" },
-    { input: "NEMOCLAW_MANAGED_IMAGE_RUNTIME_USER", reason: "fixed-image-contract" },
+    {
+      input: "NEMOCLAW_MANAGED_IMAGE_RUNTIME_USER",
+      reason: "fixed-image-contract",
+    },
+  ],
+  pi: [
+    { input: "BASE_IMAGE", reason: "release-composition" },
+    {
+      input: "NEMOCLAW_MANAGED_IMAGE_CAPABILITY_UNION",
+      reason: "release-composition",
+    },
+    { input: "PI_VERSION", reason: "integrity-pin" },
+    { input: "NEMOCLAW_BUILD_ID", reason: "build-provenance" },
+    { input: "NEMOCLAW_DARWIN_VM_COMPAT", reason: "platform-build" },
+    { input: "TARGETARCH", reason: "platform-build" },
+    {
+      input: "NEMOCLAW_MANAGED_IMAGE_RUNTIME_USER",
+      reason: "fixed-image-contract",
+    },
   ],
 } as const satisfies Record<ManagedStartupAgent, readonly ManagedStartupExcludedDockerInput[]>;
 
@@ -848,6 +1048,7 @@ const HERMES_DASHBOARD_KEYS = new Set([
   "agent",
   "mode",
   "url",
+  "browserUrl",
   "publicPort",
   "internalPort",
   "tuiEnabled",
@@ -855,7 +1056,13 @@ const HERMES_DASHBOARD_KEYS = new Set([
 const DCODE_DASHBOARD_KEYS = new Set(["agent", "mode"]);
 const TOOLS_KEYS = new Set(["disclosure", "enabledGateways"]);
 const MESSAGING_KEYS = new Set(["plan"]);
-const TUNING_KEYS = new Set(["contextWindow", "maxTokens", "reasoning", "reasoningEffort"]);
+const TUNING_FIELD_ORDER = [
+  "contextWindow",
+  "maxTokens",
+  "reasoning",
+  "reasoningEffort",
+] as const satisfies readonly (keyof ManagedStartupTuning)[];
+const TUNING_KEYS = new Set<string>(TUNING_FIELD_ORDER);
 const CORPORATE_CA_KEYS = new Set(["bundleSha256"]);
 const OPENCLAW_CONFIG_KEYS = new Set([
   "agent",
@@ -869,15 +1076,37 @@ const OPENCLAW_CONFIG_KEYS = new Set([
 const LEGACY_OPENCLAW_CONFIG_KEYS = new Set([...OPENCLAW_CONFIG_KEYS, "deviceAuth"]);
 const LEGACY_DEVICE_AUTH_KEYS = new Set(["disabled", "optOutSource"]);
 const LEGACY_DEVICE_AUTH_OPT_OUT_SOURCES = new Set(["operator", "managed-onboard"]);
-const HERMES_CONFIG_KEYS = new Set(["agent", "webSearch"]);
+const HERMES_CONFIG_KEYS = new Set([
+  "agent",
+  "webSearch",
+  "switchyardRouting",
+  "switchyardBindings",
+]);
 const DCODE_CONFIG_KEYS = new Set(["agent", "autoApprovalMode", "observabilityEnabled"]);
+const PI_CONFIG_KEYS = new Set(["agent"]);
+const PI_DASHBOARD_KEYS = new Set(["agent", "mode"]);
 const WEB_SEARCH_KEYS = new Set(["enabled", "provider"]);
 const OTEL_KEYS = new Set(["enabled", "endpointUrl", "serviceName", "sampleRate"]);
 const EXTRA_AGENTS_KEYS = new Set(["agents", "defaults", "main"]);
 const MANAGED_STARTUP_AGENT_SET = new Set<string>(MANAGED_STARTUP_AGENTS);
 const DCODE_AUTO_APPROVAL_MODE_SET = new Set<string>(MANAGED_STARTUP_DCODE_AUTO_APPROVAL_MODES);
 const REASONING_EFFORT_SET = new Set<string>(MANAGED_STARTUP_REASONING_EFFORTS);
-const HERMES_RESERVED_API_PORTS = new Set([8642, 18_642]);
+const HERMES_INTERNAL_API_PORT = 18_642;
+
+const HERMES_API_PORT_RANGE_START = 8642;
+const HERMES_API_PORT_RANGE_END = 8652;
+
+function isHermesApiPort(port: number): boolean {
+  return port >= HERMES_API_PORT_RANGE_START && port <= HERMES_API_PORT_RANGE_END;
+}
+
+// A dashboard must not use the internal API port, and must not use any port in
+// the range that each Hermes sandbox allocates its public API port from.
+function isHermesReservedApiPort(port: number): boolean {
+  return port === HERMES_INTERNAL_API_PORT || isHermesApiPort(port);
+}
+
+const HERMES_RESERVED_API_PORT_LABEL = `${HERMES_API_PORT_RANGE_START}-${HERMES_API_PORT_RANGE_END} or ${HERMES_INTERNAL_API_PORT}`;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -906,13 +1135,174 @@ function valueLooksLikeSecret(value: string): boolean {
   return false;
 }
 
-function isMessagingCredentialPlaceholder(path: readonly string[], value: unknown): boolean {
-  return (
-    path.length >= 2 &&
+function isMessagingCredentialPlaceholder(
+  path: readonly string[],
+  value: unknown,
+  allowedBuildStepPlaceholders: ReadonlySet<string>,
+  allowedMessagingCredentialFields: ReadonlySet<string>,
+): boolean {
+  if (typeof value !== "string" || !MESSAGING_CREDENTIAL_PLACEHOLDER_RE.test(value)) {
+    return false;
+  }
+  if (
+    requiresMessagingSchemaFieldAuthorization(path) &&
+    !allowedMessagingCredentialFields.has(messagingAuthorizedFieldKey(path))
+  ) {
+    return false;
+  }
+  const isCredentialBindingPlaceholder =
+    path.length === 5 &&
     path[0] === "messaging" &&
     path[1] === "plan" &&
-    typeof value === "string" &&
-    MESSAGING_CREDENTIAL_PLACEHOLDER_RE.test(value)
+    path[2] === "credentialBindings" &&
+    JSON_ARRAY_INDEX_SEGMENT_RE.test(path[3] ?? "") &&
+    path[4] === "placeholder";
+  const isAgentRenderValuePlaceholder =
+    path.length >= 5 &&
+    path[0] === "messaging" &&
+    path[1] === "plan" &&
+    path[2] === "agentRender" &&
+    JSON_ARRAY_INDEX_SEGMENT_RE.test(path[3] ?? "") &&
+    path[4] === "value";
+  const isAuthorizedBuildStepPlaceholder = allowedBuildStepPlaceholders.has(
+    buildStepPlaceholderKey(path, value),
+  );
+  return (
+    isCredentialBindingPlaceholder ||
+    isAgentRenderValuePlaceholder ||
+    isAuthorizedBuildStepPlaceholder
+  );
+}
+
+function requiresMessagingSchemaFieldAuthorization(path: readonly string[]): boolean {
+  const fieldName = path[path.length - 1];
+  return fieldName === "webhook";
+}
+
+function messagingAuthorizedFieldKey(path: readonly string[]): string {
+  return JSON.stringify(path);
+}
+
+function buildStepPlaceholderKey(path: readonly string[], value: string): string {
+  return JSON.stringify([path, value]);
+}
+
+function messagingCredentialPlaceholderEnvKey(value: string): string | null {
+  if (!MESSAGING_CREDENTIAL_PLACEHOLDER_RE.test(value)) return null;
+  const marker = value.startsWith("openshell:resolve:env:")
+    ? "openshell:resolve:env:"
+    : "-OPENSHELL-RESOLVE-ENV-";
+  const key = value.slice(value.indexOf(marker) + marker.length);
+  return key.replace(/^(?:v[0-9]{1,20}|s[a-f0-9]{64})_/u, "");
+}
+
+function containsMessagingCredentialPlaceholder(value: string): boolean {
+  return value.includes("openshell:resolve:env:") || value.includes("-OPENSHELL-RESOLVE-ENV-");
+}
+
+function isMessagingCredentialPlaceholderAssignment(
+  selectedAgent: unknown,
+  path: readonly string[],
+  value: string,
+): boolean {
+  if (
+    path.length !== 6 ||
+    path[0] !== "messaging" ||
+    path[1] !== "plan" ||
+    path[2] !== "agentRender" ||
+    !JSON_ARRAY_INDEX_SEGMENT_RE.test(path[3] ?? "") ||
+    path[4] !== "lines" ||
+    !JSON_ARRAY_INDEX_SEGMENT_RE.test(path[5] ?? "")
+  ) {
+    return false;
+  }
+  const separator = value.indexOf("=");
+  if (separator <= 0 || value.indexOf("=", separator + 1) !== -1) return false;
+  const envKey = value.slice(0, separator);
+  const placeholder = value.slice(separator + 1);
+  const placeholderEnvKey = messagingCredentialPlaceholderEnvKey(placeholder);
+  return (
+    CREDENTIAL_ENV_NAME_PATTERN.test(envKey) &&
+    placeholderEnvKey !== null &&
+    (envKey === placeholderEnvKey ||
+      (typeof selectedAgent === "string" &&
+        MESSAGING_CREDENTIAL_ENV_ALIASES.has(`${selectedAgent}\0${placeholderEnvKey}\0${envKey}`)))
+  );
+}
+
+function isMessagingRuntimeEnvAliasPath(path: readonly string[]): boolean {
+  return (
+    path.length === 5 &&
+    path[0] === "messaging" &&
+    path[1] === "plan" &&
+    path[2] === "runtimeSetup" &&
+    path[3] === "envAliases" &&
+    JSON_ARRAY_INDEX_SEGMENT_RE.test(path[4] ?? "")
+  );
+}
+
+function ownDataPropertyValue(value: Record<string, unknown>, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  return descriptor && "value" in descriptor ? descriptor.value : undefined;
+}
+
+function isCanonicalMessagingRuntimeEnvAlias(
+  selectedAgent: unknown,
+  path: readonly string[],
+  value: Record<string, unknown>,
+): boolean {
+  if (!isMessagingRuntimeEnvAliasPath(path)) return false;
+  const channelId = ownDataPropertyValue(value, "channelId");
+  const envKey = ownDataPropertyValue(value, "envKey");
+  const targetEnvKey = ownDataPropertyValue(value, "targetEnvKey");
+  const match = ownDataPropertyValue(value, "match");
+  const placeholder = ownDataPropertyValue(value, "value");
+  const expectedMatch =
+    targetEnvKey === undefined
+      ? `^openshell:resolve:env:((?:v[0-9]{1,20}|s[a-f0-9]{64})_)?${envKey}$`
+      : `^openshell:resolve:env:(?:v[0-9]{1,20}|s[a-f0-9]{64})_${envKey}$`;
+  return (
+    typeof envKey === "string" &&
+    CREDENTIAL_ENV_NAME_PATTERN.test(envKey) &&
+    match === expectedMatch &&
+    typeof placeholder === "string" &&
+    messagingCredentialPlaceholderEnvKey(placeholder) === envKey &&
+    (targetEnvKey === undefined ||
+      (typeof selectedAgent === "string" &&
+        typeof channelId === "string" &&
+        typeof targetEnvKey === "string" &&
+        CREDENTIAL_ENV_NAME_PATTERN.test(targetEnvKey) &&
+        MESSAGING_CREDENTIAL_RUNTIME_ENV_ALIASES.has(
+          `${selectedAgent}\0${channelId}\0${envKey}\0${targetEnvKey}`,
+        )))
+  );
+}
+
+function isAllowedMessagingRuntimeAliasStringPath(
+  path: readonly string[],
+  allowedAliasIndexes: ReadonlySet<string>,
+): boolean {
+  return (
+    path.length === 6 &&
+    path[0] === "messaging" &&
+    path[1] === "plan" &&
+    path[2] === "runtimeSetup" &&
+    path[3] === "envAliases" &&
+    allowedAliasIndexes.has(path[4] ?? "") &&
+    (path[5] === "match" || path[5] === "value" || path[5] === "targetEnvKey")
+  );
+}
+
+function isMessagingPackagePin(path: readonly string[], value: unknown): boolean {
+  return (
+    path.length === 6 &&
+    path[0] === "messaging" &&
+    path[1] === "plan" &&
+    path[2] === "buildSteps" &&
+    JSON_ARRAY_INDEX_SEGMENT_RE.test(path[3] ?? "") &&
+    path[4] === "value" &&
+    path[5] === "pin" &&
+    typeof value === "boolean"
   );
 }
 
@@ -1161,7 +1551,9 @@ function cloneJsonValue(
 function requireJsonObjectOrNull(value: unknown, where: string): ManagedStartupJsonObject | null {
   if (value === null) return null;
   if (!isPlainObject(value)) invalid(`${where} must be null or a plain JSON object`);
-  return cloneJsonValue(value, where, { nullPrototypeObjects: true }) as ManagedStartupJsonObject;
+  return cloneJsonValue(value, where, {
+    nullPrototypeObjects: true,
+  }) as ManagedStartupJsonObject;
 }
 
 function requireJsonObject(value: unknown, where: string): ManagedStartupJsonObject {
@@ -1225,16 +1617,6 @@ function requireManagedProxyHost(value: unknown, where: string): string {
   return host;
 }
 
-function isLoopbackUrl(value: string): boolean {
-  const hostname = new URL(value).hostname.toLowerCase();
-  return (
-    hostname === "localhost" ||
-    hostname === "127.0.0.1" ||
-    hostname === "::1" ||
-    hostname === "[::1]"
-  );
-}
-
 function configuredDashboardPort(value: string): number {
   const explicit = new URL(value).port;
   return explicit === "" ? 18_789 : Number(explicit);
@@ -1253,6 +1635,10 @@ function assertPayloadStructureAndCredentialShapes(root: unknown): void {
     depth: number;
     path: readonly string[];
   }> = [{ value: root, depth: 0, path: [] }];
+  const allowedRuntimeAliasIndexes = new Set<string>();
+  const allowedMessagingCredentialFields = new Set<string>();
+  const allowedBuildStepPlaceholders = new Set<string>();
+  const selectedAgent = isPlainObject(root) ? ownDataPropertyValue(root, "agent") : undefined;
   let discoveredNodes = 1;
   let observedBytes = 0;
 
@@ -1280,8 +1666,16 @@ function assertPayloadStructureAndCredentialShapes(root: unknown): void {
     if (typeof current.value === "string") {
       observeText(current.value);
       if (
-        !isMessagingCredentialPlaceholder(current.path, current.value) &&
-        valueLooksLikeSecret(current.value)
+        !isAllowedMessagingRuntimeAliasStringPath(current.path, allowedRuntimeAliasIndexes) &&
+        !isMessagingCredentialPlaceholder(
+          current.path,
+          current.value,
+          allowedBuildStepPlaceholders,
+          allowedMessagingCredentialFields,
+        ) &&
+        !isMessagingCredentialPlaceholderAssignment(selectedAgent, current.path, current.value) &&
+        (valueLooksLikeSecret(current.value) ||
+          containsMessagingCredentialPlaceholder(current.value))
       ) {
         invalid(
           `payload field ${payloadPath(current.path)} contains credential-shaped string data`,
@@ -1337,6 +1731,30 @@ function assertPayloadStructureAndCredentialShapes(root: unknown): void {
       if ("toJSON" in current.value) {
         invalid("payload must not define a custom JSON serializer");
       }
+      if (isCanonicalMessagingRuntimeEnvAlias(selectedAgent, current.path, current.value)) {
+        allowedRuntimeAliasIndexes.add(current.path[4] as string);
+      }
+      const messagingPlanSection = current.path[2];
+      if (
+        current.path.length === 4 &&
+        current.path[0] === "messaging" &&
+        current.path[1] === "plan" &&
+        (messagingPlanSection === "buildSteps" || messagingPlanSection === "agentRender") &&
+        JSON_ARRAY_INDEX_SEGMENT_RE.test(current.path[3] ?? "")
+      ) {
+        for (const authorization of authorizeMessagingManagedStartupFields(
+          current.value,
+          messagingPlanSection,
+        )) {
+          const authorizedPath = [...current.path, ...authorization.path];
+          allowedMessagingCredentialFields.add(messagingAuthorizedFieldKey(authorizedPath));
+          if (typeof authorization.value === "string") {
+            allowedBuildStepPlaceholders.add(
+              buildStepPlaceholderKey(authorizedPath, authorization.value),
+            );
+          }
+        }
+      }
       const keys = Object.getOwnPropertyNames(current.value);
       if (
         Object.getOwnPropertySymbols(current.value).length > 0 ||
@@ -1364,7 +1782,19 @@ function assertPayloadStructureAndCredentialShapes(root: unknown): void {
           invalid("payload must contain only JSON data properties");
         }
         const child = descriptor.value;
-        if (isCredentialShapedName(key) && !isMessagingCredentialPlaceholder(current.path, child)) {
+        if (
+          isCredentialShapedName(key) &&
+          !allowedMessagingCredentialFields.has(
+            messagingAuthorizedFieldKey([...current.path, key]),
+          ) &&
+          !isMessagingCredentialPlaceholder(
+            [...current.path, key],
+            child,
+            allowedBuildStepPlaceholders,
+            allowedMessagingCredentialFields,
+          ) &&
+          !isMessagingPackagePin([...current.path, key], child)
+        ) {
           invalid(
             `payload field ${payloadPath([...current.path, key])} has a credential-shaped field name`,
           );
@@ -1449,6 +1879,7 @@ function validateExtraAgents(value: unknown): ManagedStartupExtraAgents {
 function validateAgentConfig(
   value: unknown,
   expectedAgent: ManagedStartupAgent,
+  allowStoredLegacyRouting: boolean,
 ): ManagedStartupAgentConfig {
   const config = requireRecord(value, "agentConfig");
   const agent = requireStringEnum<ManagedStartupAgent>(
@@ -1486,7 +1917,33 @@ function validateAgentConfig(
   }
   if (agent === "hermes") {
     rejectUnknownKeys(config, HERMES_CONFIG_KEYS, "agentConfig");
-    return { agent, webSearch: validateWebSearch(config.webSearch, agent) };
+    const hasSwitchyardRouting = Object.hasOwn(config, "switchyardRouting");
+    const switchyardRouting =
+      !hasSwitchyardRouting || config.switchyardRouting === null
+        ? null
+        : validateHermesSwitchyardRoutingIntent(config.switchyardRouting);
+    const hasBindings = Object.hasOwn(config, "switchyardBindings");
+    const legacyUnboundRouting =
+      allowStoredLegacyRouting && switchyardRouting?.judge.mode === "reuse-capable" && !hasBindings;
+    const switchyardBindings =
+      switchyardRouting && !legacyUnboundRouting
+        ? validateSwitchyardProviderBindings(config.switchyardBindings, switchyardRouting)
+        : null;
+    if (!switchyardRouting && config.switchyardBindings != null)
+      invalid("Switchyard bindings require an explicit routing configuration");
+    return {
+      agent,
+      webSearch: validateWebSearch(config.webSearch, agent),
+      ...(hasSwitchyardRouting ? { switchyardRouting } : {}),
+      ...(hasBindings || (switchyardRouting && !legacyUnboundRouting)
+        ? { switchyardBindings }
+        : {}),
+    };
+  }
+
+  if (agent === "pi") {
+    rejectUnknownKeys(config, PI_CONFIG_KEYS, "agentConfig");
+    return { agent };
   }
 
   rejectUnknownKeys(config, DCODE_CONFIG_KEYS, "agentConfig");
@@ -1530,13 +1987,16 @@ function validateDashboard(
       "dashboard.bindAddress",
     );
     const wslExposure = requireBoolean(dashboard.wslExposure, "dashboard.wslExposure");
-    const hasRemoteExposure = !isLoopbackUrl(url) || bindAddress === "0.0.0.0" || wslExposure;
+    const hasRemoteExposure =
+      !isLoopbackDashboardUrl(url) || bindAddress === "0.0.0.0" || wslExposure;
     if ((mode === "remote") !== hasRemoteExposure) {
       invalid("OpenClaw dashboard.mode must reflect its URL, bind address, and WSL exposure");
     }
     const port = requirePort(dashboard.port, "dashboard.port", 1024);
-    if (port === 8642)
-      invalid("OpenClaw dashboard.port must not use reserved Hermes API port 8642");
+    if (isHermesApiPort(port))
+      invalid(
+        `OpenClaw dashboard.port must not use a reserved Hermes API port (${HERMES_API_PORT_RANGE_START}-${HERMES_API_PORT_RANGE_END})`,
+      );
     if (configuredDashboardPort(url) !== port) {
       invalid("OpenClaw dashboard.port must match dashboard.url");
     }
@@ -1557,8 +2017,19 @@ function validateDashboard(
       "dashboard.mode",
     );
     const url = requireHttpUrl(dashboard.url, "dashboard.url");
-    if (!isLoopbackUrl(url)) {
+    if (!isLoopbackDashboardUrl(url)) {
       invalid("Hermes dashboard.url must remain loopback; OpenShell owns the host forward");
+    }
+    const browserUrl =
+      dashboard.browserUrl === undefined
+        ? undefined
+        : requireHttpUrl(dashboard.browserUrl, "dashboard.browserUrl");
+    if (
+      browserUrl !== undefined &&
+      !isLoopbackDashboardUrl(browserUrl) &&
+      new URL(browserUrl).protocol !== "https:"
+    ) {
+      invalid("Hermes dashboard.browserUrl must use HTTPS unless it is loopback");
     }
     if (mode === "disabled") {
       if (
@@ -1572,6 +2043,7 @@ function validateDashboard(
         agent,
         mode,
         url,
+        ...(browserUrl === undefined ? {} : { browserUrl }),
         publicPort: null,
         internalPort: null,
         tuiEnabled: false,
@@ -1582,20 +2054,36 @@ function validateDashboard(
     if (publicPort === internalPort) {
       invalid("Hermes dashboard publicPort and internalPort must differ");
     }
-    if (HERMES_RESERVED_API_PORTS.has(publicPort) || HERMES_RESERVED_API_PORTS.has(internalPort)) {
-      invalid("Hermes dashboard ports must not use reserved API ports 8642 or 18642");
+    if (isHermesReservedApiPort(publicPort) || isHermesReservedApiPort(internalPort)) {
+      invalid(
+        `Hermes dashboard ports must not use reserved API ports ${HERMES_RESERVED_API_PORT_LABEL}`,
+      );
     }
     if (configuredDashboardPort(url) !== publicPort) {
       invalid("Hermes dashboard.publicPort must match dashboard.url");
+    }
+    if (
+      browserUrl !== undefined &&
+      isLoopbackDashboardUrl(browserUrl) &&
+      configuredDashboardPort(browserUrl) !== publicPort
+    ) {
+      invalid("Hermes dashboard.publicPort must match dashboard.browserUrl");
     }
     return {
       agent,
       mode,
       url,
+      ...(browserUrl === undefined ? {} : { browserUrl }),
       publicPort,
       internalPort,
       tuiEnabled: requireBoolean(dashboard.tuiEnabled, "dashboard.tuiEnabled"),
     };
+  }
+
+  if (agent === "pi") {
+    rejectUnknownKeys(dashboard, PI_DASHBOARD_KEYS, "dashboard");
+    if (dashboard.mode !== "disabled") invalid("pi dashboard.mode must be disabled");
+    return { agent, mode: "disabled" };
   }
 
   rejectUnknownKeys(dashboard, DCODE_DASHBOARD_KEYS, "dashboard");
@@ -1605,7 +2093,15 @@ function validateDashboard(
   return { agent, mode: "disabled" };
 }
 
-function validateInference(value: unknown, agent: ManagedStartupAgent): ManagedStartupInference {
+function validateInference(
+  value: unknown,
+  agent: ManagedStartupAgent,
+): ManagedStartupInference | null {
+  if (value === null) {
+    if (agent !== "openclaw" && agent !== "hermes")
+      invalid(`${agent} requires inference configuration`);
+    return null;
+  }
   const inference = requireRecord(value, "inference");
   rejectUnknownKeys(inference, INFERENCE_KEYS, "inference");
   const routeProvider = requireBoundedString(inference.routeProvider, "inference.routeProvider");
@@ -1648,10 +2144,14 @@ function validateInference(value: unknown, agent: ManagedStartupAgent): ManagedS
           { allowEmpty: false },
         );
 
+  if (
+    upstreamEndpointUrl !== null &&
+    !MANAGED_STARTUP_PROFILE_CAPABILITIES[agent].supportsUpstreamEndpoint
+  ) {
+    invalid(`inference.upstreamEndpointUrl must be null for ${agent}`);
+  }
+
   if (agent === "openclaw") {
-    if (upstreamEndpointUrl !== null) {
-      invalid("inference.upstreamEndpointUrl must be null for openclaw");
-    }
     if (primaryModelRef === null || inputModalities === null) {
       invalid("openclaw requires primaryModelRef and inputModalities");
     }
@@ -1662,8 +2162,10 @@ function validateInference(value: unknown, agent: ManagedStartupAgent): ManagedS
     if (primaryModelRef !== null || compatibility !== null || inputModalities !== null) {
       invalid(`${agent} does not support primaryModelRef, compatibility, or inputModalities`);
     }
-    if (agent === "hermes" && upstreamEndpointUrl !== null) {
-      invalid("inference.upstreamEndpointUrl must be null for hermes");
+    if (agent === "langchain-deepagents-code" && !isValidDcodeUpstreamProvider(upstreamProvider)) {
+      invalid(
+        "inference.upstreamProvider must start with an ASCII letter or digit and contain 1-64 ASCII letters, digits, dots, underscores, or hyphens for DCode",
+      );
     }
   }
 
@@ -1743,30 +2245,27 @@ function validateTuning(value: unknown, agent: ManagedStartupAgent): ManagedStar
             "tuning.reasoningEffort",
           ),
   };
+  const advertised = new Set<string>(MANAGED_STARTUP_PROFILE_CAPABILITIES[agent].tuningFields);
+  const unsupported = TUNING_FIELD_ORDER.filter(
+    (field) => result[field] !== null && !advertised.has(field),
+  );
+  if (unsupported.length > 0) {
+    invalid(`${agent} does not support startup tuning fields: ${unsupported.join(", ")}`);
+  }
   if (agent === "openclaw") {
-    if (
-      result.contextWindow === null ||
-      result.maxTokens === null ||
-      result.reasoning === null ||
-      result.reasoningEffort === null
-    ) {
-      invalid("openclaw requires contextWindow, maxTokens, reasoning, and reasoningEffort tuning");
-    }
-  } else if (agent === "hermes") {
-    if (result.contextWindow !== null && result.contextWindow < MIN_HERMES_CONTEXT_WINDOW) {
-      invalid(`hermes contextWindow must be at least ${String(MIN_HERMES_CONTEXT_WINDOW)} tokens`);
-    }
-    if (result.maxTokens !== null || result.reasoning !== null || result.reasoningEffort !== null) {
-      invalid("hermes supports only contextWindow tuning");
-    }
-  } else if (
-    result.contextWindow !== null ||
-    result.maxTokens !== null ||
-    result.reasoning !== null
-  ) {
-    invalid(
-      "langchain-deepagents-code does not support startup tuning fields beyond reasoningEffort",
+    const missing = TUNING_FIELD_ORDER.filter(
+      (field) => advertised.has(field) && result[field] === null,
     );
+    if (missing.length > 0) {
+      invalid(`openclaw requires ${missing.join(", ")} tuning`);
+    }
+  }
+  if (
+    agent === "hermes" &&
+    result.contextWindow !== null &&
+    result.contextWindow < MIN_HERMES_CONTEXT_WINDOW
+  ) {
+    invalid(`hermes contextWindow must be at least ${String(MIN_HERMES_CONTEXT_WINDOW)} tokens`);
   }
   return result;
 }
@@ -1777,8 +2276,17 @@ function validateTuning(value: unknown, agent: ManagedStartupAgent): ManagedStar
  * lists are sorted so all producers fingerprint the same resolved intent.
  */
 export function validateManagedStartupProfile(value: unknown): ManagedStartupProfile {
+  return validateManagedStartupProfileValue(value, false);
+}
+
+function validateManagedStartupProfileValue(
+  value: unknown,
+  allowStoredLegacyRouting: boolean,
+): ManagedStartupProfile {
   assertPayloadStructureAndCredentialShapes(value);
-  const ownedValue = cloneJsonValue(value, "profile", { nullPrototypeObjects: true });
+  const ownedValue = cloneJsonValue(value, "profile", {
+    nullPrototypeObjects: true,
+  });
   assertPayloadWithinByteLimit(ownedValue);
   const profile = requireRecord(ownedValue, "profile");
   rejectUnknownKeys(profile, PROFILE_KEYS, "profile");
@@ -1794,8 +2302,8 @@ export function validateManagedStartupProfile(value: unknown): ManagedStartupPro
   const messaging = requireRecord(profile.messaging, "messaging");
   rejectUnknownKeys(messaging, MESSAGING_KEYS, "messaging");
   const messagingPlan = requireJsonObjectOrNull(messaging.plan, "messaging.plan");
-  if (agent === "langchain-deepagents-code" && messagingPlan !== null) {
-    invalid("messaging.plan must be null for langchain-deepagents-code");
+  if (messagingPlan !== null && !MANAGED_STARTUP_PROFILE_CAPABILITIES[agent].supportsMessaging) {
+    invalid(`messaging.plan must be null for ${agent}`);
   }
   if (
     messagingPlan !== null &&
@@ -1806,7 +2314,6 @@ export function validateManagedStartupProfile(value: unknown): ManagedStartupPro
   ) {
     invalid("messaging.plan must be a version 1 plan for the selected agent");
   }
-
   const corporateCa = requireRecord(profile.corporateCa, "corporateCa");
   rejectUnknownKeys(corporateCa, CORPORATE_CA_KEYS, "corporateCa");
   const bundleSha256 = corporateCa.bundleSha256;
@@ -1817,7 +2324,7 @@ export function validateManagedStartupProfile(value: unknown): ManagedStartupPro
     invalid("corporateCa.bundleSha256 must be null or a lowercase SHA-256 digest");
   }
 
-  const agentConfig = validateAgentConfig(profile.agentConfig, agent);
+  const agentConfig = validateAgentConfig(profile.agentConfig, agent, allowStoredLegacyRouting);
   const dashboard = validateDashboard(profile.dashboard, agent);
 
   return {
@@ -1901,14 +2408,17 @@ function canonicalizeJson(value: unknown): unknown {
   return result;
 }
 
-/** Canonical JSON used by both the transport and fingerprint. */
-export function serializeManagedStartupProfile(profile: ManagedStartupProfile): string {
-  const validated = validateManagedStartupProfile(profile);
-  const serialized = JSON.stringify(canonicalizeJson(validated));
+function serializeValidatedManagedStartupProfile(profile: ManagedStartupProfile): string {
+  const serialized = JSON.stringify(canonicalizeJson(profile));
   if (Buffer.byteLength(serialized, "utf8") > MANAGED_STARTUP_PROFILE_MAX_BYTES) {
     invalid(`canonical payload exceeds ${String(MANAGED_STARTUP_PROFILE_MAX_BYTES)} bytes`);
   }
   return serialized;
+}
+
+/** Canonical JSON used by both the transport and fingerprint. */
+export function serializeManagedStartupProfile(profile: ManagedStartupProfile): string {
+  return serializeValidatedManagedStartupProfile(validateManagedStartupProfile(profile));
 }
 
 /** Encode canonical JSON as unpadded base64url for transport through argv or an environment variable. */
@@ -1918,6 +2428,13 @@ export function encodeManagedStartupProfile(profile: ManagedStartupProfile): str
 
 /** Decode the current canonical representation or migrate one canonical prior-version profile. */
 export function decodeManagedStartupProfile(encoded: string): ManagedStartupProfile {
+  return decodeManagedStartupProfileValue(encoded, false);
+}
+
+function decodeManagedStartupProfileValue(
+  encoded: string,
+  allowStoredLegacyRouting: boolean,
+): ManagedStartupProfile {
   if (
     typeof encoded !== "string" ||
     encoded.length === 0 ||
@@ -1949,16 +2466,106 @@ export function decodeManagedStartupProfile(encoded: string): ManagedStartupProf
     invalid("payload is not valid JSON");
   }
   const migration = migrateDecodedManagedStartupProfile(parsed);
-  const profile = validateManagedStartupProfile(migration.value);
+  const profile = validateManagedStartupProfileValue(migration.value, allowStoredLegacyRouting);
   const canonicalPayload = migration.migratedLegacyProfile
     ? JSON.stringify(canonicalizeJson(parsed))
-    : serializeManagedStartupProfile(profile);
+    : serializeValidatedManagedStartupProfile(profile);
   if (canonicalPayload !== raw) {
     invalid("payload is not in canonical form");
   }
   return profile;
 }
 
+/** Read historical receipt identity without exposing an unbound profile for execution. */
+export function readStoredManagedStartupProfileMetadata(encoded: string): {
+  readonly agent: ManagedStartupAgent;
+  readonly corporateCaBundleSha256: string | null;
+} {
+  const profile = decodeManagedStartupProfileValue(encoded, true);
+  return {
+    agent: profile.agent,
+    corporateCaBundleSha256: profile.corporateCa.bundleSha256,
+  };
+}
+
+export interface StoredManagedStartupProfile {
+  /** The profile as stored, or its current-form equivalent when the stored form was old. */
+  readonly encodedProfile: string;
+  readonly agent: ManagedStartupAgent;
+  readonly corporateCaBundleSha256: string | null;
+}
+
+function encodeCanonicalProfile(value: unknown): string {
+  return Buffer.from(JSON.stringify(canonicalizeJson(value)), "utf8").toString("base64url");
+}
+
+/**
+ * Convert a canonical stored profile's pre-2026.10.5 Teams render to the
+ * current form, or return null. Kept separate from `decodeManagedStartupProfileValue`
+ * so both compiled managed-startup runtime bundles remain strict and byte-identical.
+ */
+function upgradeStoredTeamsRender(encoded: string): string | null {
+  if (
+    typeof encoded !== "string" ||
+    encoded.length === 0 ||
+    encoded.length > MANAGED_STARTUP_PROFILE_MAX_ENCODED_BYTES
+  ) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (
+    !isPlainObject(parsed) ||
+    !isPlainObject(parsed.messaging) ||
+    !isPlainObject(parsed.messaging.plan) ||
+    !Array.isArray(parsed.messaging.plan.agentRender)
+  ) {
+    return null;
+  }
+  let upgraded = false;
+  const upgradedRender = parsed.messaging.plan.agentRender.map((entry: unknown) => {
+    const converted = upgradeLegacyTeamsOpenClawWebhookRender(entry);
+    if (converted === null) return entry;
+    upgraded = true;
+    return converted;
+  });
+  if (!upgraded) return null;
+  const candidate = {
+    ...parsed,
+    messaging: {
+      ...parsed.messaging,
+      plan: { ...parsed.messaging.plan, agentRender: upgradedRender },
+    },
+  };
+  try {
+    assertPayloadStructureAndCredentialShapes(candidate);
+  } catch {
+    return null;
+  }
+  return encodeCanonicalProfile(parsed) === encoded ? encodeCanonicalProfile(candidate) : null;
+}
+
+/**
+ * Read a stored workload receipt's startup profile, including a Teams profile
+ * recorded before OpenClaw 2026.10.5.
+ */
+export function readStoredWorkloadProfile(encoded: string): StoredManagedStartupProfile {
+  try {
+    return { encodedProfile: encoded, ...readStoredManagedStartupProfileMetadata(encoded) };
+  } catch (error) {
+    const upgraded = upgradeStoredTeamsRender(encoded);
+    if (upgraded === null) throw error;
+    try {
+      return { encodedProfile: upgraded, ...readStoredManagedStartupProfileMetadata(upgraded) };
+    } catch {
+      throw error;
+    }
+  }
+}
 /** SHA-256 over canonical decoded JSON, independent of object key insertion order. */
 export function fingerprintManagedStartupProfile(profile: ManagedStartupProfile): string {
   return createHash("sha256").update(serializeManagedStartupProfile(profile), "utf8").digest("hex");

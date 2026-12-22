@@ -4,6 +4,8 @@
 import { createHash } from "node:crypto";
 
 import { describe, expect, it, vi } from "vitest";
+import { LEAF_PEM, tmpDir, writeCa } from "./__test-helpers__/corporate-ca-fixtures";
+import { CorporateCaValidationError } from "./corporate-ca-types";
 import {
   ManagedImageCatalogError,
   ManagedImageCatalogUnavailableError,
@@ -23,6 +25,8 @@ import {
   SHIPPED_MANAGED_IMAGE_AGENTS,
   type ShippedManagedImageAgent,
 } from "./managed-image/contract";
+import * as registryTransport from "./managed-image/registry-fetch";
+import { prepareSandboxWorkloadSource } from "./workload/preparation";
 
 const RELEASE = "v0.0.97";
 const REVISION = "2f03907c3a7ec151d7f5d4bb2a73abafc2849f83";
@@ -104,6 +108,7 @@ function registryFixture(agent: ShippedManagedImageAgent, options: RegistryFixtu
     ),
     "org.opencontainers.image.source": `https://github.com/${MANAGED_IMAGE_SOURCE_REPOSITORY}`,
     "org.opencontainers.image.revision": REVISION,
+    "org.opencontainers.image.version": RELEASE,
     "io.nvidia.nemoclaw.managed-image.cohort": COHORT,
     ...options.labels,
   };
@@ -304,24 +309,34 @@ describe("managed image GHCR catalog", () => {
     ).rejects.toBeInstanceOf(ManagedImageCatalogUnavailableError);
   });
 
-  it.each(
-    MANAGED_IMAGE_PLATFORMS,
-  )("selects and validates the exact %s child manifest", async (platform) => {
-    const fixture = registryFixture("openclaw", { platform });
-
+  it("preserves an invalid explicit corporate CA rejection before registry access (#12059)", async () => {
     await expect(
-      resolveManagedImageContractFromGhcr({
-        agent: "openclaw",
+      resolveManagedImageCatalogFromGhcr({
         release: RELEASE,
-        platform,
-        fetchImpl: fixture.fetchImpl,
+        environment: { NEMOCLAW_CORPORATE_CA_BUNDLE: writeCa(tmpDir(), LEAF_PEM) },
       }),
-    ).resolves.toMatchObject({
-      platform,
-      digest: fixture.platformDigest,
-      reference: `${MANAGED_IMAGE_REPOSITORIES.openclaw}@${fixture.platformDigest}`,
-    });
+    ).rejects.toBeInstanceOf(CorporateCaValidationError);
   });
+
+  it.each(MANAGED_IMAGE_PLATFORMS)(
+    "selects and validates the exact %s child manifest",
+    async (platform) => {
+      const fixture = registryFixture("openclaw", { platform });
+
+      await expect(
+        resolveManagedImageContractFromGhcr({
+          agent: "openclaw",
+          release: RELEASE,
+          platform,
+          fetchImpl: fixture.fetchImpl,
+        }),
+      ).resolves.toMatchObject({
+        platform,
+        digest: fixture.platformDigest,
+        reference: `${MANAGED_IMAGE_REPOSITORIES.openclaw}@${fixture.platformDigest}`,
+      });
+    },
+  );
 
   it("rejects wrong manifest bytes even when the registry advertises the expected digest", async () => {
     const fixture = registryFixture("openclaw", { rootBodyMismatch: true });
@@ -365,47 +380,293 @@ describe("managed image GHCR catalog", () => {
     ).rejects.toThrow(/GHCR image config bytes do not match digest/);
   });
 
-  it.each([
-    "hermes",
-    "langchain-deepagents-code",
-  ] as const)("refuses independent %s release-alias discovery", async (agent) => {
-    const fetchImpl = vi.fn();
-    await expect(
-      resolveManagedImageContractFromGhcr({
-        agent,
+  it.each(["hermes", "langchain-deepagents-code"] as const)(
+    "refuses independent %s release-alias discovery",
+    async (agent) => {
+      const fetchImpl = vi.fn();
+      await expect(
+        resolveManagedImageContractFromGhcr({
+          agent,
+          release: RELEASE,
+          fetchImpl: fetchImpl as typeof fetch,
+        }),
+      ).rejects.toThrow(/only be resolved from the OpenClaw cohort pointer/);
+      expect(fetchImpl).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["hermes", "langchain-deepagents-code"] as const)(
+    "resolves the complete three-agent catalog rather than an OpenClaw-only default [%s] (#7744)",
+    async (agent) => {
+      const fixture = catalogFixture();
+
+      const catalog = await resolveManagedImageCatalogFromGhcr({
         release: RELEASE,
-        fetchImpl: fetchImpl as typeof fetch,
-      }),
-    ).rejects.toThrow(/only be resolved from the OpenClaw cohort pointer/);
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
+        fetchImpl: fixture.fetchImpl,
+      });
 
-  it("resolves the complete three-agent catalog rather than an OpenClaw-only default (#7744)", async () => {
-    const fixture = catalogFixture();
+      expect(Object.keys(catalog).sort()).toEqual([...SHIPPED_MANAGED_IMAGE_AGENTS].sort());
+      expect(
+        SHIPPED_MANAGED_IMAGE_AGENTS.map(
+          (agent) => (catalog[agent] as { source: { cohort: string } }).source.cohort,
+        ),
+      ).toEqual([COHORT, COHORT, COHORT]);
+      const rootManifestRequests = fixture.fetchMock.mock.calls
+        .map(([input]) => new URL(String(input)).pathname)
+        .filter((pathname) => pathname.includes("/manifests/"));
+      expect(rootManifestRequests.filter((pathname) => pathname.endsWith(`/${RELEASE}`))).toEqual([
+        `/v2/nvidia/nemoclaw/openclaw-sandbox/manifests/${RELEASE}`,
+        `/v2/nvidia/nemoclaw/openclaw-sandbox/manifests/${RELEASE}`,
+      ]);
 
-    const catalog = await resolveManagedImageCatalogFromGhcr({
-      release: RELEASE,
-      fetchImpl: fixture.fetchImpl,
-    });
-
-    expect(Object.keys(catalog).sort()).toEqual([...SHIPPED_MANAGED_IMAGE_AGENTS].sort());
-    expect(
-      SHIPPED_MANAGED_IMAGE_AGENTS.map(
-        (agent) => (catalog[agent] as { source: { cohort: string } }).source.cohort,
-      ),
-    ).toEqual([COHORT, COHORT, COHORT]);
-    const rootManifestRequests = fixture.fetchMock.mock.calls
-      .map(([input]) => new URL(String(input)).pathname)
-      .filter((pathname) => pathname.includes("/manifests/"));
-    expect(rootManifestRequests.filter((pathname) => pathname.endsWith(`/${RELEASE}`))).toEqual([
-      `/v2/nvidia/nemoclaw/openclaw-sandbox/manifests/${RELEASE}`,
-      `/v2/nvidia/nemoclaw/openclaw-sandbox/manifests/${RELEASE}`,
-    ]);
-    for (const agent of ["hermes", "langchain-deepagents-code"] as const) {
       const repository = MANAGED_IMAGE_REPOSITORIES[agent].replace("ghcr.io/", "");
       expect(rootManifestRequests).toContain(`/v2/${repository}/manifests/cohort-${COHORT}`);
       expect(rootManifestRequests).not.toContain(`/v2/${repository}/manifests/${RELEASE}`);
-    }
+    },
+  );
+
+  it("resolves an immutable qualification revision as one exact cohort (#9385)", async () => {
+    const fixture = catalogFixture({ openclaw: { rootReference: REVISION } });
+
+    const catalog = await resolveManagedImageCatalogFromGhcr({
+      release: RELEASE,
+      revision: REVISION,
+      fetchImpl: fixture.fetchImpl,
+    });
+
+    expect(
+      SHIPPED_MANAGED_IMAGE_AGENTS.map(
+        (agent) =>
+          (catalog[agent] as { source: { cohort: string; release: string; revision: string } })
+            .source,
+      ),
+    ).toEqual(
+      SHIPPED_MANAGED_IMAGE_AGENTS.map(() => ({
+        cohort: COHORT,
+        release: RELEASE,
+        repository: MANAGED_IMAGE_SOURCE_REPOSITORY,
+        revision: REVISION,
+      })),
+    );
+    const rootManifestRequests = fixture.fetchMock.mock.calls
+      .map(([input]) => new URL(String(input)).pathname)
+      .filter((pathname) => pathname.includes("/manifests/"));
+    expect(rootManifestRequests).toContain(
+      `/v2/nvidia/nemoclaw/openclaw-sandbox/manifests/${REVISION}`,
+    );
+    expect(rootManifestRequests).not.toContain(
+      `/v2/nvidia/nemoclaw/openclaw-sandbox/manifests/${RELEASE}`,
+    );
+  });
+
+  it.each(
+    MANAGED_IMAGE_PLATFORMS.flatMap((platform) =>
+      SHIPPED_MANAGED_IMAGE_AGENTS.map((agent) => ({ platform, agent })),
+    ),
+  )(
+    "keeps $agent qualification on its selected publication when the revision alias moves on $platform",
+    async ({ platform, agent }) => {
+      const fixture = catalogFixture(
+        Object.fromEntries(
+          SHIPPED_MANAGED_IMAGE_AGENTS.map((agent) => [
+            agent,
+            { platform, rootReference: `cohort-${COHORT}` },
+          ]),
+        ),
+      );
+      const movedCohort = "ghrun-54321-1";
+      const moved = catalogFixture(
+        Object.fromEntries(
+          SHIPPED_MANAGED_IMAGE_AGENTS.map((agent) => [
+            agent,
+            {
+              platform,
+              rootReference: agent === "openclaw" ? REVISION : `cohort-${movedCohort}`,
+              labels: { "io.nvidia.nemoclaw.managed-image.cohort": movedCohort },
+            },
+          ]),
+        ),
+      );
+      const fetchImpl = vi.fn((url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        const pathname = new URL(String(url)).pathname;
+        const fromMoved =
+          pathname.endsWith(`/${REVISION}`) ||
+          pathname.endsWith(`/cohort-${movedCohort}`) ||
+          Object.values(moved.fixtures).some((image) =>
+            [image.configDigest, image.platformDigest].some((digest) => pathname.includes(digest)),
+          );
+        return (fromMoved ? moved : fixture).fetchImpl(url, init);
+      });
+      const transport = vi
+        .spyOn(registryTransport, "createManagedImageRegistryFetchSession")
+        .mockReturnValue({ fetchImpl: fetchImpl as typeof fetch, close: async () => {} });
+      try {
+        const prepared = await prepareSandboxWorkloadSource({
+          agentName: agent,
+          legacyDockerfilePath: `agents/${agent}/Dockerfile`,
+          version: RELEASE.slice(1),
+          catalogRevision: REVISION,
+          runtime: {
+            driverName: "docker",
+            managedImageSelectionPolicy: "require-managed",
+            legacyDockerfileBuilds: true,
+            managedImages: {
+              exactDigestReferences: true,
+              platforms: [platform],
+              startupProfileContractVersions: [MANAGED_IMAGE_STARTUP_PROFILE_CONTRACT_VERSION],
+              capabilityContractVersions: [MANAGED_IMAGE_CAPABILITY_CONTRACT_VERSION],
+            },
+          },
+          environment: {
+            GITHUB_ACTIONS: "true",
+            NEMOCLAW_RUN_LIVE_E2E: "1",
+            E2E_MANAGED_IMAGE_REVISION: REVISION,
+            E2E_MANAGED_IMAGE_COHORT_RECEIPT: JSON.stringify({
+              kind: "nemoclaw-managed-image-cohort-receipt-v1",
+              revision: REVISION,
+              cohort: COHORT,
+              runId: 12345,
+              runAttempt: 1,
+            }),
+          },
+        });
+        expect(prepared.source).toMatchObject({
+          kind: "managed-image",
+          reference: `${MANAGED_IMAGE_REPOSITORIES[agent]}@${fixture.fixtures[agent].platformDigest}`,
+          contract: {
+            source: { cohort: COHORT, revision: REVISION },
+            platform,
+          },
+        });
+      } finally {
+        transport.mockRestore();
+      }
+      const requests = fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname);
+      expect(requests.some((url) => url.endsWith(`/manifests/${REVISION}`))).toBe(false);
+    },
+  );
+
+  it("rejects substitution of the selected OpenClaw publication", async () => {
+    const selected = "ghrun-999-1";
+    const fixture = catalogFixture({ openclaw: { rootReference: `cohort-${selected}` } });
+    await expect(
+      resolveManagedImageCatalogFromGhcr({
+        release: RELEASE,
+        revision: REVISION,
+        cohort: selected,
+        fetchImpl: fixture.fetchImpl,
+      }),
+    ).rejects.toThrow(/publication cohort does not match/);
+  });
+
+  it.each([
+    { revision: undefined, cohort: COHORT },
+    { revision: REVISION, cohort: "invalid" },
+  ])(
+    "rejects an invalid cohort selection before registry access (%j)",
+    async ({ revision, cohort }) => {
+      const fetchImpl = vi.fn();
+      await expect(
+        resolveManagedImageCatalogFromGhcr({
+          release: RELEASE,
+          revision,
+          cohort: cohort as typeof COHORT,
+          fetchImpl: fetchImpl as typeof fetch,
+        }),
+      ).rejects.toThrow(/cohort requires an exact revision and supported identity/);
+      expect(fetchImpl).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects a malformed qualification revision before registry access (#9385)", async () => {
+    const fetchImpl = vi.fn();
+
+    await expect(
+      resolveManagedImageCatalogFromGhcr({
+        release: RELEASE,
+        revision: "main",
+        fetchImpl: fetchImpl as typeof fetch,
+      }),
+    ).rejects.toThrow(/managed image revision 'main' is not a full lowercase SHA/);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("rejects an image that does not match the qualification revision (#9385)", async () => {
+    const requestedRevision = "c".repeat(40);
+    const fixture = catalogFixture({ openclaw: { rootReference: requestedRevision } });
+
+    await expect(
+      resolveManagedImageCatalogFromGhcr({
+        release: RELEASE,
+        revision: requestedRevision,
+        fetchImpl: fixture.fetchImpl,
+      }),
+    ).rejects.toThrow(/source revision does not match the expected revision/);
+  });
+
+  it("discovers the immutable release from a qualification revision", async () => {
+    const publishedRelease = "v0.0.96";
+    const fixture = catalogFixture({
+      openclaw: {
+        rootReference: REVISION,
+        labels: { "org.opencontainers.image.version": publishedRelease },
+      },
+      hermes: { labels: { "org.opencontainers.image.version": publishedRelease } },
+      "langchain-deepagents-code": {
+        labels: { "org.opencontainers.image.version": publishedRelease },
+      },
+    });
+
+    const catalog = await resolveManagedImageCatalogFromGhcr({
+      release: RELEASE,
+      revision: REVISION,
+      fetchImpl: fixture.fetchImpl,
+    });
+
+    expect(
+      SHIPPED_MANAGED_IMAGE_AGENTS.map(
+        (agent) => (catalog[agent] as { source: { release: string } }).source.release,
+      ),
+    ).toEqual(SHIPPED_MANAGED_IMAGE_AGENTS.map(() => publishedRelease));
+  });
+
+  it("uses the requested release for a revision-pinned legacy latest label", async () => {
+    const fixture = catalogFixture({
+      openclaw: {
+        rootReference: REVISION,
+        labels: { "org.opencontainers.image.version": "latest" },
+      },
+      hermes: { labels: { "org.opencontainers.image.version": "latest" } },
+      "langchain-deepagents-code": {
+        labels: { "org.opencontainers.image.version": "latest" },
+      },
+    });
+
+    const catalog = await resolveManagedImageCatalogFromGhcr({
+      release: RELEASE,
+      revision: REVISION,
+      fetchImpl: fixture.fetchImpl,
+    });
+
+    expect(
+      SHIPPED_MANAGED_IMAGE_AGENTS.map(
+        (agent) => (catalog[agent] as { source: { release: string } }).source.release,
+      ),
+    ).toEqual(SHIPPED_MANAGED_IMAGE_AGENTS.map(() => RELEASE));
+  });
+
+  it.each(["", "0.0.97", "latest"])("rejects malformed image release label %j", async (release) => {
+    const fixture = registryFixture("openclaw", {
+      labels: { "org.opencontainers.image.version": release },
+    });
+
+    await expect(
+      resolveManagedImageContractFromGhcr({
+        agent: "openclaw",
+        release: RELEASE,
+        fetchImpl: fixture.fetchImpl,
+      }),
+    ).rejects.toThrow(/image release is not a supported release version/);
   });
 
   it("fails closed when a dependent cohort alias is torn or absent", async () => {
@@ -480,7 +741,7 @@ describe("managed image GHCR catalog", () => {
         release: RELEASE,
         fetchImpl: fixture.fetchImpl,
       }),
-    ).rejects.toThrow(/source revision does not match the OpenClaw revision/);
+    ).rejects.toThrow(/source revision does not match the expected revision/);
   });
 
   it.each([
@@ -490,18 +751,21 @@ describe("managed image GHCR catalog", () => {
     "run-1-1",
     `ghrun-${"1".repeat(21)}-1`,
     `ghrun-1-${"1".repeat(11)}`,
-  ])("rejects malformed OpenClaw publication cohort %j before dependent resolution", async (cohort) => {
-    const fixture = registryFixture("openclaw", {
-      labels: { "io.nvidia.nemoclaw.managed-image.cohort": cohort },
-    });
+  ])(
+    "rejects malformed OpenClaw publication cohort %j before dependent resolution",
+    async (cohort) => {
+      const fixture = registryFixture("openclaw", {
+        labels: { "io.nvidia.nemoclaw.managed-image.cohort": cohort },
+      });
 
-    await expect(
-      resolveManagedImageCatalogFromGhcr({
-        release: RELEASE,
-        fetchImpl: fixture.fetchImpl,
-      }),
-    ).rejects.toThrow(/publication cohort is not a supported identity/);
-  });
+      await expect(
+        resolveManagedImageCatalogFromGhcr({
+          release: RELEASE,
+          fetchImpl: fixture.fetchImpl,
+        }),
+      ).rejects.toThrow(/publication cohort is not a supported identity/);
+    },
+  );
 
   it("accepts an OCI image manifest without requiring an index", async () => {
     const fixture = registryFixture("openclaw", { directManifest: true });
@@ -585,22 +849,20 @@ describe("managed image GHCR catalog", () => {
     ).rejects.toThrow(/returned HTTP 302, expected 307/);
   });
 
-  it.each([
-    "latest",
-    "main",
-    "v0.0.97@sha256:abc",
-    "0",
-  ])("rejects mutable or malformed release selector %j before network access", async (release) => {
-    const fetchImpl = vi.fn();
-    await expect(
-      resolveManagedImageContractFromGhcr({
-        agent: "openclaw",
-        release,
-        fetchImpl: fetchImpl as typeof fetch,
-      }),
-    ).rejects.toThrow(/not a supported release version/);
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
+  it.each(["latest", "main", "v0.0.97@sha256:abc", "0"])(
+    "rejects mutable or malformed release selector %j before network access",
+    async (release) => {
+      const fetchImpl = vi.fn();
+      await expect(
+        resolveManagedImageContractFromGhcr({
+          agent: "openclaw",
+          release,
+          fetchImpl: fetchImpl as typeof fetch,
+        }),
+      ).rejects.toThrow(/not a supported release version/);
+      expect(fetchImpl).not.toHaveBeenCalled();
+    },
+  );
 
   it("normalizes an installed version to the corresponding immutable release alias", () => {
     expect(normalizeManagedImageRelease("0.0.97")).toBe(RELEASE);

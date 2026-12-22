@@ -6,13 +6,13 @@ import type { SandboxEntry, SandboxWorkloadReceipt } from "../../state/registry/
 import { cloneSandboxWorkloadReceipt } from "../../state/registry/workload";
 import type { ResolvedCorporateCa } from "../corporate-ca-types";
 import {
-  isShippedManagedImageAgent,
+  isManagedImageAgent,
   MANAGED_IMAGE_CONTRACT_VERSION,
   MANAGED_IMAGE_REPOSITORIES,
   MANAGED_IMAGE_SOURCE_REPOSITORY,
+  type ManagedImageAgent,
   type ManagedImageContractV1,
   parseManagedImageContractV1,
-  type ShippedManagedImageAgent,
 } from "../managed-image/contract";
 import { validateManagedStartupCorporateCaTransport } from "../managed-startup/application";
 import {
@@ -26,7 +26,7 @@ export type ManagedWorkloadReceipt = Extract<
 >;
 
 export interface ManagedWorkloadAuthority {
-  readonly agent: ShippedManagedImageAgent;
+  readonly agent: ManagedImageAgent;
   readonly receipt: ManagedWorkloadReceipt;
   readonly contract: ManagedImageContractV1;
   readonly profile: ManagedStartupProfile;
@@ -49,20 +49,20 @@ function isManagedImageReference(value: unknown): value is string {
   );
 }
 
-function exactAgent(value: string | null | undefined): ShippedManagedImageAgent {
+function exactAgent(value: string | null | undefined): ManagedImageAgent {
   const normalized = value?.trim();
   if (!normalized) {
     throw new ManagedWorkloadAuthorityError(
       "the durable managed workload does not record an explicit agent",
     );
   }
-  if (isShippedManagedImageAgent(normalized)) return normalized;
-  throw new ManagedWorkloadAuthorityError(`'${normalized}' is not a shipped managed-image agent`);
+  if (isManagedImageAgent(normalized)) return normalized;
+  throw new ManagedWorkloadAuthorityError(`'${normalized}' is not a managed-image agent`);
 }
 
 function contractFromReceipt(
   receipt: ManagedWorkloadReceipt,
-  agent: ShippedManagedImageAgent,
+  agent: ManagedImageAgent,
 ): ManagedImageContractV1 {
   const image = MANAGED_IMAGE_REPOSITORIES[agent];
   const referencePrefix = `${image}@`;
@@ -126,6 +126,31 @@ function corporateCaFromReceipt(
       };
 }
 
+/** Return the sandbox-facing inference URL recorded in a valid managed startup profile. */
+export function readManagedRoutedBaseUrl(
+  entry: Pick<SandboxEntry, "agent" | "fromDockerfile" | "imageTag" | "workload">,
+): string | null {
+  try {
+    return readManagedWorkloadAuthority(entry)?.profile.inference?.routedBaseUrl ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const INFERENCE_ROUTE_BASE_URL = /^https:\/\/inference\.local(?:\/v1)?\/?$/;
+
+/** A native base URL is managed when it is the gateway route or the exact route NemoClaw recorded. */
+export function isManagedInferenceBaseUrl(
+  value: unknown,
+  recordedRoutedBaseUrl?: string | null,
+): boolean {
+  return (
+    typeof value === "string" &&
+    (INFERENCE_ROUTE_BASE_URL.test(value) ||
+      (typeof recordedRoutedBaseUrl === "string" && value === recordedRoutedBaseUrl))
+  );
+}
+
 /**
  * Read a durable managed workload without consulting a mutable release
  * pointer. The returned receipt is cloned and the contract, profile, and CA
@@ -137,6 +162,16 @@ function corporateCaFromReceipt(
 export function readManagedWorkloadAuthority(
   entry: Pick<SandboxEntry, "agent" | "fromDockerfile" | "imageTag" | "workload">,
 ): ManagedWorkloadAuthority | null {
+  // Explicit external adoption remains external even in a managed-image repository.
+  if (entry.workload?.kind === "external-image") {
+    const external = cloneSandboxWorkloadReceipt(entry.workload);
+    if (
+      external?.kind === "external-image" &&
+      entry.imageTag === external.reference &&
+      entry.fromDockerfile == null
+    )
+      return null;
+  }
   const managedLooking =
     isManagedImageReference(entry.imageTag) || entry.workload?.kind === "managed-image";
   if (!managedLooking) return null;

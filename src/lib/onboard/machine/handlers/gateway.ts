@@ -6,6 +6,15 @@ import type { GatewayReuseState } from "../../../state/gateway";
 import type { Session } from "../../../state/onboard-session";
 import type { GatewayContainerState } from "../../gateway-container-running";
 import {
+  gatewayConfigurationForExternalComponent,
+  type PreparedExternalComponent,
+  type ExternalComponentGatewayConfiguration,
+} from "../../external-component";
+import {
+  prepareExternalComponentGateway,
+  type ExternalComponentGatewayPreparation,
+} from "../../external-component/activation";
+import {
   describeGatewayOwner,
   evaluateGatewayAttachment,
   type GatewayAttachmentProbe,
@@ -26,6 +35,8 @@ export interface GatewayStateOptions<Gpu> {
   recordedSandboxName: string | null;
   requestedSandboxName: string | null;
   recreateSandbox: boolean;
+  requiresBindMounts?: boolean;
+  externalComponent?: PreparedExternalComponent | null;
   deps: {
     /**
      * The single declared lifecycle authority for this run (#6576). Resolved
@@ -34,24 +45,34 @@ export interface GatewayStateOptions<Gpu> {
      */
     resolveGatewayOwner(): GatewayOwner;
     probeGatewayAttachment(owner: GatewayOwner): Promise<GatewayAttachmentProbe>;
-    attachGateway(owner: GatewayOwner, expectedProbe: GatewayAttachmentProbe): Promise<void>;
+    attachGateway(owner: GatewayOwner, expectedProbe: GatewayAttachmentProbe): void | Promise<void>;
+    assertExternalComponentFreshSandbox(requestedSandboxName: string | null): void;
+    configureExternalComponentGateway(
+      component: ExternalComponentGatewayConfiguration | null,
+    ):
+      | ExternalComponentGatewayPreparation
+      | void
+      | Promise<ExternalComponentGatewayPreparation | void>;
     refreshDockerDriverGatewayReuseState(state: GatewayReuseState): Promise<GatewayReuseState>;
-    gatewayCliSupportsLifecycleCommands(): boolean;
+    gatewayCliSupportsLifecycleCommands(): boolean | Promise<boolean>;
     verifyGatewayContainerRunning(gatewayName: string): GatewayContainerState;
-    waitForGatewayHttpReady(): Promise<boolean>;
-    recoverGatewayRuntime(): Promise<boolean>;
+    waitForGatewayHttpReady(): boolean | Promise<boolean>;
+    recoverGatewayRuntime(): boolean | Promise<boolean>;
     getGatewayLocalEndpoint(): string;
     stopDashboardForward(): void;
     destroyGateway(
       clearRegistry?: () => void,
       isDockerDriverGatewayEnabledForDestroy?: () => boolean,
-    ): boolean;
+    ): boolean | Promise<boolean>;
     destroyGatewayForReuse(
-      destroyGateway: () => boolean,
+      destroyGateway: () => boolean | Promise<boolean>,
       successMessage: string,
       failureMessage: string,
-    ): GatewayReuseState;
-    getGatewayClusterImageDrift(): { currentVersion: string; expectedVersion: string } | null;
+    ): GatewayReuseState | Promise<GatewayReuseState>;
+    getGatewayClusterImageDrift():
+      | { currentVersion: string; expectedVersion: string }
+      | null
+      | Promise<{ currentVersion: string; expectedVersion: string } | null>;
     stopAllDashboardForwards(): void;
     reconcileGatewayGpuReuseForGpuIntent(options: {
       gatewayReuseState: GatewayReuseState;
@@ -62,20 +83,24 @@ export interface GatewayStateOptions<Gpu> {
       recreateSandbox: boolean;
       confirmedDockerDriverGateway: boolean;
       stopDashboardForwards: () => void;
-      retireLegacyGatewayForDockerDriverUpgrade: () => void;
-      destroyGatewayRuntimeForGpuReuse: () => boolean;
-    }): GatewayReuseState;
+      retireLegacyGatewayForDockerDriverUpgrade: () => void | Promise<void>;
+      destroyGatewayRuntimeForGpuReuse: () => boolean | Promise<boolean>;
+    }): GatewayReuseState | Promise<GatewayReuseState>;
     isLinuxDockerDriverGatewayEnabled(): boolean;
-    retireLegacyGatewayForDockerDriverUpgrade(): void;
-    destroyGatewayRuntimeForGpuReuse(): boolean;
+    verifyReusableDockerDriverGatewaySandboxReachability(
+      gpu: Gpu,
+      options: { gpuPassthrough: boolean },
+    ): Promise<void>;
+    retireLegacyGatewayForDockerDriverUpgrade(): void | Promise<void>;
+    destroyGatewayRuntimeForGpuReuse(): boolean | Promise<boolean>;
     skippedStepMessage(stepName: string, detail?: string | null, reason?: "resume" | "reuse"): void;
     recordStateSkipped(
       state: "gateway",
       metadata?: Record<string, unknown> | null,
     ): Promise<Session>;
     note(message: string): void;
-    startRecordedStep(stepName: string): Promise<void>;
-    startGateway(gpu: Gpu, options: { gpuPassthrough: boolean }): Promise<void>;
+    startRecordedStep(stepName: string): void | Promise<void>;
+    startGateway(gpu: Gpu, options: { gpuPassthrough: boolean }): void | Promise<void>;
     recordStepComplete(stepName: string): Promise<Session>;
     exitProcess(code: number): never;
   };
@@ -105,6 +130,8 @@ async function handleGatewayStatePhase<Gpu>({
   recordedSandboxName,
   requestedSandboxName,
   recreateSandbox,
+  requiresBindMounts = false,
+  externalComponent = null,
   deps,
 }: GatewayStateOptions<Gpu>): Promise<GatewayStateResult> {
   // Establish the lifecycle authority before anything in this phase can touch
@@ -113,11 +140,48 @@ async function handleGatewayStatePhase<Gpu>({
   // the port.
   const owner = deps.resolveGatewayOwner();
   if (isExternallySupervised(owner)) {
+    if (externalComponent) {
+      throw new GatewayOwnershipError(
+        "capability_unsupported",
+        "External component onboarding requires a NemoClaw-managed OpenShell gateway.",
+        owner,
+      );
+    }
+    if (requiresBindMounts) {
+      throw new GatewayOwnershipError(
+        "capability_unsupported",
+        "Read-only host mounts require a NemoClaw-managed Docker-driver gateway; the declared external gateway lifecycle cannot be reconfigured safely.",
+        owner,
+      );
+    }
     return attachToExternallySupervisedGateway(owner, deps);
   }
 
+  if (externalComponent && !deps.isLinuxDockerDriverGatewayEnabled()) {
+    throw new GatewayOwnershipError(
+      "capability_unsupported",
+      "External component onboarding requires the supported Linux Docker-driver gateway.",
+      owner,
+    );
+  }
+
+  if (externalComponent) {
+    deps.assertExternalComponentFreshSandbox(requestedSandboxName);
+  }
+  externalComponent?.revalidateBeforeGateway();
+  if (deps.isLinuxDockerDriverGatewayEnabled()) {
+    const preparation = await deps.configureExternalComponentGateway(
+      externalComponent
+        ? gatewayConfigurationForExternalComponent(externalComponent.declaration)
+        : null,
+    );
+    if (externalComponent?.declaration.schemaVersion === 2) {
+      await prepareExternalComponentGateway(externalComponent, gatewayName, preparation);
+    }
+  }
+
   let gatewayReuseState = await deps.refreshDockerDriverGatewayReuseState(initialGatewayReuseState);
-  const supportsLifecycleCommands = deps.gatewayCliSupportsLifecycleCommands();
+  const supportsLifecycleCommands = await deps.gatewayCliSupportsLifecycleCommands();
 
   if (gatewayReuseState === "healthy" && supportsLifecycleCommands) {
     const containerState = deps.verifyGatewayContainerRunning(gatewayName);
@@ -125,7 +189,7 @@ async function handleGatewayStatePhase<Gpu>({
     if (containerState === "missing") {
       console.log("  Gateway metadata is stale (container not running). Cleaning up...");
       deps.stopDashboardForward();
-      gatewayReuseState = deps.destroyGatewayForReuse(
+      gatewayReuseState = await deps.destroyGatewayForReuse(
         deps.destroyGateway,
         "  ✓ Stale gateway metadata cleaned up",
         "  ! Stale gateway metadata cleanup failed; leaving registry state intact.",
@@ -133,8 +197,8 @@ async function handleGatewayStatePhase<Gpu>({
     } else if (containerState === "stopped") {
       // #4187: a stopped legacy `openshell-cluster-*` container after a host
       // VM stop/start still holds the PVC volume. Attempt non-destructive
-      // recovery (openshell gateway start) before any destructive path so we
-      // never delete the k3s local-path PVC backing data.
+      // gateway recovery before any destructive path so we never delete the
+      // k3s local-path PVC backing data.
       console.log(
         "  Gateway container is stopped (likely host or Docker restart). Attempting non-destructive recovery...",
       );
@@ -175,7 +239,7 @@ async function handleGatewayStatePhase<Gpu>({
         `  Gateway container is running but ${deps.getGatewayLocalEndpoint()}/ is not responding. Recreating...`,
       );
       deps.stopDashboardForward();
-      gatewayReuseState = deps.destroyGatewayForReuse(
+      gatewayReuseState = await deps.destroyGatewayForReuse(
         deps.destroyGateway,
         "  ✓ Stale gateway cleaned up",
         "  ! Stale gateway cleanup failed; leaving registry state intact.",
@@ -185,13 +249,13 @@ async function handleGatewayStatePhase<Gpu>({
     }
 
     if (checkImageDrift) {
-      const imageDrift = deps.getGatewayClusterImageDrift();
+      const imageDrift = await deps.getGatewayClusterImageDrift();
       if (imageDrift) {
         console.log(
           `  Gateway image ${imageDrift.currentVersion} does not match openshell ${imageDrift.expectedVersion}. Recreating...`,
         );
         deps.stopAllDashboardForwards();
-        gatewayReuseState = deps.destroyGatewayForReuse(
+        gatewayReuseState = await deps.destroyGatewayForReuse(
           deps.destroyGateway,
           "  ✓ Previous gateway cleaned up",
           "  ! Previous gateway cleanup failed; leaving registry state intact.",
@@ -200,7 +264,7 @@ async function handleGatewayStatePhase<Gpu>({
     }
   }
 
-  gatewayReuseState = deps.reconcileGatewayGpuReuseForGpuIntent({
+  gatewayReuseState = await deps.reconcileGatewayGpuReuseForGpuIntent({
     gatewayReuseState,
     gpuPassthrough,
     gatewayName,
@@ -217,6 +281,9 @@ async function handleGatewayStatePhase<Gpu>({
   });
 
   const canReuseHealthyGateway = gatewayReuseState === "healthy";
+  if (canReuseHealthyGateway && deps.isLinuxDockerDriverGatewayEnabled()) {
+    await deps.verifyReusableDockerDriverGatewaySandboxReachability(gpu, { gpuPassthrough });
+  }
   const resumeGateway =
     resume && session?.steps?.gateway?.status === "complete" && canReuseHealthyGateway;
   if (resumeGateway) {
@@ -250,12 +317,14 @@ async function handleGatewayStatePhase<Gpu>({
       gatewayReuseState !== "missing" &&
       gatewayReuseState !== "foreign-active"
     ) {
-      deps.note("  Replacing legacy OpenShell gateway metadata with Docker-driver gateway.");
-      deps.retireLegacyGatewayForDockerDriverUpgrade();
+      deps.note("  Replacing legacy OpenShell gateway metadata.");
+      await deps.retireLegacyGatewayForDockerDriverUpgrade();
       gatewayReuseState = "missing";
     } else if (gatewayReuseState === "foreign-active") {
       gatewayReuseState = "missing";
     }
+    if (externalComponent?.declaration.schemaVersion === 2)
+      externalComponent.revalidateBeforeGateway();
     await deps.startGateway(gpu, { gpuPassthrough });
     session = await deps.recordStepComplete("gateway");
   }

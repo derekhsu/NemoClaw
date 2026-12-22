@@ -34,7 +34,7 @@ for bad_config,bad_env,bad_payload,bad_anchor in [
  except g.UnsafePathError:pass
  else:raise AssertionError("unauthorized fresh inputs accepted")
 `,
-      path.join(import.meta.dirname, "../agents/hermes/runtime-config-guard.py"),
+      path.join(import.meta.dirname, "../agents/hermes-01x/runtime-config-guard.py"),
     ],
     { encoding: "utf-8" },
   );
@@ -194,7 +194,7 @@ it.each([
     [
       "-c",
       transactionFixture,
-      path.join(import.meta.dirname, "../agents/hermes/runtime-config-guard.py"),
+      path.join(import.meta.dirname, "../agents/hermes-01x/runtime-config-guard.py"),
       scenario,
     ],
     { encoding: "utf-8" },

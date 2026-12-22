@@ -9,11 +9,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DASHBOARD_PORT } from "../core/ports";
+import { isCuaEnabled, requireCuaEnabled } from "../cua/feature";
 import { ROOT } from "../runner";
 import {
   formatAgentAliasSuffix,
   resolveAgentNameAlias as resolveKnownAgentNameAlias,
 } from "./aliases";
+import {
+  isCandidateAgent,
+  isCandidateAgentSelectable,
+  requireCandidateAgentSelectable,
+} from "./candidate";
 import { type AgentDashboardUi, readDashboardUi } from "./dashboard-ui";
 import type {
   AgentChoice,
@@ -23,36 +29,26 @@ import type {
   AgentHealthProbe,
   AgentLegacyPaths,
   AgentMcpCapability,
-  AgentStateDirectory,
-  AgentStateFile,
-  AgentStateLockPlan,
   AgentVersionScheme,
 } from "./definition-types";
 import {
   loadManifestRecord,
   readBoolean,
-  readConfigShieldsFiles,
   readDashboard,
+  readDeferredOnboarding,
   readHealthProbe,
   readInference,
   readMcpCapability,
   readObject,
   readPortArray,
-  readStateFiles,
-  readStateLockPlanInImage,
   readString,
   readStringArray,
   readStringMap,
   readUserManagedFiles,
   readVersionScheme,
 } from "./manifest-readers";
-import { type AgentRuntime, readAgentRuntime } from "./runtime-manifest";
-import {
-  buildStateLockPlan,
-  readStateDirectories,
-  stateDirectoryPaths,
-  stateDirectoryPrefixes,
-} from "./state-directory-contract";
+import { readAgentRuntime } from "./runtime-manifest";
+import { type AgentSkillIntegration, readAgentSkillIntegration } from "./skill-integration";
 import { type AgentWebAuth, readWebAuth } from "./web-auth";
 
 export type {
@@ -67,22 +63,9 @@ export type {
   AgentMcpAdapter,
   AgentMcpCapability,
   AgentMcpSupport,
-  AgentStateDirectory,
-  AgentStateDirectoryPath,
-  AgentStateDirectoryPrefix,
-  AgentStateDirectoryShields,
-  AgentStateFile,
-  AgentStateFileStrategy,
-  AgentStateLockPlan,
   AgentVersionScheme,
-  StateFileFreshHeader,
-  StateFileKeyAllowlistRestoreOwnership,
-  StateFileOpenClawRestoreOwnership,
-  StateFileRestoreMerge,
-  StateFileRestoreOwnership,
-  StateFileUserKey,
-  StateFileUserKeyType,
 } from "./definition-types";
+export type { AgentSkillIntegration } from "./skill-integration";
 export type { AgentRuntime, AgentRuntimeKind } from "./runtime-manifest";
 export { getAgentRuntimeKind, isTerminalAgent } from "./runtime-manifest";
 export type { AgentWebAuth, AgentWebAuthMethod } from "./web-auth";
@@ -92,6 +75,7 @@ export const AGENTS_DIR = path.join(ROOT, "agents");
 const _cache = new Map<string, AgentDefinition>();
 
 export { agentAliasSummary } from "./aliases";
+export { requireCandidateQualificationEnabled } from "./candidate";
 
 export function resolveAgentNameAlias(
   value: string | null | undefined,
@@ -114,14 +98,19 @@ function unknownAgentMessage(
  * List available agent names by scanning agents/ for directories with
  * a manifest.yaml file.
  */
-export function listAgents(): string[] {
-  if (!fs.existsSync(AGENTS_DIR)) return [];
-  return fs
-    .readdirSync(AGENTS_DIR, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .filter((entry) => fs.existsSync(path.join(AGENTS_DIR, entry.name, "manifest.yaml")))
-    .map((entry) => entry.name)
-    .sort();
+export function listAgents(env: NodeJS.ProcessEnv = process.env): string[] {
+  const agents = fs.existsSync(AGENTS_DIR)
+    ? fs
+        .readdirSync(AGENTS_DIR, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .filter((entry) => entry.name !== "nemocua" || isCuaEnabled(env))
+        .filter(
+          (entry) => !isCandidateAgent(entry.name) || isCandidateAgentSelectable(entry.name, env),
+        )
+        .filter((entry) => fs.existsSync(path.join(AGENTS_DIR, entry.name, "manifest.yaml")))
+        .map((entry) => entry.name)
+    : [];
+  return [...new Set(agents)].sort();
 }
 
 /** Resolve a non-OpenClaw agent's required, readable baseline policy. */
@@ -143,17 +132,19 @@ export function requireAgentPolicyAdditionsPath(
 /**
  * Load and parse an agent manifest.
  */
-export function loadAgent(name: string): AgentDefinition {
+export function loadAgent(name: string, env: NodeJS.ProcessEnv = process.env): AgentDefinition {
+  if (name === "nemocua") requireCuaEnabled(env);
+  requireCandidateAgentSelectable(name, env);
+  const manifestPath = path.join(AGENTS_DIR, name, "manifest.yaml");
   const cached = _cache.get(name);
   if (cached) return cached;
 
-  const manifestPath = path.join(AGENTS_DIR, name, "manifest.yaml");
   if (!fs.existsSync(manifestPath)) {
     throw new Error(`Agent '${name}' not found: ${manifestPath}`);
   }
 
   const raw = loadManifestRecord(manifestPath);
-  const agentDir = path.join(AGENTS_DIR, name);
+  const agentDir = path.dirname(manifestPath);
   const manifestName = readString(raw, "name") ?? name;
   const description = readString(raw, "description");
   const displayName = readString(raw, "display_name");
@@ -168,28 +159,22 @@ export function loadAgent(name: string): AgentDefinition {
   const webAuth = readWebAuth(raw);
   const healthProbe = readHealthProbe(raw);
   const config = readObject(raw, "config");
-  const configShieldsFiles = readConfigShieldsFiles(config);
   const inference = readInference(raw);
   const mcp = readMcpCapability(raw);
-  if (raw.runtime_auth_state_dirs !== undefined) {
+  const skillIntegration = readAgentSkillIntegration(raw);
+  const retiredStateInventoryField = ["state_dirs", "state_files", "runtime_auth_state_dirs"].find(
+    (field) => raw[field] !== undefined,
+  );
+  if (retiredStateInventoryField) {
     throw new Error(
-      "Agent manifest field 'runtime_auth_state_dirs' was replaced by state_dirs entries with backup: false",
+      `Agent manifest field '${retiredStateInventoryField}' is retired; native rebuilds persist the complete agent home`,
     );
   }
-  const stateDirectories = readStateDirectories(raw);
-  const stateDirs = stateDirectoryPaths(stateDirectories);
-  const stateDirPrefixes = stateDirectoryPrefixes(stateDirectories);
-  const backupStateDirs = stateDirectoryPaths(stateDirectories, { backup: true });
-  const backupStateDirPrefixes = stateDirectoryPrefixes(stateDirectories, { backup: true });
-  const nonBackupStateDirs = stateDirectoryPaths(stateDirectories, { backup: false });
-  const nonBackupStateDirPrefixes = stateDirectoryPrefixes(stateDirectories, { backup: false });
-  const stateLockPlan = buildStateLockPlan(stateDirectories);
-  const stateLockPlanInImage = readStateLockPlanInImage(raw);
-  const stateFiles = readStateFiles(raw);
   const userManagedFiles = readUserManagedFiles(raw);
   const phoneHomeHosts = readStringArray(raw, "phone_home_hosts");
   const legacyPathConfig = readStringMap(raw, "_legacy_paths");
   const dashboardUi = readDashboardUi(raw);
+  const deferredOnboarding = readDeferredOnboarding(raw);
 
   const agent: AgentDefinition = {
     ...raw,
@@ -207,10 +192,9 @@ export function loadAgent(name: string): AgentDefinition {
     forward_ports: forwardPorts,
     health_probe: healthProbe,
     config,
+    deferred_onboarding: deferredOnboarding,
     inference,
     mcp,
-    state_lock_plan_in_image: stateLockPlanInImage,
-    state_files: stateFiles,
     user_managed_files: userManagedFiles,
     _legacy_paths: legacyPathConfig,
     agentDir,
@@ -258,7 +242,6 @@ export function loadAgent(name: string): AgentDefinition {
         configFile: readString(config ?? {}, "config_file") ?? "openclaw.json",
         envFile: readString(config ?? {}, "env_file") ?? null,
         format: readString(config ?? {}, "format") ?? "json",
-        shieldsFiles: configShieldsFiles,
       };
     },
 
@@ -270,44 +253,8 @@ export function loadAgent(name: string): AgentDefinition {
       return mcp;
     },
 
-    get stateDirectories(): AgentStateDirectory[] {
-      return stateDirectories;
-    },
-
-    get stateDirs(): string[] {
-      return stateDirs;
-    },
-
-    get stateDirPrefixes(): string[] {
-      return stateDirPrefixes;
-    },
-
-    get backupStateDirs(): string[] {
-      return backupStateDirs;
-    },
-
-    get backupStateDirPrefixes(): string[] {
-      return backupStateDirPrefixes;
-    },
-
-    get nonBackupStateDirs(): string[] {
-      return nonBackupStateDirs;
-    },
-
-    get nonBackupStateDirPrefixes(): string[] {
-      return nonBackupStateDirPrefixes;
-    },
-
-    get stateLockPlan(): AgentStateLockPlan {
-      return stateLockPlan;
-    },
-
-    get stateLockPlanInImage(): boolean {
-      return stateLockPlanInImage;
-    },
-
-    get stateFiles(): AgentStateFile[] {
-      return stateFiles ?? [];
+    get skillIntegration(): AgentSkillIntegration | null {
+      return skillIntegration;
     },
 
     get userManagedFiles(): string[] {
@@ -352,11 +299,6 @@ export function loadAgent(name: string): AgentDefinition {
     get policyAdditionsPath(): string | null {
       const policyAdditionsPath = path.join(agentDir, "policy-additions.yaml");
       return fs.existsSync(policyAdditionsPath) ? policyAdditionsPath : null;
-    },
-
-    get policyPermissivePath(): string | null {
-      const policyPermissivePath = path.join(agentDir, "policy-permissive.yaml");
-      return fs.existsSync(policyPermissivePath) ? policyPermissivePath : null;
     },
 
     get pluginDir(): string | null {
@@ -454,6 +396,10 @@ export function resolveAgentName({
     const available = listAgents();
     const resolved = resolveAgentNameAlias(session.agent, available);
     if (!resolved) {
+      // A recorded release candidate must fail closed. Falling back to OpenClaw
+      // would silently change the agent a resumed session was created with and
+      // strand its agent-scoped state.
+      requireCandidateAgentSelectable(session.agent);
       console.error(
         `  Warning: session references unknown agent '${session.agent}', falling back to openclaw.`,
       );

@@ -1,4 +1,4 @@
-#!/usr/bin/env -S node --experimental-strip-types
+#!/usr/bin/env node
 
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
@@ -9,22 +9,33 @@ import {
   closeSync,
   constants,
   fstatSync,
-  lstatSync,
   mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const REVIEWED_NPM_VERSION = "12.0.2";
-export const REVIEWED_NPM_INTEGRITY =
-  "sha512-uIXokLlBj6FpNUTQX1PmT5pz7BlIN9QlixX+zdaSNHsd0qUXsbDLr50xzY6Sw7cJVr0uzHKDOle0swmPW/p5Qw==";
-export const REVIEWED_NPM_TARBALL = "https://registry.npmjs.org/npm/-/npm-12.0.2.tgz";
+import {
+  readJsonObject as readJson,
+  requireRealDirectory as realDirectory,
+} from "./lib/bundled-npm-package.mts";
+import {
+  REVIEWED_NPM_ARCHIVE_SHA256,
+  REVIEWED_NPM_INTEGRITY,
+  REVIEWED_NPM_TARBALL,
+  REVIEWED_NPM_VERSION,
+} from "./lib/reviewed-npm-identity.mts";
+
+export {
+  REVIEWED_NPM_ARCHIVE_SHA256,
+  REVIEWED_NPM_INTEGRITY,
+  REVIEWED_NPM_TARBALL,
+  REVIEWED_NPM_VERSION,
+};
 
 // This is the immutable upstream archive inventory, not the completed image
 // state. npm 12.0.2 includes affected tar 7.5.19, so every image composition
@@ -38,36 +49,6 @@ export const REVIEWED_NPM_PACKAGES = {
 } as const;
 
 const REPLACEABLE_NPM_VERSIONS = new Set(["10.9.8", "11.13.0", "11.16.0", "11.18.0", "11.19.1"]);
-
-type JsonRecord = Record<string, unknown>;
-
-function record(value: unknown, label: string): JsonRecord {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new Error(`${label} must be a JSON object`);
-  }
-  return value as JsonRecord;
-}
-
-function readJson(file: string, label: string): JsonRecord {
-  const descriptor = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    if (!fstatSync(descriptor).isFile()) throw new Error(`${label} must be a real file: ${file}`);
-    return record(JSON.parse(readFileSync(descriptor, "utf8")), label);
-  } catch (error) {
-    throw new Error(`${label} is invalid: ${String(error)}`);
-  } finally {
-    closeSync(descriptor);
-  }
-}
-
-function realDirectory(directory: string, label: string): string {
-  const resolved = resolve(directory);
-  const metadata = lstatSync(resolved);
-  if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
-    throw new Error(`${label} must be a real directory: ${resolved}`);
-  }
-  return realpathSync(resolved);
-}
 
 function npmVersion(npmRoot: string): string {
   const manifest = readJson(join(npmRoot, "package.json"), "npm package manifest");
@@ -212,6 +193,7 @@ function prepareReviewedNpmArchive(commandRunner: BundledNpmCommandRunner): Prep
 }
 
 export type BundledNpmUpgradeDependencies = Readonly<{
+  archivePath?: string;
   commandRunner?: BundledNpmCommandRunner;
   installArchive?: (archivePath: string, commandRunner: BundledNpmCommandRunner) => void;
   prepareArchive?: (commandRunner: BundledNpmCommandRunner) => PreparedArchive;
@@ -221,10 +203,13 @@ function installReviewedNpm(archivePath: string, commandRunner: BundledNpmComman
   commandRunner("npm", [
     "install",
     "--global",
+    archivePath,
+    "--userconfig",
+    "/dev/null",
     "--ignore-scripts",
     "--no-audit",
     "--no-fund",
-    archivePath,
+    "--offline",
   ]);
 }
 
@@ -236,19 +221,32 @@ export function upgradeBundledNpm(
   const currentVersion = npmVersion(root);
   const commandRunner = dependencies.commandRunner ?? run;
 
-  if (currentVersion === REVIEWED_NPM_VERSION) {
+  if (dependencies.archivePath !== undefined && dependencies.prepareArchive !== undefined) {
+    throw new Error("reviewed npm upgrade cannot select both archivePath and prepareArchive");
+  }
+
+  const explicitArchiveSource =
+    dependencies.archivePath !== undefined || dependencies.prepareArchive !== undefined;
+  if (currentVersion === REVIEWED_NPM_VERSION && !explicitArchiveSource) {
     const reviewed = verifyReviewedNpm(root);
     commandRunner("npm", ["--version"]);
     commandRunner("npx", ["--version"]);
     return reviewed;
   }
-  if (!REPLACEABLE_NPM_VERSIONS.has(currentVersion)) {
+  if (currentVersion !== REVIEWED_NPM_VERSION && !REPLACEABLE_NPM_VERSIONS.has(currentVersion)) {
     throw new Error(
       `npm@${currentVersion} is outside the reviewed upgrade path to npm@${REVIEWED_NPM_VERSION}`,
     );
   }
 
-  const prepared = (dependencies.prepareArchive ?? prepareReviewedNpmArchive)(commandRunner);
+  const prepared =
+    dependencies.archivePath !== undefined
+      ? (() => {
+          const archivePath = resolve(dependencies.archivePath);
+          verifyReviewedNpmArchive(archivePath);
+          return { archivePath, cleanup: () => undefined };
+        })()
+      : (dependencies.prepareArchive ?? prepareReviewedNpmArchive)(commandRunner);
   try {
     (dependencies.installArchive ?? installReviewedNpm)(prepared.archivePath, commandRunner);
     const reviewed = verifyReviewedNpm(root);
@@ -267,13 +265,23 @@ function argument(name: string): string {
   return value;
 }
 
+function optionalArgument(name: string): string | undefined {
+  const index = process.argv.indexOf(name);
+  const value = index >= 0 ? process.argv[index + 1] : undefined;
+  if (index >= 0 && (!value || value.startsWith("--"))) throw new Error(`${name} requires a value`);
+  return value;
+}
+
 function isMainModule(): boolean {
   return process.argv[1] ? fileURLToPath(import.meta.url) === resolve(process.argv[1]) : false;
 }
 
 if (isMainModule()) {
   try {
-    const result = upgradeBundledNpm(argument("--npm-root"));
+    const archivePath = optionalArgument("--archive");
+    const result = upgradeBundledNpm(argument("--npm-root"), {
+      ...(archivePath ? { archivePath } : {}),
+    });
     process.stdout.write(
       `Verified npm@${result.npmVersion} with ${Object.entries(result.packages)
         .map(([name, versions]) => `${name}@${versions.join(",")}`)

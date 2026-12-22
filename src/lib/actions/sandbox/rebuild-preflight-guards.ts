@@ -5,16 +5,20 @@ import {
   detectOpenShellStateRpcPreflightIssue,
   printOpenShellStateRpcIssue,
 } from "../../adapters/openshell/gateway-drift";
+import type { OpenShellRuntimeSelection } from "../../adapters/openshell/runtime-selection";
 import { CLI_NAME } from "../../cli/branding";
 import {
   checkGatewayRouteCompatibility,
   formatGatewayRouteConflict,
   type GatewayInferenceRoute,
   isAdvisoryGatewayRouteConflict,
+  preflightGatewayRouteDiscovery,
 } from "../../inference/gateway-route-compatibility";
+import { normalizeNativeLocalProviderAttachment } from "../../inference/native-local/contract";
 import { normalizeInferenceSelection } from "../../inference/selection";
 import { resolveSandboxGatewayName } from "../../onboard/gateway-binding";
 import { requireRuntimeProviderBundleForSandbox } from "../../onboard/runtime-provider/access";
+import { assertHermesPortableCommandUnavailable } from "../../onboard/experimental/portable-agent-lifecycle";
 import { CURRENT_RUNTIME_PROVIDER_BUNDLES } from "../../onboard/runtime-provider/current";
 import {
   type ManagedWorkloadRebuildHandoff,
@@ -29,6 +33,7 @@ import type { RebuildBail } from "./rebuild-credential-preflight";
 import type { RebuildSandboxEntry } from "./rebuild-flow-helpers";
 import type { RebuildVersionCheck } from "./rebuild-preflight-confirmation";
 import { printRebuildPreflightFailure } from "./rebuild-preflight-error";
+import { reconcileJournaledRebuildRecovery } from "./destroy-preflight";
 import { getRebuildCredentialEnvFromRegistry } from "./rebuild-resume-preflight";
 
 export interface RebuildRoutePreflightReceipt {
@@ -53,6 +58,10 @@ const defaultRouteDependencies: RebuildRouteRegistryDependencies = {
   load,
   save,
 };
+
+export function assertSandboxRebuildCommandAvailable(sandboxName: string): void {
+  assertHermesPortableCommandUnavailable(sandboxName, "sandbox:rebuild");
+}
 
 function normalizedRoute(entry: Partial<SandboxEntry>): GatewayInferenceRoute {
   const route = normalizeInferenceSelection(entry);
@@ -87,6 +96,32 @@ function hardRouteConflict(
 ): string | null {
   if (!route.provider || !route.model) {
     return "Prepared rebuild inference route is missing its provider or model.";
+  }
+  const target = sandboxes.find((entry) => entry.name === sandboxName);
+  if (target?.nativeLocalProviderAttachment !== undefined) {
+    const local = normalizeNativeLocalProviderAttachment(target.nativeLocalProviderAttachment);
+    if (
+      !local ||
+      !(target.agent === "langchain-deepagents-code"
+        ? local.agent === undefined
+        : target.agent === "hermes"
+          ? local.agent === "hermes"
+          : (target.agent === "openclaw" || target.agent === "pi") &&
+            local.agent === target.agent &&
+            !target.nimContainer) ||
+      local.sandboxName !== sandboxName ||
+      local.gatewayName !== gatewayName ||
+      local.provider !== route.provider
+    )
+      return "Native local provider authority does not match the rebuild target.";
+    const discovery = preflightGatewayRouteDiscovery({
+      gatewayName,
+      sandboxName,
+      route: { ...route, model: route.model },
+      sandboxes,
+      nativeLocalSelection: true,
+    });
+    return discovery.ok ? null : formatGatewayRouteConflict(discovery.result);
   }
   const compatibility = checkGatewayRouteCompatibility({
     gatewayName,
@@ -142,6 +177,8 @@ export function commitRebuildRoutePreflight(
     const migratedSandboxNames: string[] = [];
     for (const peer of Object.values(sandboxRegistry.sandboxes)) {
       if (
+        target.nativeLocalProviderAttachment !== undefined ||
+        peer.nativeLocalProviderAttachment !== undefined ||
         peer.name === input.sandboxName ||
         peer.provider !== targetRoute.provider ||
         !missingCredentialIdentity(peer.credentialEnv)
@@ -155,7 +192,11 @@ export function commitRebuildRoutePreflight(
         continue;
       }
       if (peerGatewayName !== input.gatewayName) continue;
-      const credentialEnv = getRebuildCredentialEnvFromRegistry(peer.provider, peer.credentialEnv);
+      const credentialEnv = getRebuildCredentialEnvFromRegistry(
+        peer.provider,
+        peer.credentialEnv,
+        peer.endpointUrl,
+      );
       if (!credentialEnv) continue;
       peer.credentialEnv = credentialEnv;
       migratedSandboxNames.push(peer.name);
@@ -260,13 +301,21 @@ export function revalidateManagedWorkloadRebuildBeforeDelete(
   };
 }
 
-export function checkRebuildGatewaySchemaPreflight(
+export async function checkRebuildGatewaySchemaPreflight(
   sandboxName: string,
   sb: RebuildSandboxEntry,
   bail: RebuildBail,
-): boolean {
-  const issue = detectOpenShellStateRpcPreflightIssue({
-    gatewayName: resolveSandboxGatewayName(sb),
+  runtimeSelection?: OpenShellRuntimeSelection,
+): Promise<boolean> {
+  const gatewayName = resolveSandboxGatewayName(sb);
+  if (runtimeSelection && runtimeSelection.gatewayName !== gatewayName) {
+    return bail(
+      `Rebuild gateway schema target '${gatewayName}' does not match the frozen OpenShell target '${runtimeSelection.gatewayName}'.`,
+    );
+  }
+  const issue = await detectOpenShellStateRpcPreflightIssue({
+    gatewayName,
+    ...(runtimeSelection ? { runtimeSelection } : {}),
   });
   if (issue) {
     printOpenShellStateRpcIssue(issue, {
@@ -285,10 +334,10 @@ export function checkRebuildGatewaySchemaPreflight(
 }
 
 export async function runRebuildGatewayIntentPreflight<T>(options: {
-  checkGatewaySchema: () => boolean;
+  checkGatewaySchema: () => boolean | Promise<boolean>;
   confirmIntent: () => Promise<T | null>;
 }): Promise<T | null> {
-  if (!options.checkGatewaySchema()) return null;
+  if (!(await options.checkGatewaySchema())) return null;
   return options.confirmIntent();
 }
 
@@ -309,26 +358,47 @@ export function getRebuildSandboxEntryOrBail(
   return sb;
 }
 
-/** Keep the pending baseline-policy transaction guard identical at every rebuild boundary. */
-export function blockRebuildOnPendingBaselineTransition(
-  sandboxEntry: RebuildSandboxEntry,
-  sandboxName: string,
+/** Block rebuild before any live-state probe or cleanup can bypass retained recovery. */
+export function blockRebuildOnRetainedSandboxRecovery(
+  sandbox: RebuildSandboxEntry,
   bail: RebuildBail,
 ): boolean {
-  const transition = sandboxEntry.baselineExclusionTransition;
-  if (!transition) return false;
+  const sandboxName = sandbox.name;
+  onboardSession.reconstructRetainedSandboxRecoveryFromPendingCreate(sandbox);
+  const retainedRecovery = onboardSession
+    .listRetainedSandboxRecoveryRecords()
+    .find((record) => record.sandboxName === sandboxName);
+  if (!retainedRecovery) return false;
 
-  const key = transition.exclusion.key;
-  printRebuildPreflightFailure(
-    `baseline policy ${transition.operation} for '${key}' needs repair before rebuild.`,
-    `Re-run: ${CLI_NAME} ${sandboxName} policy ${transition.operation} ${key}`,
-    `Pending baseline policy ${transition.operation} for '${key}' blocks rebuild.`,
-    bail,
-    1,
+  if (retainedRecovery.sandboxIdentityFingerprint === null) {
+    try {
+      const reconciled = reconcileJournaledRebuildRecovery(
+        sandbox,
+        onboardSession.listRetainedSandboxRecoveryRecords(),
+        { session: onboardSession, registry },
+      );
+      if (reconciled) {
+        console.log(
+          `  Cleared absent replacement recovery for '${sandboxName}'; resuming its saved rebuild.`,
+        );
+        return false;
+      }
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      bail(`Retained sandbox recovery blocks rebuild for '${sandboxName}'.`, 1);
+      return true;
+    }
+  }
+
+  console.error(
+    `  Rebuild cannot use retained sandbox '${sandboxName}' while recovery record '${retainedRecovery.recordId}' is unresolved. No sandbox or Docker resources were removed.`,
   );
+  console.error(
+    `  Run '${CLI_NAME} ${sandboxName} destroy --yes'. If the owning gateway reports the sandbox present or cannot determine presence, destroy removes nothing and preserves the recovery record.`,
+  );
+  bail(`Retained sandbox recovery blocks rebuild for '${sandboxName}'.`, 1);
   return true;
 }
-
 export function isSingleAgentRebuildSupported(
   sb: registry.SandboxEntry & { agents?: unknown[] },
   bail: RebuildBail,
@@ -365,6 +435,12 @@ export function acquireRebuildOnboardLock(
     );
     return null;
   }
+  try {
+    onboardSession.selectRebuildSession(sandboxName);
+  } catch (error) {
+    onboardSession.releaseOnboardLock();
+    throw error;
+  }
   let released = false;
   const release = () => {
     if (released) return;
@@ -386,7 +462,7 @@ export function expectedRebuildEntryAfterVersionCheck(
   confirmedEntrySnapshot: string,
   versionCheck: RebuildVersionCheck,
 ): RebuildSandboxEntry {
-  if (versionCheck.detectionMethod !== "ssh-exec" || versionCheck.sandboxVersion === null) {
+  if (versionCheck.detectionMethod !== "openshell-exec" || versionCheck.sandboxVersion === null) {
     return confirmedEntry;
   }
   const expectedEntry = JSON.parse(confirmedEntrySnapshot) as RebuildSandboxEntry;

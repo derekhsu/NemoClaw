@@ -5,7 +5,6 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import type { ExecutionEvidence } from "../registry/parity-evidence.ts";
 import { redactString } from "./redaction.ts";
 
 export type TargetContract = string | readonly string[];
@@ -132,24 +131,37 @@ export class ArtifactSink {
   async writeText(relativePath: string, text: string): Promise<string> {
     const target = this.pathFor(relativePath);
     await fs.mkdir(path.dirname(target), { recursive: true });
-    await fs.writeFile(target, redactString(text, this.redactionValues), "utf8");
+    await fs.writeFile(target, this.redact(text), "utf8");
     return target;
   }
 
-  async writeJson(relativePath: string, value: unknown): Promise<string> {
-    return this.writeText(relativePath, `${JSON.stringify(value, null, 2)}\n`);
+  redact(text: string): string {
+    return redactString(text, this.redactionValues);
   }
 
-  async writeExecutionEvidence(resultId: string, evidence: ExecutionEvidence): Promise<string> {
-    if (!/^[a-z0-9][a-z0-9-]{0,127}$/u.test(resultId)) {
-      throw new Error(`execution result id is not artifact-safe: ${resultId}`);
-    }
-    if (resultId !== evidence.resultId) {
-      throw new Error(
-        `execution result id '${resultId}' does not match evidence result '${evidence.resultId}'`,
-      );
-    }
-    return this.writeJson(path.join("execution", `${resultId}.json`), evidence);
+  async writeJson(relativePath: string, value: unknown): Promise<string> {
+    // Redact decoded values before encoding so escaping cannot hide a secret or
+    // let a text replacement consume JSON syntax. Preserve property-name context.
+    const redacted = JSON.parse(JSON.stringify(value), (key, entry: unknown) => {
+      if (entry !== null && typeof entry === "object") {
+        return Array.isArray(entry)
+          ? entry
+          : Object.fromEntries(
+              Object.entries(entry).map(([name, item]) => [this.redact(name), item]),
+            );
+      }
+      const prefix = `${key}="`;
+      const context = `${prefix}${String(entry)}"`;
+      const result = this.redact(context);
+      if (result === context) return entry;
+      return result.startsWith(prefix) && result.endsWith('"')
+        ? result.slice(prefix.length, -1)
+        : "<REDACTED>";
+    });
+    const target = this.pathFor(relativePath);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, `${JSON.stringify(redacted, null, 2)}\n`, "utf8");
+    return target;
   }
 }
 

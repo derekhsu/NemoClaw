@@ -1,4 +1,4 @@
-#!/usr/bin/env -S node --experimental-strip-types
+#!/usr/bin/env node
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -27,6 +27,12 @@
 //   NEMOCLAW_OPENCLAW_OTEL, NEMOCLAW_OPENCLAW_OTEL_ENDPOINT,
 //   NEMOCLAW_OPENCLAW_OTEL_SERVICE_NAME, NEMOCLAW_OPENCLAW_OTEL_SAMPLE_RATE,
 //   NEMOCLAW_MANAGED_IMAGE_CAPABILITY_UNION.
+
+import { nativeHostedAgentConfig } from "../src/lib/inference/native-provider/agent-config.ts";
+import { nativeLocalCredentialReference } from "../src/lib/inference/native-local/agent-config.ts";
+
+import { hasProviderlessInferenceEnvironment } from "../src/lib/providerless-inference.ts";
+import { managedInferenceApiKey } from "../src/lib/inference-credential.ts";
 
 import {
   chmodSync,
@@ -113,7 +119,7 @@ const MANAGED_INFERENCE_HOSTNAME = "inference.local";
 // NemoClaw hands off this config.
 // NemoClaw does not own that runtime, so this is a generator-side mitigation,
 // not a source fix.
-// The runtime-overrides E2E validates this object with the pinned OpenClaw CLI;
+// The managed-image security E2E loads this value through the pinned OpenClaw CLI;
 // that does not prove live token reduction, so keep #4781 open. Remove this
 // override only after a newer pinned OpenClaw runtime has managed-inference
 // regression evidence that `/compact` completes and leaves a no-larger active
@@ -150,14 +156,15 @@ export const MANAGED_IMAGE_OPENCLAW_MESSAGING_CAPABILITIES = [
 // messaging manifests. Keep those bundled entrypoints explicitly inert without
 // representing them as activatable managed-image capabilities.
 export const MANAGED_IMAGE_OPENCLAW_BUNDLED_INERT_CAPABILITIES = [
-  { channelId: "imessage", pluginId: "imessage" },
   { channelId: "a2a", pluginId: "a2a" },
   { channelId: "reef", pluginId: "reef" },
+  { channelId: "x", pluginId: "x" },
 ] as const;
 const MANAGED_IMAGE_OPENCLAW_NEUTRAL_CAPABILITIES = [
   ...MANAGED_IMAGE_OPENCLAW_MESSAGING_CAPABILITIES,
   ...MANAGED_IMAGE_OPENCLAW_BUNDLED_INERT_CAPABILITIES,
 ] as const;
+// The managed image preinstalls these optional plugins and keeps them disabled until selected.
 const MANAGED_IMAGE_OPENCLAW_PLUGIN_IDS = [
   ...MANAGED_IMAGE_OPENCLAW_NEUTRAL_CAPABILITIES.map(({ pluginId }) => pluginId),
   "diagnostics-otel",
@@ -689,6 +696,8 @@ const REASONING_EFFORT_PROVIDER = "compatible-endpoint";
 function buildReasoningEffortParams(env: Env): JsonObject {
   const raw = (env.NEMOCLAW_REASONING_EFFORT || "").trim().toLowerCase();
   const upstreamProvider = (env.NEMOCLAW_UPSTREAM_PROVIDER || "").trim();
+  if (["routed", "nvidia-router"].includes(upstreamProvider.toLowerCase().replaceAll("_", "-")))
+    throw new Error("Model Router has been removed; choose a supported inference provider.");
   if (!raw || raw === REASONING_EFFORT_DEFAULT) return {};
   if (upstreamProvider !== REASONING_EFFORT_PROVIDER) return {};
   if (!REASONING_EFFORT_VALUES.includes(raw)) {
@@ -799,11 +808,14 @@ export function buildManagedInferenceSafeguardCompaction(
 }
 
 export function buildConfig(env: Env = process.env): JsonObject {
+  const runtimeProviderAttachment = usesRuntimeProviderAttachment(env);
+  const providerless = runtimeProviderAttachment || hasProviderlessInferenceEnvironment(env);
   const proxyHost = env.NEMOCLAW_PROXY_HOST || "10.200.0.1";
   const proxyPort = env.NEMOCLAW_PROXY_PORT || "3128";
   const proxyUrl = `http://${proxyHost}:${proxyPort}`;
   const emitOpenClawManagedProxy = truthyEnvDefault(env, "NEMOCLAW_OPENCLAW_MANAGED_PROXY", true);
   const model = env.NEMOCLAW_MODEL as string;
+  if (!providerless && !model) throw new Error("NEMOCLAW_MODEL is required");
   const rawChatUiUrl = env.CHAT_UI_URL || "";
   let chatUiUrl = rawChatUiUrl || `http://127.0.0.1:${DEFAULT_DASHBOARD_PORT}`;
   const gatewayPort = resolveGatewayPort(env, chatUiUrl);
@@ -847,10 +859,7 @@ export function buildConfig(env: Env = process.env): JsonObject {
     agentHeartbeat = "";
   }
 
-  const runtimeProviderAttachment = usesRuntimeProviderAttachment(env);
-  // Model-specific setups match the build-time provider route, which a
-  // runtime-attached provider does not have.
-  const modelSpecificSetups = runtimeProviderAttachment
+  const modelSpecificSetups = providerless
     ? []
     : matchingModelSpecificSetups(
         "openclaw",
@@ -896,6 +905,8 @@ export function buildConfig(env: Env = process.env): JsonObject {
     maxSearchLimit: 20,
   };
   const upstreamProvider = (env.NEMOCLAW_UPSTREAM_PROVIDER || "").trim();
+  if (["routed", "nvidia-router"].includes(upstreamProvider.toLowerCase().replaceAll("_", "-")))
+    throw new Error("Model Router has been removed; choose a supported inference provider.");
   const openclawTools: JsonObject = {
     ...openclawToolOverrides,
     alsoAllow: ["bundle-mcp"],
@@ -907,9 +918,8 @@ export function buildConfig(env: Env = process.env): JsonObject {
     // search/describe/call surface even for models whose hosted route still
     // needs the legacy direct-tool compatibility override.
     //
-    // A runtime-attached provider keeps Tool Search off, the value the
-    // standard image's default Nemotron setup produced before #33, until a
-    // live trajectory shows the attached models need another mode.
+    // A runtime-attached provider keeps Tool Search off until a live
+    // trajectory shows the attached models need another mode.
     toolSearch:
       toolDisclosure === "direct" || runtimeProviderAttachment
         ? false
@@ -1008,22 +1018,25 @@ export function buildConfig(env: Env = process.env): JsonObject {
       maxTokens,
     });
   }
-  const providers: JsonObject = runtimeProviderAttachment
-    ? {}
-    : {
-        [providerKey]: {
-          baseUrl: inferenceBaseUrl,
-          apiKey: "unused",
-          api: inferenceApi,
-          timeoutSeconds: agentTimeout,
-          models: providerModels,
-        },
-      };
+  const nativeHosted = nativeHostedAgentConfig(upstreamProvider, inferenceBaseUrl);
+  const nativeLocal = ["ollama-local", "vllm-local", "llama-cpp-local"].includes(upstreamProvider)
+    ? nativeLocalCredentialReference(upstreamProvider, inferenceBaseUrl, "openclaw")
+    : null;
+  const providers = {
+    [providerKey]: {
+      baseUrl: inferenceBaseUrl,
+      apiKey:
+        nativeHosted?.apiKey ?? nativeLocal ?? managedInferenceApiKey(inferenceBaseUrl, "unused"),
+      ...(nativeHosted?.headers ? { headers: nativeHosted.headers } : {}),
+      api: inferenceApi,
+      timeoutSeconds: agentTimeout,
+      models: providerModels,
+    },
+  };
 
   const pluginEntries: JsonObject = {
     bonjour: { enabled: false },
-    // OpenClaw 2026.9.x blocks conversation hooks on non-bundled plugins
-    // unless they opt in through plugins.entries.<id>.hooks.
+    // OpenClaw requires this opt-in for non-bundled prompt and lifecycle hooks.
     nemoclaw: { enabled: true, hooks: { allowConversationAccess: true } },
   };
   const managedImageCapabilityUnion = readBooleanBuildFlag(
@@ -1042,7 +1055,9 @@ export function buildConfig(env: Env = process.env): JsonObject {
   const webSearchProvider =
     env.NEMOCLAW_WEB_SEARCH_ENABLED === "1" ? resolveWebSearchProvider(env) : undefined;
 
-  const plugins: JsonObject = { entries: pluginEntries };
+  const plugins: JsonObject = {
+    entries: pluginEntries,
+  };
   const pluginLoadPaths: string[] = [];
   for (const plugin of openclawPlugins) {
     pluginEntries[plugin.id] = { enabled: true };
@@ -1055,7 +1070,7 @@ export function buildConfig(env: Env = process.env): JsonObject {
   }
 
   const agentDefaults: JsonObject = {
-    ...(runtimeProviderAttachment ? {} : { model: { primary: primaryModelRef } }),
+    ...(providerless ? {} : { model: { primary: primaryModelRef } }),
     timeoutSeconds: agentTimeout,
     ...(agentHeartbeat ? { heartbeat: { every: agentHeartbeat, isolatedSession: true } } : {}),
     skipBootstrap: true,
@@ -1063,6 +1078,13 @@ export function buildConfig(env: Env = process.env): JsonObject {
   };
   if (Object.keys(extraAgentsPayload.defaults.subagents).length > 0) {
     agentDefaults.subagents = extraAgentsPayload.defaults.subagents;
+  }
+  // OpenClaw 10.5 retires roster default markers. Preserve the primary agent's
+  // ambient responsibilities when the roster contains secondary agents.
+  if (extraAgents.length > 0) {
+    agentDefaults.systemAgent = { agentId: "main" };
+    agentDefaults.sessionStore = { agentId: "main" };
+    agentDefaults.heartbeat ??= { agentId: "main" };
   }
 
   // OpenClaw 2026.9.1 retired the configurable reserveTokens and
@@ -1076,7 +1098,7 @@ export function buildConfig(env: Env = process.env): JsonObject {
     ? structuredClone(MANAGED_INFERENCE_SAFEGUARD_COMPACTION)
     : buildManagedInferenceSafeguardCompaction(
         providerKey,
-        upstreamProvider,
+        env.NEMOCLAW_UPSTREAM_PROVIDER,
         inferenceBaseUrl,
         env.NEMOCLAW_SERVING_PRESET,
         contextWindow,
@@ -1095,20 +1117,23 @@ export function buildConfig(env: Env = process.env): JsonObject {
 
   const config: JsonObject = {
     agents: {
+      ...(extraAgents.length > 0 ? { ownership: "explicit" } : {}),
       defaults: agentDefaults,
       entries: buildAgentEntries(extraAgents, extraAgentsPayload.main),
     },
-    // Sandbox egress is default-deny, so the remote model catalog refresh
-    // can never succeed. Keep the pinned provider models instead of paying a
-    // guaranteed-failing fetch on every gateway start.
-    models: { mode: "merge", providers, catalogRefresh: { enabled: false } },
+    ...(extraAgents.length > 0 ? { talk: { agentId: "main" } } : {}),
+    // Sandbox egress is default-deny, so the remote model catalog refresh can
+    // never succeed. Keep the pinned provider models instead of paying a
+    // guaranteed-failing fetch on every gateway start (#2).
+    ...(providerless
+      ? {}
+      : { models: { mode: "merge", providers, catalogRefresh: { enabled: false } } }),
     channels,
     tools: openclawTools,
-    // NemoClaw bakes a reviewed, image-only configuration: the managed
-    // runtime must not reach the npm registry for an update check on start.
-    // Upstream delegates lifecycle to the native agent and no longer emits
-    // this key; the fork keeps the explicit off switch as its image-only
-    // lifecycle boundary.
+    // NemoClaw bakes a reviewed, image-only configuration: the managed runtime
+    // must not reach the npm registry for an update check on start. Upstream v0
+    // delegates lifecycle to the native agent and no longer emits this key; the
+    // fork keeps the explicit off switch as its image-only lifecycle boundary.
     update: { checkOnStart: false },
     plugins,
     gateway: {
@@ -1120,19 +1145,14 @@ export function buildConfig(env: Env = process.env): JsonObject {
       },
       trustedProxies: ["127.0.0.1", "::1"],
       auth: { token: "" },
-      // Restart-class config changes (plugins.installs, models.pricing,
-      // unrecognized keys, ...) must not let the gateway SIGUSR1-restart
-      // itself: in containers the in-process restart path can fail and park
-      // the process alive with no HTTP listener, which the PID-wait respawn
-      // loop in nemoclaw-start.sh cannot observe (#4710). Off mode makes the
-      // gateway ignore plan-driven reloads; NemoClaw applies restart-class
-      // changes through sandbox rebuild or `nemoclaw <name> recover` instead.
-      // Removal condition (also for the serving watchdog in
-      // nemoclaw-start.sh): once the pinned OpenClaw release exits non-zero
-      // when a failed in-process restart cannot re-bind its listener — so the
-      // respawn loop sees the death — this pin can revert to the default
-      // reload mode after a wedge drill proves no regression.
-      reload: { mode: "off" },
+      // Agent entries must reach the live gateway after creation (#13268).
+      // Hybrid mode applies those changes through OpenClaw's hot reload.
+      // Google Chat retains its channel-owned reload-off override to preserve
+      // webhook routes; its agent activation repair is tracked in #13274.
+      // Restart-class changes retain the container fresh-process patch in
+      // patch-openclaw-container-restart.mts; do not restore the in-process
+      // restart path that could leave a process without a listener (#4710).
+      reload: { mode: "hybrid" },
     },
   };
 
@@ -1161,39 +1181,83 @@ export function buildConfig(env: Env = process.env): JsonObject {
   if (webSearchProvider) {
     // OpenClaw 2026.5.x keeps provider-owned credentials under
     // plugins.entries.<provider>.config rather than inline on tools.web.search.
-    // Brave is installed externally during the image build; Tavily ships as a
-    // bundled OpenClaw extension. Both use the same plugin-scoped config shape.
+    // Both providers use the same plugin-scoped configuration shape.
     const credentialEnv = WEB_SEARCH_PROVIDERS[webSearchProvider].credentialEnv;
     tools.web.search = { enabled: true, provider: webSearchProvider };
     config.plugins.entries[webSearchProvider] = {
       enabled: true,
-      config: { webSearch: { apiKey: `openshell:resolve:env:${credentialEnv}` } },
+      config: {
+        webSearch: { apiKey: `openshell:resolve:env:${credentialEnv}` },
+      },
     };
   }
 
   return config;
 }
 
-function preserveExistingPluginInstalls(config: JsonObject, configPath: string): void {
-  let existing: unknown;
+function boundedOpenClawMetadataText(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value === value.trim() &&
+    Buffer.byteLength(value, "utf8") <= 256 &&
+    !/[\0\r\n]/u.test(value)
+  );
+}
+
+function readExistingOpenClawConfig(configPath: string): JsonObject | null {
+  let value: unknown;
   try {
-    existing = JSON.parse(readFileSync(configPath, "utf-8"));
+    value = JSON.parse(readFileSync(configPath, "utf-8"));
   } catch {
-    return;
+    return null;
   }
-  if (!isObject(existing)) {
-    return;
+  return isObject(value) ? value : null;
+}
+
+function openClawContinuityMetadata(value: unknown): JsonObject | null {
+  if (!isObject(value) || !boundedOpenClawMetadataText(value.lastTouchedVersion)) {
+    return null;
   }
+  return {
+    lastTouchedVersion: value.lastTouchedVersion,
+  };
+}
+
+function preserveExistingOpenClawState(config: JsonObject, configPath: string): void {
+  const existing = readExistingOpenClawConfig(configPath);
+
+  // OpenClaw 2026.7 rejects a regenerated config that drops the write
+  // metadata carried by its last-known-good snapshot, then restores the old
+  // config with `missing-meta-vs-last-good`. The final image-generation pass
+  // can leave the active file without metadata while its exact OpenClaw-owned
+  // `.bak` retains it, so prefer the active value and otherwise inspect only
+  // that one fixed backup path. OpenClaw 2026.9.1 rejects the legacy
+  // `lastTouchedAt` key, so carry forward only the bounded version field;
+  // every NemoClaw-owned routing field still comes from the managed profile.
+  const continuityMeta =
+    openClawContinuityMetadata(existing?.meta) ??
+    openClawContinuityMetadata(readExistingOpenClawConfig(`${configPath}.bak`)?.meta);
+  if (continuityMeta) config.meta = continuityMeta;
+
+  if (!existing) return;
   const existingPlugins = existing.plugins;
   if (!isObject(existingPlugins)) {
     return;
+  }
+  const currentPlugins = config.plugins;
+  if (Array.isArray(existingPlugins.allow)) {
+    currentPlugins.allow = unique([
+      ...(Array.isArray(currentPlugins.allow) ? currentPlugins.allow : []),
+      ...existingPlugins.allow.filter(
+        (pluginId): pluginId is string => typeof pluginId === "string",
+      ),
+    ]);
   }
   const existingInstalls = existingPlugins.installs;
   if (!isObject(existingInstalls) || Object.keys(existingInstalls).length === 0) {
     return;
   }
-
-  const currentPlugins = config.plugins;
   if (!isObject(currentPlugins.installs)) {
     currentPlugins.installs = {};
   }
@@ -1203,7 +1267,7 @@ function preserveExistingPluginInstalls(config: JsonObject, configPath: string):
 export function writeOpenClawConfig(): void {
   const config = buildConfig();
   const configPath = expandUser("~/.openclaw/openclaw.json");
-  preserveExistingPluginInstalls(config, configPath);
+  preserveExistingOpenClawState(config, configPath);
   mkdirSync(dirname(configPath), { recursive: true });
   writeFileSync(configPath, JSON.stringify(config, null, 2));
   chmodSync(configPath, 0o600);

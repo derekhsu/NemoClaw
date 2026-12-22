@@ -31,9 +31,10 @@ export interface OnboardRuntimeDeps {
   createSession(overrides?: Partial<Session>): Session;
   saveSession(session: Session): Session;
   updateSession(mutator: (session: Session) => Session | void): Session;
-  markStepStarted(stepName: string): Session;
+  markStepStarted(stepName: string, updates?: SessionUpdates): Session;
   markStepComplete(stepName: string, updates?: SessionUpdates): Session;
   markStepSkipped(stepName: string): Session;
+  markStepRejected?(stepName: string): Session;
   markStepFailed(stepName: string, message?: string | null): Session;
   completeSession(updates?: SessionUpdates, options?: CompleteSessionOptions): Session;
   filterSafeUpdates(updates: SessionUpdates): Partial<Session>;
@@ -76,6 +77,7 @@ function defaultDeps(): OnboardRuntimeDeps {
     markStepStarted: onboardSession.markStepStarted,
     markStepComplete: onboardSession.markStepComplete,
     markStepSkipped: onboardSession.markStepSkipped,
+    markStepRejected: onboardSession.markStepRejected,
     markStepFailed: onboardSession.markStepFailed,
     completeSession: onboardSession.completeSession,
     filterSafeUpdates: onboardSession.filterSafeUpdates,
@@ -149,8 +151,16 @@ export class OnboardRuntime {
     return session;
   }
 
-  async markStepStarted(stepName: string): Promise<Session> {
-    return this.deps.markStepStarted(stepName);
+  async markStepStarted(stepName: string, updates: SessionUpdates = {}): Promise<Session> {
+    const fields = Object.keys(this.deps.filterSafeUpdates(updates));
+    const updated = this.deps.markStepStarted(stepName, updates);
+    if (fields.length > 0) {
+      this.emit("context.updated", updated, {
+        step: stepName,
+        metadata: { fields },
+      });
+    }
+    return updated;
   }
 
   async markStepComplete(stepName: string, updates: SessionUpdates = {}): Promise<Session> {
@@ -167,6 +177,10 @@ export class OnboardRuntime {
       });
     }
     return updated;
+  }
+
+  async markStepRejected(stepName: string): Promise<Session> {
+    return this.deps.markStepRejected?.(stepName) ?? this.deps.markStepSkipped(stepName);
   }
 
   async markStepSkipped(stepName: string): Promise<Session> {
@@ -203,6 +217,7 @@ export class OnboardRuntime {
     const enteredAt = this.deps.now();
     const updated = this.deps.updateSession((session) => {
       session.machine = snapshotFor(to, enteredAt, session.machine.revision + 1);
+      onboardSession.syncCheckpointMachineState(session, to, enteredAt);
       if (to === "failed") {
         session.status = "failed";
       } else if (to === "complete") {
@@ -259,6 +274,7 @@ export class OnboardRuntime {
         session.resumable = false;
         session.failure = null;
         session.machine = snapshotFor("complete", enteredAt, session.machine.revision + 1);
+        onboardSession.syncCheckpointMachineState(session, "complete", enteredAt);
         return session;
       });
     }
@@ -377,6 +393,7 @@ export class OnboardRuntime {
         recordedAt,
       });
       session.machine = snapshotFor("failed", recordedAt, session.machine.revision + 1);
+      onboardSession.syncCheckpointMachineState(session, "failed", recordedAt);
       return session;
     });
 

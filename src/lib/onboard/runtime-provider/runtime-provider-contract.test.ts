@@ -3,7 +3,10 @@
 
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   MANAGED_STARTUP_E2E_CORPORATE_CA_PEM,
   managedStartupE2eProfile,
@@ -15,12 +18,14 @@ import {
 import { requireInferenceSetRuntimeAuthority } from "../../actions/inference-set-provider";
 import { removeSandboxImage } from "../../actions/sandbox/destroy";
 import { executeSandboxDestroy } from "../../actions/sandbox/destroy-execution";
+import { SANDBOX_DESTROY_TIMEOUT_MS } from "../../actions/sandbox/destroy-gateway";
 import { startSandbox } from "../../actions/sandbox/start";
 import { stopSandbox } from "../../actions/sandbox/stop";
+import { withCurrentPortableHostFence } from "../../state/portable-uninstall-retirement";
 import { loadAgent } from "../../agent/defs";
+import * as registry from "../../state/registry";
 import type { SandboxEntry, SandboxWorkloadReceipt } from "../../state/registry/types";
 import { cloneSandboxWorkloadReceipt } from "../../state/registry/workload";
-import { createDockerManagedBootstrapSurface } from "../managed-bootstrap/docker-runtime";
 import { MANAGED_IMAGE_REPOSITORIES } from "../managed-image/contract";
 import {
   encodeManagedStartupProfile,
@@ -41,6 +46,7 @@ import {
   RuntimeProviderRegistrationError,
   RuntimeProviderSelectionError,
   requireRuntimeProviderHostLocalInferenceOperation,
+  requireRuntimeProviderReadOnlyHostMounts,
   resolveRuntimeProviderBundle,
 } from "./registry";
 
@@ -50,6 +56,18 @@ const PORTABLE_PROFILE = {
     platforms: ["linux/amd64", "linux/arm64"],
     startupProfileContractVersions: [1],
     capabilityContractVersions: [1],
+  },
+  portableAgentRuntimeSupport: {
+    exactDigestReferences: true,
+    agents: ["hermes"],
+    platforms: ["linux/amd64", "linux/arm64"],
+    contractVersions: [1],
+    capabilityContractVersions: [1],
+    tokenizedStartupCommands: true,
+    openshellSandboxCommand: true,
+    openshellNonRootIdentity: true,
+    openshellWorkspaceOwnership: true,
+    ownerOnlyPrivateState: true,
   },
   hostArchitectures: ["amd64", "arm64"],
   managedImageSelectionPolicy: "require-managed",
@@ -71,6 +89,15 @@ const MANAGED_RECEIPT = {
   encodedProfile: ENCODED_PROFILE,
   startupProfileSha256: PROFILE_SHA256,
   credentialProxyReplayRequired: false,
+  shared: true,
+} as const satisfies SandboxWorkloadReceipt;
+
+const EXTERNAL_IMAGE_RECEIPT = {
+  schemaVersion: 1,
+  kind: "external-image",
+  reference: `ghcr.io/example/downstream-openclaw@sha256:${"d".repeat(64)}`,
+  platform: "linux/amd64",
+  runtimeImageContentId: `sha256:${"e".repeat(64)}`,
   shared: true,
 } as const satisfies SandboxWorkloadReceipt;
 
@@ -112,30 +139,37 @@ function expectSupportedSurface<T extends { readonly supported: boolean }>(
 }
 
 describe("RuntimeProviderBundle registry contract", () => {
-  it("keeps the production selectable set limited to complete Docker and Kubernetes bundles", () => {
-    expect(Object.keys(CURRENT_RUNTIME_PROVIDER_BUNDLES)).toEqual(["docker", "kubernetes"]);
-    for (const [providerId, bundle] of Object.entries(CURRENT_RUNTIME_PROVIDER_BUNDLES)) {
+  it("registers every production-selectable provider as one complete bundle", () => {
+    expect(Object.keys(CURRENT_RUNTIME_PROVIDER_BUNDLES)).toEqual([
+      "docker",
+      "kubernetes",
+      "podman",
+    ]);
+    Object.entries(CURRENT_RUNTIME_PROVIDER_BUNDLES).forEach(([providerId, bundle]) => {
       expect(bundle.identity.id).toBe(providerId);
-      for (const surface of [
-        "plan",
-        "capabilities",
-        "preflightDoctor",
-        "gateway",
-        "workload",
-        "hostLocalInference",
-        "lifecycle",
-        "mutationAuthority",
-        "bootstrap",
-        "snapshot",
-        "recovery",
-        "cleanup",
-        "containerEngine",
-      ] as const) {
-        expect(bundle[surface].providerId, `${providerId}.${surface}`).toBe(providerId);
-      }
-      expect(bundle.bootstrap).toMatchObject({ supported: providerId === "docker" });
+      expect(
+        (
+          [
+            "plan",
+            "capabilities",
+            "preflightDoctor",
+            "gateway",
+            "workload",
+            "hostLocalInference",
+            "lifecycle",
+            "mutationAuthority",
+            "bootstrap",
+            "snapshot",
+            "recovery",
+            "cleanup",
+            "containerEngine",
+          ] as const
+        ).every((surface) => Object.is(bundle[surface].providerId, providerId)),
+      ).toBe(true);
+      const managedLocalProvider = providerId === "docker" || providerId === "podman";
+      expect(bundle.bootstrap).toMatchObject({ supported: false });
       expect(bundle.snapshot).toMatchObject(
-        providerId === "docker"
+        managedLocalProvider
           ? {
               supported: true,
               capabilities: {
@@ -146,8 +180,9 @@ describe("RuntimeProviderBundle registry contract", () => {
             }
           : { supported: false },
       );
-      expect(bundle.recovery).toMatchObject({ supported: false });
-    }
+      expect(bundle.recovery).toMatchObject({ supported: providerId === "podman" });
+      expect(bundle.workload.profile.portableAgentRuntimeSupport).toBeUndefined();
+    });
     expect(CURRENT_RUNTIME_PROVIDER_BUNDLES.docker?.capabilities.hostLocalInference).toBe(true);
     expect(CURRENT_RUNTIME_PROVIDER_BUNDLES.docker?.hostLocalInference).toMatchObject({
       supported: true,
@@ -161,26 +196,27 @@ describe("RuntimeProviderBundle registry contract", () => {
     });
   });
 
-  it("registers the production Docker bootstrap surface through the same bundle registry", () => {
-    const docker = createDockerRuntimeProviderBundle();
-    const providers = createRuntimeProviderBundleRegistry([
-      [
-        "docker",
-        {
-          ...docker,
-          bootstrap: createDockerManagedBootstrapSurface(),
-        },
-      ],
-    ]);
+  it("declares and enforces read-only host-mount support per runtime provider", () => {
+    const docker = CURRENT_RUNTIME_PROVIDER_BUNDLES.docker!;
+    const kubernetes = CURRENT_RUNTIME_PROVIDER_BUNDLES.kubernetes!;
 
-    expect(providers.docker?.bootstrap).toMatchObject({
-      providerId: "docker",
+    expect(docker.capabilities.readOnlyHostMounts).toEqual({
       supported: true,
+      hostPlatforms: ["linux"],
     });
-    expect(CURRENT_RUNTIME_PROVIDER_BUNDLES.docker?.bootstrap).toMatchObject({
-      providerId: "docker",
-      supported: true,
+    expect(kubernetes.capabilities.readOnlyHostMounts).toMatchObject({
+      supported: false,
+      reason: expect.stringMatching(/Kubernetes hostPath semantics/u),
     });
+    expect(requireRuntimeProviderReadOnlyHostMounts(docker, "linux")).toBe(
+      docker.capabilities.readOnlyHostMounts,
+    );
+    expect(() => requireRuntimeProviderReadOnlyHostMounts(docker, "darwin")).toThrow(
+      /provider 'docker'.*not qualified.*'darwin'/u,
+    );
+    expect(() => requireRuntimeProviderReadOnlyHostMounts(kubernetes, "linux")).toThrow(
+      /provider 'kubernetes'.*Kubernetes hostPath semantics/u,
+    );
   });
 
   it("deeply clones and freezes every registered nested value", () => {
@@ -191,80 +227,39 @@ describe("RuntimeProviderBundle registry contract", () => {
     expect(Object.isFrozen(registry)).toBe(true);
     expect(Object.isFrozen(registered)).toBe(true);
     expect(Object.isFrozen(registered.workload.profile)).toBe(true);
+    expect(Object.isFrozen(registered.workload.profile.portableAgentRuntimeSupport)).toBe(true);
+    expect(Object.isFrozen(registered.workload.profile.portableAgentRuntimeSupport!.agents)).toBe(
+      true,
+    );
     const support = registered.workload.profile.support;
     expect(support).not.toBeNull();
     expect(Object.isFrozen(support!.platforms)).toBe(true);
     expectSupportedSurface(registered.lifecycle);
-    expect(Object.isFrozen(registered.lifecycle.start)).toBe(true);
-    expect(Object.isFrozen(registered.lifecycle.verifyStarted)).toBe(true);
     expect(registered).not.toBe(source);
-    expect(registered.lifecycle.start).not.toBe(source.lifecycle.start);
-    expect(registered.lifecycle.verifyStarted).not.toBe(source.lifecycle.verifyStarted);
     expect(() => {
       (registered.workload.profile.hostArchitectures as string[]).push("s390x");
     }).toThrow(TypeError);
-    expect(() => {
-      (registered.capabilities as { directLifecycle: boolean }).directLifecycle = false;
-    }).toThrow(TypeError);
   });
 
-  it("registers an MXC-style managed-bootstrap provider through the bundle surface", () => {
+  it("rejects incomplete portable runtime capability advertisements (#11079)", () => {
     const bundle = mxcBundle();
-    const createLifecycle = vi.fn(() => ({
-      launchArgv: ["mxc", "create"],
-      patch: {
-        maybeApplyDuringCreate: vi.fn(),
-        createFailureMessage: vi.fn(() => null),
-        exitOnPatchError: vi.fn(),
-        rollbackManagedStartupAfterCreateFailure: vi.fn(),
-        ensureApplied: vi.fn(),
-        waitForSupervisorReconnectIfNeeded: vi.fn(),
-        commitAfterReady: vi.fn(),
-        selectedMode: vi.fn(() => null),
-        printReadinessFailureIfEnabled: vi.fn(),
-        verifyGpuOrExit: vi.fn(async (verify) => verify("alpha")),
-      },
-      recoverUnfinished: vi.fn(async () => ({ receipts: [], failures: [] })),
-      prepareNetwork: vi.fn(async () => undefined),
-      runCreate: vi.fn(),
-    }));
-    const createOnboardRouting = vi.fn(() => ({
-      nativeFallbackHasCleanBaseline: false,
-      inspectNativeRuntime: vi.fn(() => null),
-      isNativeCreateRoutingFailure: vi.fn(() => false),
-      isTrustedNativeRuntimeError: vi.fn(() => false),
-      isNativeReadinessRoutingFailure: vi.fn(() => false),
-      prepareCompatibilityLaunch: vi.fn(() => ({ createArgv: [], registryImageRef: null })),
-    }));
-    const createAuthorityStore = vi.fn(() => ({
-      recordPreparedAuthority: vi.fn(),
-    }));
-    const providers = createRuntimeProviderBundleRegistry([
-      [
-        "mxc",
-        replaceSurface(bundle, "bootstrap", {
-          providerId: "mxc",
-          supported: true,
-          createAuthorityStore,
-          createLifecycle,
-          createOnboardRouting,
-        }),
-      ],
-    ]);
-    const registered = providers.mxc!;
-    expectSupportedSurface(registered.bootstrap);
+    const support = bundle.workload.profile.portableAgentRuntimeSupport!;
+    const { openshellSandboxCommand: _openshellSandboxCommand, ...incomplete } = support;
 
-    const routing = registered.bootstrap.createOnboardRouting({
-      sandboxName: "alpha",
-      openshellArgv: (args) => args,
-      nativeFallbackEnabled: false,
-    });
-
-    expect(registered.identity.id).toBe("mxc");
-    expect(routing.nativeFallbackHasCleanBaseline).toBe(false);
-    expect(createOnboardRouting).toHaveBeenCalledOnce();
-    expect(createAuthorityStore).not.toHaveBeenCalled();
-    expect(createLifecycle).not.toHaveBeenCalled();
+    expect(() =>
+      createRuntimeProviderBundleRegistry([
+        [
+          "mxc",
+          replaceSurface(bundle, "workload", {
+            ...bundle.workload,
+            profile: {
+              ...bundle.workload.profile,
+              portableAgentRuntimeSupport: incomplete,
+            },
+          }),
+        ],
+      ]),
+    ).toThrow(/must declare portable agent runtime openshellSandboxCommand/u);
   });
 
   it("rejects an omitted managed platform without changing legacy receipt acceptance", () => {
@@ -305,40 +300,38 @@ describe("RuntimeProviderBundle registry contract", () => {
     expect(resolveRuntimeProviderBundle("future-runtime", registry)).toBeNull();
   });
 
-  it("rejects a missing surface and every surface identity mismatch", () => {
+  it.each([
+    "plan",
+    "capabilities",
+    "preflightDoctor",
+    "gateway",
+    "workload",
+    "hostLocalInference",
+    "lifecycle",
+    "mutationAuthority",
+    "bootstrap",
+    "snapshot",
+    "recovery",
+    "cleanup",
+    "containerEngine",
+  ] as const)("rejects a missing surface and every surface identity mismatch [%s]", (surface) => {
     const bundle = mxcBundle();
     const { cleanup: _cleanup, ...missingCleanup } = bundle;
     expect(() =>
       createRuntimeProviderBundleRegistry([["mxc", missingCleanup as RuntimeProviderBundle]]),
     ).toThrow(/missing cleanup surface/u);
 
-    for (const surface of [
-      "plan",
-      "capabilities",
-      "preflightDoctor",
-      "gateway",
-      "workload",
-      "hostLocalInference",
-      "lifecycle",
-      "mutationAuthority",
-      "bootstrap",
-      "snapshot",
-      "recovery",
-      "cleanup",
-      "containerEngine",
-    ] as const) {
-      expect(() =>
-        createRuntimeProviderBundleRegistry([
-          [
-            "mxc",
-            replaceSurface(bundle, surface, {
-              ...bundle[surface],
-              providerId: "other",
-            }),
-          ],
-        ]),
-      ).toThrow(new RegExp(`${surface} identity`, "u"));
-    }
+    expect(() =>
+      createRuntimeProviderBundleRegistry([
+        [
+          "mxc",
+          replaceSurface(bundle, surface, {
+            ...bundle[surface],
+            providerId: "other",
+          }),
+        ],
+      ]),
+    ).toThrow(new RegExp(`${surface} identity`, "u"));
   });
 
   it.each([
@@ -352,7 +345,7 @@ describe("RuntimeProviderBundle registry contract", () => {
     [
       "capabilities",
       (bundle: RuntimeProviderBundle) => {
-        const { directLifecycle: _directLifecycle, ...incomplete } = bundle.capabilities;
+        const { hostLocalInference: _hostLocalInference, ...incomplete } = bundle.capabilities;
         return incomplete;
       },
     ],
@@ -365,10 +358,10 @@ describe("RuntimeProviderBundle registry contract", () => {
     ],
     [
       "gateway",
-      (bundle: RuntimeProviderBundle) => ({
-        ...bundle.gateway,
-        launcher: "invalid",
-      }),
+      (bundle: RuntimeProviderBundle) => {
+        const { observeHostRuntime: _observeHostRuntime, ...incomplete } = bundle.gateway;
+        return incomplete;
+      },
     ],
     [
       "workload",
@@ -388,7 +381,8 @@ describe("RuntimeProviderBundle registry contract", () => {
     [
       "lifecycle",
       (_bundle: RuntimeProviderBundle) => {
-        const { stop: _stop, ...incomplete } = mxcBundle().lifecycle;
+        const { privilegedSandboxControl: _privilegedSandboxControl, ...incomplete } =
+          mxcBundle().lifecycle;
         return incomplete;
       },
     ],
@@ -397,14 +391,6 @@ describe("RuntimeProviderBundle registry contract", () => {
       (bundle: RuntimeProviderBundle) => ({
         ...bundle.mutationAuthority,
         operations: ["not-an-operation"],
-      }),
-    ],
-    [
-      "stateMutation",
-      (bundle: RuntimeProviderBundle) => ({
-        ...bundle.stateMutation,
-        supported: true,
-        contractVersion: 1,
       }),
     ],
     [
@@ -450,25 +436,66 @@ describe("RuntimeProviderBundle registry contract", () => {
         ],
       }),
     ],
-  ] as const)("rejects a runtime-cast incomplete or invalid supported %s surface", (surface, mutate) => {
+  ] as const)(
+    "rejects a runtime-cast incomplete or invalid supported %s surface",
+    (surface, mutate) => {
+      const bundle = mxcBundle();
+      expect(() =>
+        createRuntimeProviderBundleRegistry([
+          ["mxc", replaceSurface(bundle, surface, mutate(bundle))],
+        ]),
+      ).toThrow(RuntimeProviderRegistrationError);
+    },
+  );
+
+  it.each([
+    [undefined, /missing readOnlyHostMounts surface/u],
+    [{ supported: false, reason: "" }, /reason must be a non-empty string/u],
+    [{ supported: true, hostPlatforms: [] }, /hostPlatforms must list unique/u],
+    [{ supported: true, hostPlatforms: ["linux", "linux"] }, /hostPlatforms must list unique/u],
+    [{ supported: true, hostPlatforms: ["plan9"] }, /hostPlatforms must list unique/u],
+  ])("rejects an invalid read-only host-mount capability %#", (readOnlyHostMounts, message) => {
     const bundle = mxcBundle();
     expect(() =>
       createRuntimeProviderBundleRegistry([
-        ["mxc", replaceSurface(bundle, surface, mutate(bundle))],
+        [
+          "mxc",
+          replaceSurface(bundle, "capabilities", {
+            ...bundle.capabilities,
+            readOnlyHostMounts,
+          }),
+        ],
       ]),
-    ).toThrow(RuntimeProviderRegistrationError);
+    ).toThrow(message);
   });
 
-  it("rejects a lifecycle surface without provider-owned post-start verification", () => {
+  it("rejects a lifecycle surface without privileged sandbox control", () => {
     const bundle = mxcBundle();
     expectSupportedSurface(bundle.lifecycle);
-    const { verifyStarted: _verifyStarted, ...incomplete } = bundle.lifecycle;
+    const { privilegedSandboxControl: _privilegedSandboxControl, ...incomplete } = bundle.lifecycle;
 
     expect(() =>
       createRuntimeProviderBundleRegistry([
         ["mxc", replaceSurface(bundle, "lifecycle", incomplete)],
       ]),
-    ).toThrow(/lifecycle\.verifyStarted must be a function/u);
+    ).toThrow(/privilegedSandboxControl/u);
+  });
+
+  it("rejects an invalid provider-owned container mutation timeout", () => {
+    const bundle = mxcBundle();
+    expectSupportedSurface(bundle.lifecycle);
+
+    expect(() =>
+      createRuntimeProviderBundleRegistry([
+        [
+          "mxc",
+          replaceSurface(bundle, "lifecycle", {
+            ...bundle.lifecycle,
+            containerMutationTimeoutMs: 0,
+          }),
+        ],
+      ]),
+    ).toThrow(/invalid container mutation timeout/u);
   });
 
   it("rejects cleanup without a side-effect-free ownership plan", () => {
@@ -510,19 +537,30 @@ describe("RuntimeProviderBundle registry contract", () => {
     expect(runtimeState).toEqual(runtimeStateBefore);
   });
 
+  it("retains publisher-owned external images during Docker cleanup", () => {
+    const docker = createDockerRuntimeProviderBundle({
+      removeImage: vi.fn(() => ({ status: 0 })),
+    });
+    expectSupportedSurface(docker.cleanup);
+    const sandbox = {
+      name: "external",
+      imageTag: EXTERNAL_IMAGE_RECEIPT.reference,
+      workload: EXTERNAL_IMAGE_RECEIPT,
+    } satisfies SandboxEntry;
+
+    expect(docker.cleanup.planOwnedWorkloadCleanup({ sandbox, sandboxName: sandbox.name })).toEqual(
+      { action: "retain", reason: "shared-image" },
+    );
+  });
+
   it("rejects capability/surface drift and duplicate operation-scoped engine identities", () => {
     const bundle = mxcBundle();
+    const { capture: _capture, ...containerEngineWithoutCapture } = bundle.containerEngine;
     expect(() =>
       createRuntimeProviderBundleRegistry([
-        [
-          "mxc",
-          replaceSurface(bundle, "capabilities", {
-            ...bundle.capabilities,
-            directLifecycle: false,
-          }),
-        ],
+        ["mxc", replaceSurface(bundle, "containerEngine", containerEngineWithoutCapture)],
       ]),
-    ).toThrow(/capabilities disagree/u);
+    ).toThrow(/containerEngine.*capture/u);
     expect(() =>
       createRuntimeProviderBundleRegistry([
         [
@@ -548,7 +586,137 @@ describe("RuntimeProviderBundle registry contract", () => {
         ],
       ]),
     ).toThrow(/duplicate operation identities/u);
+
+    const docker = createDockerRuntimeProviderBundle();
+    const dockerContainerEngine = docker.containerEngine;
+    expectSupportedSurface(dockerContainerEngine);
+    const {
+      externalImagePreparation: _externalImagePreparation,
+      ...containerEngineWithoutExternalImagePreparation
+    } = dockerContainerEngine;
+    expect(() =>
+      createRuntimeProviderBundleRegistry([
+        [
+          "docker",
+          replaceSurface(docker, "containerEngine", containerEngineWithoutExternalImagePreparation),
+        ],
+      ]),
+    ).toThrow(/cannot advertise external images without provider-owned preparation authority/u);
+
+    expect(() =>
+      createRuntimeProviderBundleRegistry([
+        [
+          "docker",
+          replaceSurface(docker, "containerEngine", {
+            ...dockerContainerEngine,
+            identities: dockerContainerEngine.identities.filter(
+              ({ operation }) => operation !== "external-image-preparation",
+            ),
+          }),
+        ],
+      ]),
+    ).toThrow(
+      /cannot expose external image preparation without external-image-preparation authority/u,
+    );
   });
+
+  it("requires an explicit boolean gateway readiness owner", () => {
+    const bundle = mxcBundle();
+    const { ownsHostReadiness: _ownsHostReadiness, ...gatewayWithoutReadinessOwner } =
+      bundle.gateway;
+
+    expect(() =>
+      createRuntimeProviderBundleRegistry([
+        ["mxc", replaceSurface(bundle, "gateway", gatewayWithoutReadinessOwner)],
+      ]),
+    ).toThrow(/gateway\.ownsHostReadiness must be a boolean/u);
+    expect(() =>
+      createRuntimeProviderBundleRegistry([
+        [
+          "mxc",
+          replaceSurface(bundle, "gateway", {
+            ...bundle.gateway,
+            ownsHostReadiness: "true",
+          }),
+        ],
+      ]),
+    ).toThrow(/gateway\.ownsHostReadiness must be a boolean/u);
+    expect(CURRENT_RUNTIME_PROVIDER_BUNDLES.docker?.gateway.ownsHostReadiness).toBe(false);
+    expect(CURRENT_RUNTIME_PROVIDER_BUNDLES.podman?.gateway.ownsHostReadiness).toBe(true);
+  });
+
+  it("requires an explicit final sandbox-liveness source", () => {
+    const bundle = mxcBundle();
+    const { finalSandboxLiveness: _finalSandboxLiveness, ...gatewayWithoutLivenessSource } =
+      bundle.gateway;
+
+    expect(() =>
+      createRuntimeProviderBundleRegistry([
+        ["mxc", replaceSurface(bundle, "gateway", gatewayWithoutLivenessSource)],
+      ]),
+    ).toThrow(/gateway\.finalSandboxLiveness/u);
+    expect(() =>
+      createRuntimeProviderBundleRegistry([
+        [
+          "mxc",
+          replaceSurface(bundle, "gateway", {
+            ...bundle.gateway,
+            finalSandboxLiveness: "host-readiness",
+          }),
+        ],
+      ]),
+    ).toThrow(/gateway\.finalSandboxLiveness/u);
+    expect(CURRENT_RUNTIME_PROVIDER_BUNDLES.docker?.gateway.finalSandboxLiveness).toBe(
+      "openshell-and-docker",
+    );
+    expect(CURRENT_RUNTIME_PROVIDER_BUNDLES.kubernetes?.gateway.finalSandboxLiveness).toBe(
+      "openshell-and-docker",
+    );
+    expect(CURRENT_RUNTIME_PROVIDER_BUNDLES.podman?.gateway.finalSandboxLiveness).toBe(
+      "openshell-only",
+    );
+  });
+
+  it("requires provider-owned readiness observation from a gateway readiness owner (#10984)", () => {
+    const bundle = CURRENT_RUNTIME_PROVIDER_BUNDLES.podman!;
+    const { observeOwnedGateway: _observeOwnedGateway, ...gatewayWithoutObservation } =
+      bundle.gateway;
+
+    expect(() =>
+      createRuntimeProviderBundleRegistry([
+        ["podman", replaceSurface(bundle, "gateway", gatewayWithoutObservation)],
+      ]),
+    ).toThrow(/gateway\.observeOwnedGateway must be a function/u);
+  });
+
+  it("rejects provider-owned readiness observation from a non-owning gateway (#10984)", () => {
+    const bundle = mxcBundle();
+    expect(() =>
+      createRuntimeProviderBundleRegistry([
+        [
+          "mxc",
+          replaceSurface(bundle, "gateway", {
+            ...bundle.gateway,
+            observeOwnedGateway: vi.fn(),
+          }),
+        ],
+      ]),
+    ).toThrow(/observeOwnedGateway requires gateway\.ownsHostReadiness/u);
+  });
+
+  it.each(["observeHostRuntime", "prepareHostRuntime"] as const)(
+    "rejects a gateway surface without %s",
+    (method) => {
+      const bundle = mxcBundle();
+      const { [method]: _missing, ...incomplete } = bundle.gateway;
+
+      expect(() =>
+        createRuntimeProviderBundleRegistry([
+          ["mxc", replaceSurface(bundle, "gateway", incomplete)],
+        ]),
+      ).toThrow(new RegExp(`gateway\\.${method} must be a function`, "u"));
+    },
+  );
 
   it("rejects an unsupported host-local-inference capability with an actionable provider error", () => {
     const bundle = mxcBundle();
@@ -741,6 +909,40 @@ describe("sandbox workload ownership receipt", () => {
     expect(cloned).not.toBe(MANAGED_RECEIPT);
   });
 
+  it("clones the complete immutable external-image ownership identity", () => {
+    const cloned = cloneSandboxWorkloadReceipt(EXTERNAL_IMAGE_RECEIPT);
+
+    expect(cloned).toEqual(EXTERNAL_IMAGE_RECEIPT);
+    expect(cloned).not.toBe(EXTERNAL_IMAGE_RECEIPT);
+    expect(CURRENT_RUNTIME_PROVIDER_BUNDLES.docker?.workload.acceptsReceipt(cloned)).toBe(true);
+    expect(CURRENT_RUNTIME_PROVIDER_BUNDLES.kubernetes?.workload.acceptsReceipt(cloned)).toBe(
+      false,
+    );
+    expect(
+      CURRENT_RUNTIME_PROVIDER_BUNDLES.docker?.workload.acceptsReceipt({
+        ...EXTERNAL_IMAGE_RECEIPT,
+        runtimeImageContentId: "not-a-runtime-content-id",
+      } as SandboxWorkloadReceipt),
+    ).toBe(false);
+  });
+
+  it.each([
+    { reference: "ghcr.io/example/downstream-openclaw:latest" },
+    { reference: `GHCR.io/example/downstream-openclaw@sha256:${"d".repeat(64)}` },
+    { reference: null },
+    { platform: "linux/s390x" },
+    { runtimeImageContentId: "not-a-runtime-content-id" },
+    { runtimeImageContentId: null },
+    { shared: false },
+  ])("drops malformed external-image ownership evidence: %o", (drift) => {
+    expect(
+      cloneSandboxWorkloadReceipt({
+        ...EXTERNAL_IMAGE_RECEIPT,
+        ...drift,
+      } as unknown as SandboxWorkloadReceipt),
+    ).toBeUndefined();
+  });
+
   it.each([
     { sourceCohort: "run-123456" },
     { reference: "ghcr.io/nvidia/nemoclaw/openclaw-sandbox:latest" },
@@ -767,7 +969,7 @@ describe("sandbox workload ownership receipt", () => {
     const canonicalProfile = Buffer.from(ENCODED_PROFILE, "base64url").toString("utf8");
     const encodedProfile = Buffer.from(
       canonicalProfile.replace(
-        `"model":${JSON.stringify(profile.inference.model)}`,
+        `"model":${JSON.stringify(profile.inference!.model)}`,
         `"model":"nvapi-${"a".repeat(32)}"`,
       ),
       "utf8",
@@ -857,150 +1059,230 @@ describe("sandbox workload ownership receipt", () => {
 
 describe("socket-free MXC action contract", () => {
   const agents = ["openclaw", "hermes", "langchain-deepagents-code"] as const;
+  let testHome: string;
 
-  it.each(
-    agents,
-  )("routes %s registration, lifecycle, inference authority, destroy, and cleanup through one injected bundle", async (agent) => {
-    const state = {
-      events: [] as string[],
-      running: new Set<string>(),
-      workloads: new Set<string>(),
-    };
-    const recordEvent = vi.fn((value: string) => state.events.push(value));
-    const bundle = createInMemoryRuntimeProviderBundle({
-      providerId: "mxc",
-      workloadProfile: PORTABLE_PROFILE,
-      state,
-      recordEvent,
-    });
-    const providers = createRuntimeProviderBundleRegistry([["mxc", bundle]]);
-    const sandboxName =
-      agent === "langchain-deepagents-code" ? "dcode-sandbox" : `${agent}-sandbox`;
-    const imageTag = `mxc-memory:${agent}`;
-    const registerSandbox = vi.fn();
-    const entry = registerCreatedSandbox({
-      sandboxName,
-      inferenceSelection: {
-        model: "test/model",
-        provider: "nvidia-prod",
-        endpointUrl: null,
-        endpointSource: null,
-        credentialEnv: null,
-        preferredInferenceApi: null,
-        compatibleEndpointReasoning: null,
-        compatibleEndpointReasoningEffort: null,
-        nimContainer: null,
-      },
-      runtimeFields: {
-        gpuEnabled: false,
-        hostGpuDetected: false,
-        sandboxGpuEnabled: false,
-        sandboxGpuMode: "auto",
-        sandboxGpuDevice: null,
-        openshellDriver: "mxc",
-        openshellVersion: "test",
-      },
-      agent: loadAgent(agent),
-      agentVersionKnown: false,
-      imageTag,
-      workload: {
-        schemaVersion: 1,
-        kind: "legacy-dockerfile",
-        reference: imageTag,
-        shared: false,
-      },
-      appliedPolicies: [],
-      plannedMessagingState: undefined,
-      hermesToolGateways: [],
-      hermesDashboardState: { enabled: false, config: null },
-      dashboardPort: 18789,
-      gatewayName: "nemoclaw",
-      gatewayPort: 8080,
-      registerSandbox,
-      runtimeProviders: providers,
-    });
-    state.workloads.add(imageTag);
-    const getSandbox = vi.fn(() => entry);
-    const stopSandboxChannels = vi.fn();
-    const teardownSandboxDashboardForward = vi.fn();
-    const cleanupShieldsArtifacts = vi.fn();
-    const runOpenshell = vi.fn(() => ({ status: 0, stdout: "", stderr: "" }));
-
-    await expect(
-      startSandbox(sandboxName, {
-        getSandbox,
-        runtimeProviders: providers,
-        log: vi.fn(),
-      }),
-    ).resolves.toEqual({ exitCode: 0 });
-    expect(
-      stopSandbox(sandboxName, {
-        getSandbox,
-        runtimeProviders: providers,
-        stopSandboxChannels,
-        teardownSandboxDashboardForward,
-        log: vi.fn(),
-        warn: vi.fn(),
-      }),
-    ).toEqual({ exitCode: 0 });
-    expect(() => requireInferenceSetRuntimeAuthority(entry, providers)).not.toThrow();
-    await expect(
-      executeSandboxDestroy({
-        cleanupShieldsArtifacts,
-        force: false,
-        runOpenshell,
-        sandbox: entry,
-        sandboxConfirmedAbsent: false,
-        sandboxName,
-        runtimeProviders: providers,
-        deps: {
-          readTimerMarker: () => null,
-          wipeSandboxState: vi.fn(),
-        },
-      }),
-    ).resolves.toMatchObject({ ok: true });
-    expect(
-      removeSandboxImage(sandboxName, {
-        getSandbox,
-        runtimeProviders: providers,
-        log: vi.fn(),
-        warn: vi.fn(),
-      }),
-    ).toEqual({
-      status: "removed",
-      engineDisplayName: "In-memory",
-      reference: imageTag,
-    });
-
-    expect(registerSandbox).toHaveBeenCalledWith(entry);
-    expect(runOpenshell).toHaveBeenCalledWith(["sandbox", "delete", sandboxName], {
-      ignoreError: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const prepareDestroyIndex = state.events.indexOf(`prepare-destroy:${sandboxName}`);
-    expect(prepareDestroyIndex).toBeGreaterThanOrEqual(0);
-    expect(recordEvent.mock.invocationCallOrder[prepareDestroyIndex]).toBeLessThan(
-      runOpenshell.mock.invocationCallOrder.at(-1)!,
-    );
-    expect(cleanupShieldsArtifacts).toHaveBeenCalledWith(sandboxName);
-    expect(stopSandboxChannels).toHaveBeenCalledWith(
-      sandboxName,
-      expect.objectContaining({
-        channelStopTransport: "openshell",
-        info: expect.any(Function),
-        warn: expect.any(Function),
-      }),
-    );
-    expect(state.events).toEqual([
-      `start:${sandboxName}`,
-      `verify-started:${sandboxName}`,
-      `stop:${sandboxName}`,
-      `prepare-destroy:${sandboxName}`,
-      `cleanup:${sandboxName}`,
-    ]);
-    expect(state.running).not.toContain(sandboxName);
-    expect(state.workloads).not.toContain(imageTag);
+  beforeEach(() => {
+    testHome = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-runtime-provider-contract-"));
+    vi.stubEnv("HOME", testHome);
+    vi.spyOn(registry, "getSandbox").mockReturnValue(null);
   });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    fs.rmSync(testHome, { recursive: true, force: true });
+  });
+
+  it.each(agents)(
+    "routes %s registration, lifecycle, inference authority, destroy, and cleanup through one injected bundle",
+    async (agent) => {
+      const state = {
+        events: [] as string[],
+        running: new Set<string>(),
+        workloads: new Set<string>(),
+      };
+      const recordEvent = vi.fn((value: string) => state.events.push(value));
+      const bundle = createInMemoryRuntimeProviderBundle({
+        providerId: "mxc",
+        workloadProfile: PORTABLE_PROFILE,
+        state,
+        recordEvent,
+      });
+      const providers = createRuntimeProviderBundleRegistry([["mxc", bundle]]);
+      const sandboxName =
+        agent === "langchain-deepagents-code" ? "dcode-sandbox" : `${agent}-sandbox`;
+      const imageTag = `mxc-memory:${agent}`;
+      const registerSandbox = vi.fn();
+      const entry = registerCreatedSandbox({
+        sandboxName,
+        inferenceSelection: {
+          model: "test/model",
+          provider: "nvidia-prod",
+          endpointUrl: null,
+          endpointSource: null,
+          credentialEnv: null,
+          preferredInferenceApi: null,
+          compatibleEndpointReasoning: null,
+          compatibleEndpointReasoningEffort: null,
+          nimContainer: null,
+        },
+        runtimeFields: {
+          gpuEnabled: false,
+          hostGpuDetected: false,
+          sandboxGpuEnabled: false,
+          sandboxGpuMode: "auto",
+          sandboxGpuDevice: null,
+          openshellDriver: "mxc",
+          openshellVersion: "test",
+        },
+        agent: loadAgent(agent),
+        agentVersionKnown: false,
+        imageTag,
+        workload: {
+          schemaVersion: 1,
+          kind: "legacy-dockerfile",
+          reference: imageTag,
+          shared: false,
+        },
+        plannedMessagingState: undefined,
+        hermesToolGateways: [],
+        hermesDashboardState: { enabled: false, config: null },
+        dashboardPort: 18789,
+        ...(agent === "hermes" ? { hermesApiPort: 8_642 } : {}),
+        gatewayName: "nemoclaw",
+        gatewayPort: 8080,
+        registerSandbox,
+        runtimeProviders: providers,
+      });
+      const runtimeEntry = {
+        ...entry,
+        lifecycleLiveIdentityFingerprint: "a".repeat(64),
+      };
+      state.workloads.add(imageTag);
+      const getSandbox = vi.fn(() => runtimeEntry);
+      const updateSandbox = vi.fn(() => true);
+      const stopSandboxChannels = vi.fn();
+      const teardownSandboxDashboardForward = vi.fn();
+      const openShellLifecycle = {
+        startSandbox: vi.fn(async () => {
+          state.running.add(sandboxName);
+          recordEvent(`start:${sandboxName}`);
+          return { kind: "accepted" as const };
+        }),
+        stopSandbox: vi.fn(async () => {
+          state.running.delete(sandboxName);
+          recordEvent(`stop:${sandboxName}`);
+          return { kind: "accepted" as const };
+        }),
+      };
+      let deleteConvergenceMs = 0;
+      const probeGatewayProcess = vi.fn(async () => true);
+      const runOpenshell = vi.fn((args: string[]) => {
+        switch (`${String(args[0])}:${String(args[1])}`) {
+          case "sandbox:get":
+            return {
+              status: 1,
+              stdout: "",
+              stderr:
+                "Error: code: 'Some requested entity was not found', message: \"sandbox not found\"",
+            };
+          default:
+            return { status: 0, stdout: "", stderr: "" };
+        }
+      });
+
+      await expect(
+        startSandbox(sandboxName, {
+          getSandbox,
+          observer: {
+            listSandboxes: async () => ({
+              ok: true as const,
+              value: {
+                sandboxes: [{ name: sandboxName, phase: "Ready", readiness: "ready" as const }],
+              },
+            }),
+          },
+          openShellLifecycle,
+          probeGatewayProcess,
+          probeInferenceInvocation: vi.fn(async () => ({ ok: true as const })),
+          updateSandbox,
+          runtimeProviders: providers,
+          verifyGateway: vi.fn(async () => undefined),
+          log: vi.fn(),
+        }),
+      ).resolves.toEqual({ exitCode: 0 });
+      expect(probeGatewayProcess.mock.calls).toEqual(
+        {
+          openclaw: [[sandboxName, "nemoclaw", { startup: { timeoutMs: expect.any(Number) } }]],
+          hermes: [],
+          "langchain-deepagents-code": [],
+        }[agent],
+      );
+      await expect(
+        withCurrentPortableHostFence(() =>
+          stopSandbox(sandboxName, {
+            getSandbox,
+            openShellLifecycle,
+            updateSandbox,
+            runtimeProviders: providers,
+            stopSandboxChannels,
+            teardownSandboxDashboardForward,
+            log: vi.fn(),
+            warn: vi.fn(),
+          }),
+        ),
+      ).resolves.toEqual({ exitCode: 0 });
+      expect(() => requireInferenceSetRuntimeAuthority(runtimeEntry, providers)).not.toThrow();
+      await expect(
+        executeSandboxDestroy({
+          force: false,
+          deleteGatewayName: "nemoclaw",
+          runOpenshell,
+          sandbox: runtimeEntry,
+          sandboxConfirmedAbsent: false,
+          sandboxName,
+          stopInferenceResources: vi.fn(),
+          runtimeProviders: providers,
+          deps: {
+            deleteConvergence: {
+              now: () => deleteConvergenceMs,
+              sleep: (milliseconds) => {
+                deleteConvergenceMs += milliseconds;
+              },
+            },
+          },
+        }),
+      ).resolves.toMatchObject({ ok: true });
+      expect(
+        removeSandboxImage(sandboxName, {
+          getSandbox,
+          runtimeProviders: providers,
+          log: vi.fn(),
+          warn: vi.fn(),
+        }),
+      ).toEqual({
+        status: "removed",
+        engineDisplayName: "In-memory",
+        reference: imageTag,
+      });
+
+      expect(registerSandbox).toHaveBeenCalledWith(entry);
+      expect(runOpenshell).toHaveBeenCalledWith(
+        ["sandbox", "delete", "-g", "nemoclaw", sandboxName],
+        {
+          ignoreError: true,
+          killProcessTreeOnTimeout: true,
+          killSignal: "SIGKILL",
+          maxBuffer: 1024 * 1024,
+          stdio: ["ignore", "pipe", "pipe"],
+          suppressOutput: true,
+          timeout: SANDBOX_DESTROY_TIMEOUT_MS,
+        },
+      );
+      const prepareDestroyIndex = state.events.indexOf(`prepare-destroy:${sandboxName}`);
+      expect(prepareDestroyIndex).toBeGreaterThanOrEqual(0);
+      expect(recordEvent.mock.invocationCallOrder[prepareDestroyIndex]).toBeLessThan(
+        runOpenshell.mock.invocationCallOrder.at(-1)!,
+      );
+      expect(stopSandboxChannels).toHaveBeenCalledWith(
+        sandboxName,
+        expect.objectContaining({
+          channelStopTransport: "openshell",
+          info: expect.any(Function),
+          warn: expect.any(Function),
+        }),
+      );
+      expect(state.events).toEqual([
+        `start:${sandboxName}`,
+        `stop:${sandboxName}`,
+        `prepare-destroy:${sandboxName}`,
+        `cleanup:${sandboxName}`,
+      ]);
+      expect(state.running).not.toContain(sandboxName);
+      expect(state.workloads).not.toContain(imageTag);
+    },
+    15_000,
+  );
 
   it("blocks cleanup when an in-memory legacy receipt names a different image", () => {
     const bundle = createInMemoryRuntimeProviderBundle({

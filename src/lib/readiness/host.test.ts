@@ -3,15 +3,14 @@
 
 import Ajv2020, { type AnySchema } from "ajv/dist/2020.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import systemReadinessSchema from "../../../schemas/system-readiness.schema.json" with {
-  type: "json",
-};
+import systemReadinessSchema from "../../../schemas/system-readiness.schema.json" with { type: "json" };
 import type { GpuDetection, NvidiaPlatform } from "../inference/nim";
 import type { HostAssessment } from "../onboard/preflight";
 import { collectHostObservations, createHostReadinessReport, projectHostReadiness } from "./host";
+import { collectPlatformIdentity, type PlatformIdentity } from "./platform-qualification";
 
 const { detectGpu, detectNvidiaDriverVersion, detectNvidiaPlatform } = vi.hoisted(() => ({
-  detectGpu: vi.fn<() => GpuDetection | null>(() => null),
+  detectGpu: vi.fn<(_deps?: unknown) => GpuDetection | null>(() => null),
   detectNvidiaDriverVersion: vi.fn<() => string | undefined>(() => undefined),
   detectNvidiaPlatform: vi.fn<() => NvidiaPlatform>(() => "linux"),
 }));
@@ -28,7 +27,8 @@ const ajv = new Ajv2020({ allErrors: true, strict: true });
 ajv.addFormat("date-time", { type: "string", validate: () => true });
 const validateReport = ajv.compile(systemReadinessSchema as AnySchema);
 
-function emptyPlatformIdentity() {
+/** Return the smallest neutral platform identity used by host-readiness tests. */
+function emptyPlatformIdentity(): PlatformIdentity {
   return {
     productName: null,
     nvidiaPlatform: null,
@@ -51,6 +51,7 @@ function host(overrides: Partial<HostAssessment> = {}): HostAssessment {
     dockerDefaultCgroupnsMode: "private",
     dockerStorageDriver: "overlay2",
     dockerUsesContainerdSnapshotter: false,
+    dockerNvidiaRuntimeAvailable: true,
     dockerCpus: 8,
     dockerMemTotalBytes: 16 * 1024 ** 3,
     isContainerRuntimeUnderProvisioned: false,
@@ -74,7 +75,8 @@ function report(
   collectionOptions: {
     detectHostGpuPlatform?: () => NvidiaPlatform;
     platformIdentity?: ReturnType<typeof emptyPlatformIdentity>;
-    wslDockerDesktopGpuProofPassed?: boolean;
+    containerGpuProof?: Readonly<{ providerId: string; passed: boolean }>;
+    runtimeProvider?: Readonly<{ providerId: string; ownsHostReadiness: boolean }>;
   } = {},
 ) {
   return projectHostReadiness(
@@ -84,7 +86,8 @@ function report(
       now: () => NOW,
       collectPlatformIdentity: () => collectionOptions.platformIdentity ?? emptyPlatformIdentity(),
       detectHostGpuPlatform: collectionOptions.detectHostGpuPlatform,
-      wslDockerDesktopGpuProofPassed: collectionOptions.wslDockerDesktopGpuProofPassed,
+      containerGpuProof: collectionOptions.containerGpuProof,
+      runtimeProvider: collectionOptions.runtimeProvider,
     }),
     { nemoclawVersion: "0.1.0", sourceRevision: SOURCE_REVISION, now: () => NOW },
   );
@@ -125,6 +128,127 @@ describe("host readiness projection (#7408)", () => {
         now: () => NOW,
       }).mutated,
     ).toBe(false);
+  });
+
+  it("reports the qualified Linux distribution and release (#11026)", () => {
+    const result = report(
+      {},
+      {
+        platformIdentity: {
+          ...emptyPlatformIdentity(),
+          osId: "ubuntu",
+          osVersionId: "24.04",
+          osPrettyName: "Ubuntu 24.04.4 LTS",
+        },
+      },
+    );
+
+    expect(result.observations).toEqual(
+      expect.arrayContaining([
+        { id: "host.os.distribution", state: "present", value: "ubuntu" },
+        { id: "host.os.version", state: "present", value: "24.04" },
+        { id: "host.os.pretty_name", state: "present", value: "Ubuntu 24.04.4 LTS" },
+      ]),
+    );
+    expect(findingIds(result)).not.toContain("host.os.release_unqualified");
+    expect(findingIds(result)).not.toContain("host.os.release_inconclusive");
+  });
+
+  it("reports the qualified WSL distribution and release (#11026)", () => {
+    const result = report(
+      { isWsl: true },
+      {
+        platformIdentity: {
+          ...emptyPlatformIdentity(),
+          osId: "ubuntu",
+          osVersionId: "24.04",
+          osPrettyName: "Ubuntu 24.04.4 LTS",
+        },
+      },
+    );
+
+    expect(result.observations).toEqual(
+      expect.arrayContaining([
+        { id: "host.os.distribution", state: "present", value: "ubuntu" },
+        { id: "host.os.version", state: "present", value: "24.04" },
+        { id: "host.os.pretty_name", state: "present", value: "Ubuntu 24.04.4 LTS" },
+      ]),
+    );
+    expect(findingIds(result)).not.toContain("host.os.release_unqualified");
+    expect(findingIds(result)).not.toContain("host.os.release_inconclusive");
+  });
+
+  it.each([
+    ["debian", "12"],
+    ["ubuntu", "22.04"],
+  ])(
+    "warns when Linux %s %s is outside the qualified release boundary (#11026)",
+    (osId, osVersionId) => {
+      const result = report(
+        {},
+        { platformIdentity: { ...emptyPlatformIdentity(), osId, osVersionId } },
+      );
+
+      expect(result.status).toBe("supported");
+      expect(result.exitCode).toBe(0);
+      expect(result.findings).toContainEqual(
+        expect.objectContaining({ id: "host.os.release_unqualified", severity: "warning" }),
+      );
+    },
+  );
+
+  it("warns when Linux release evidence is unavailable (#11026)", () => {
+    const result = report();
+
+    expect(result.findings).toContainEqual(
+      expect.objectContaining({ id: "host.os.release_inconclusive", severity: "warning" }),
+    );
+  });
+
+  it.each([
+    [
+      "a malformed selected field",
+      'ID=ubuntu\nVERSION_ID="24.04"\nPRETTY_NAME="Ubuntu 24.04.4 LTS\n',
+    ],
+    ["a repeated selected field", "ID=ubuntu\nVERSION_ID=24.04\nID=debian\nVERSION_ID=12\n"],
+  ])("treats %s as inconclusive (#11026)", (_scenario, osRelease) => {
+    const platformIdentity = collectPlatformIdentity({
+      readFile: () => "",
+      readdir: () => [],
+      openFile: () => {
+        throw Object.assign(new Error("missing fixture"), { code: "ENOENT" });
+      },
+      readBoundedOsRelease: () => osRelease,
+    });
+    const result = report({}, { platformIdentity });
+
+    expect(platformIdentity.osId).toBeUndefined();
+    expect(platformIdentity.osVersionId).toBeUndefined();
+    expect(result.findings).toContainEqual(
+      expect.objectContaining({ id: "host.os.release_inconclusive", severity: "warning" }),
+    );
+    expect(findingIds(result)).not.toContain("host.os.release_unqualified");
+  });
+
+  it("treats oversized OS release evidence as inconclusive (#11026)", () => {
+    const platformIdentity = collectPlatformIdentity({
+      osReleasePath: "/fixtures/os-release",
+      readFile: (filePath) =>
+        filePath === "/fixtures/os-release"
+          ? `ID=ubuntu\nVERSION_ID="24.04"\n${"#".repeat(4096)}`
+          : "",
+      readdir: () => [],
+      openFile: () => {
+        throw Object.assign(new Error("missing fixture"), { code: "ENOENT" });
+      },
+    });
+    const result = report({}, { platformIdentity });
+
+    expect(platformIdentity.osId).toBeUndefined();
+    expect(platformIdentity.osVersionId).toBeUndefined();
+    expect(result.findings).toContainEqual(
+      expect.objectContaining({ id: "host.os.release_inconclusive", severity: "warning" }),
+    );
   });
 
   it.each([
@@ -170,23 +294,100 @@ describe("host readiness projection (#7408)", () => {
       "absent",
       "host.gpu.cdi_stale",
     ],
-  ] as const)("returns stable results for %s", (overrides, capabilityId, expectedState, findingId) => {
-    const result = report(overrides);
+  ] as const)(
+    "returns stable results for %s",
+    (overrides, capabilityId, expectedState, findingId) => {
+      const result = report(overrides);
 
-    expect(state(result, capabilityId)).toBe(expectedState);
-    expect(findingIds(result)).toContain(findingId);
+      expect(state(result, capabilityId)).toBe(expectedState);
+      expect(findingIds(result)).toContain(findingId);
+    },
+  );
+
+  it.each([
+    ["info_timeout", "unknown"],
+    ["version_timeout", "present"],
+  ] as const)("keeps a %s Docker probe inconclusive", (dockerProbeIssue, daemonState) => {
+    const result = report({
+      dockerReachable: dockerProbeIssue === "version_timeout",
+      dockerProbeIssue,
+    });
+
+    expect(result.status).toBe("inconclusive");
+    expect(result.exitCode).toBe(3);
+    expect(state(result, "host.docker.daemon_reachable")).toBe(daemonState);
+    expect(state(result, "host.docker.runtime_supported")).toBe("unknown");
+    expect(findingIds(result)).toContain("host.docker.probe_inconclusive");
+    expect(findingIds(result)).not.toContain("host.docker.daemon_unreachable");
+  });
+
+  it("blocks a reachable but unsupported DOCKER_HOST before using daemon evidence (#7411)", () => {
+    const result = report({ dockerHostInvalid: true, dockerReachable: true });
+
+    expect(result.status).toBe("incompatible");
+    expect(state(result, "host.docker.endpoint_supported")).toBe("absent");
+    expect(state(result, "host.docker.daemon_reachable")).toBe("unknown");
+    expect(findingIds(result)).toContain("host.docker.host_invalid");
+    expect(result.observations.find(({ id }) => id === "host.docker.runtime")?.state).toBe(
+      "unknown",
+    );
+  });
+
+  it("blocks an unsupported DOCKER_HOST in WSL (#7411)", () => {
+    const result = report({
+      dockerHostInvalid: true,
+      dockerReachable: true,
+      isWsl: true,
+      runtime: "docker-desktop",
+    });
+
+    expect(state(result, "host.docker.endpoint_supported")).toBe("absent");
+    expect(findingIds(result)).toContain("host.docker.host_invalid");
+  });
+
+  it("classifies an unsupported runtime as a blocking public finding (#7411)", () => {
+    const result = report({ isUnsupportedRuntime: true, runtime: "podman" });
+
+    expect(result.status).toBe("incompatible");
+    expect(result.exitCode).toBe(2);
+    expect(result.findings).toContainEqual(
+      expect.objectContaining({
+        id: "host.docker.runtime_unsupported",
+        severity: "blocking",
+      }),
+    );
+  });
+
+  it("classifies an unsupported platform as incompatible instead of supported (#7411)", () => {
+    const result = report({ platform: "darwin", runtime: "docker-desktop" });
+
+    expect(result.status).toBe("incompatible");
+    expect(result.exitCode).toBe(2);
+    expect(result.findings).toContainEqual(
+      expect.objectContaining({ id: "host.platform.unsupported", severity: "blocking" }),
+    );
   });
 
   it.each([
-    [{ cdiNvidiaGpuSpecMissing: true }, { detectHostGpuPlatform: () => "jetson" as const }],
     [
-      { isWsl: true, runtime: "docker-desktop", cdiNvidiaGpuSpecStale: true },
-      { wslDockerDesktopGpuProofPassed: true },
+      { cdiNvidiaGpuSpecMissing: true, nvidiaContainerToolkitInstalled: false },
+      { detectHostGpuPlatform: () => "jetson" as const },
+    ],
+    [
+      {
+        isWsl: true,
+        runtime: "docker-desktop",
+        cdiNvidiaGpuSpecStale: true,
+        nvidiaContainerToolkitInstalled: false,
+      },
+      { containerGpuProof: { providerId: "docker", passed: true } },
     ],
   ] as const)("preserves CDI enforcement exclusions for %s", (overrides, collectionOptions) => {
     const result = report(overrides, collectionOptions);
 
     expect(state(result, "host.gpu.cdi_healthy")).toBe("present");
+    expect(state(result, "host.gpu.container_toolkit_available")).toBe("present");
+    expect(findingIds(result)).not.toContain("host.gpu.container_toolkit_missing");
     expect(findingIds(result)).not.toContain("host.gpu.cdi_missing");
     expect(findingIds(result)).not.toContain("host.gpu.cdi_stale");
     expect(result.status).toBe("supported");
@@ -208,6 +409,49 @@ describe("host readiness projection (#7408)", () => {
     expect(state(result, "host.gpu.cdi_healthy")).toBe("present");
     expect(findingIds(result)).not.toContain("host.gpu.cdi_missing");
     expect(result.status).toBe("supported");
+  });
+
+  it("recognizes a Jetson GPU through the canonical detector without nvidia-smi", () => {
+    const result = createHostReadinessReport(
+      { nemoclawVersion: "0.1.0", sourceRevision: SOURCE_REVISION, now: () => NOW },
+      {
+        assess: () =>
+          host({
+            hasNvidiaGpu: false,
+            nvidiaContainerToolkitInstalled: false,
+            cdiNvidiaGpuSpecMissing: true,
+          }),
+        architecture: "arm64",
+        collectPlatformIdentity: emptyPlatformIdentity,
+        detectGpu: () => ({ count: 1, platform: "jetson", type: "nvidia" }),
+      },
+    );
+
+    expect(state(result, "host.gpu.nvidia_available")).toBe("present");
+    expect(state(result, "host.gpu.container_toolkit_available")).toBe("present");
+    expect(state(result, "host.gpu.cdi_healthy")).toBe("present");
+    expect(findingIds(result)).not.toContain("host.gpu.container_toolkit_missing");
+    expect(findingIds(result)).not.toContain("host.gpu.cdi_missing");
+  });
+
+  it("blocks Jetson GPU admission when Docker lacks the NVIDIA runtime", () => {
+    const result = report(
+      { dockerNvidiaRuntimeAvailable: false },
+      { detectHostGpuPlatform: () => "jetson" },
+    );
+
+    expect(state(result, "host.gpu.container_toolkit_available")).toBe("absent");
+    expect(result.observations).toContainEqual({
+      id: "host.gpu.nvidia_runtime",
+      state: "absent",
+      value: false,
+    });
+    expect(result.findings).toContainEqual(
+      expect.objectContaining({
+        id: "host.gpu.nvidia_runtime_missing",
+        severity: "blocking",
+      }),
+    );
   });
 
   it("projects bounded GPU count and driver observations for managed serving", () => {
@@ -234,16 +478,7 @@ describe("host readiness projection (#7408)", () => {
     );
   });
 
-  it("uses the canonical WSL Docker Desktop GPU proof in the default report creator", () => {
-    detectGpu.mockReturnValue({
-      type: "nvidia",
-      count: 1,
-      totalMemoryMB: 32_768,
-      perGpuMB: 32_768,
-      nimCapable: true,
-      wslDockerDesktopGpuProofPassed: true,
-    });
-
+  it("keeps the default WSL Docker Desktop GPU observation container-free", () => {
     const result = createHostReadinessReport(
       { nemoclawVersion: "0.1.0", sourceRevision: SOURCE_REVISION, now: () => NOW },
       {
@@ -253,14 +488,48 @@ describe("host readiness projection (#7408)", () => {
       },
     );
 
-    expect(detectGpu).toHaveBeenCalledOnce();
+    expect(detectGpu).toHaveBeenCalledWith(
+      expect.objectContaining({
+        proveArm64ContainerGpu: null,
+        runCaptureImpl: expect.any(Function),
+      }),
+    );
+    expect(state(result, "host.platform.wsl_gpu_passthrough")).toBe("unknown");
+  });
+
+  it("projects provider-owned Podman and its matching WSL GPU proof", () => {
+    const result = report(
+      {
+        isWsl: true,
+        runtime: "unknown",
+        dockerInstalled: false,
+        dockerReachable: false,
+      },
+      {
+        runtimeProvider: { providerId: "podman", ownsHostReadiness: true },
+        containerGpuProof: { providerId: "podman", passed: true },
+      },
+    );
+
+    expect(state(result, "host.platform.supported")).toBe("present");
+    expect(state(result, "host.platform.wsl_runtime_available")).toBe("present");
     expect(state(result, "host.platform.wsl_gpu_passthrough")).toBe("present");
+    expect(result.observations).toContainEqual({
+      id: "host.runtime.provider",
+      state: "present",
+      value: "podman",
+    });
+    expect(result.observations).toContainEqual({
+      id: "host.gpu.container_proof_provider",
+      state: "present",
+      value: "podman",
+    });
   });
 
   it("skips the WSL Docker Desktop GPU proof when Docker is unreachable", () => {
     const detectGpuProbe = vi.fn(() => ({
       count: 1,
-      wslDockerDesktopGpuProofPassed: true,
+      containerGpuProof: { providerId: "docker", passed: true },
     }));
 
     createHostReadinessReport(
@@ -390,7 +659,7 @@ describe("host readiness projection (#7408)", () => {
       collectPlatformIdentity: emptyPlatformIdentity,
       now: () => NOW,
     });
-    const snapshot = { ...current, observedAt: "2026-06-01T11:00:00Z", reusable: false };
+    const snapshot = { ...current, completedAt: "2026-06-01T11:00:00Z" };
     const result = projectHostReadiness(snapshot, {
       nemoclawVersion: "0.1.0",
       sourceRevision: SOURCE_REVISION,
@@ -404,19 +673,38 @@ describe("host readiness projection (#7408)", () => {
     ).toBe(true);
   });
 
-  it.each([
-    ["2026-06-01T11:00:00Z", true],
-    ["2026-06-01T11:59:30Z", false],
-  ] as const)("projects safe snapshot reuse at %s", (observedAt, reusable) => {
-    const current = collectHostObservations({
+  it.each(["2026-06-01T11:59:30Z", "2026-06-01T12:00:00Z"] as const)(
+    "projects safe snapshot reuse at %s",
+    (completedAt) => {
+      const current = collectHostObservations({
+        assess: () => host(),
+        collectPlatformIdentity: emptyPlatformIdentity,
+        now: () => NOW,
+      });
+      const result = projectHostReadiness(
+        { ...current, completedAt },
+        { nemoclawVersion: "0.1.0", sourceRevision: SOURCE_REVISION, now: () => NOW },
+      );
+
+      expect(result.status).toBe("supported");
+      expect(result.evidence.map(({ id }) => id)).not.toContain("host.probe.stale");
+    },
+  );
+
+  it("admits a collection that was itself slower than the reuse window (#9310)", () => {
+    const clock = [new Date(NOW.getTime() - 45_000), NOW];
+    let index = 0;
+
+    const snapshot = collectHostObservations({
       assess: () => host(),
       collectPlatformIdentity: emptyPlatformIdentity,
+      now: () => clock[Math.min(index++, clock.length - 1)] ?? NOW,
+    });
+    const result = projectHostReadiness(snapshot, {
+      nemoclawVersion: "0.1.0",
+      sourceRevision: SOURCE_REVISION,
       now: () => NOW,
     });
-    const result = projectHostReadiness(
-      { ...current, observedAt, reusable },
-      { nemoclawVersion: "0.1.0", sourceRevision: SOURCE_REVISION, now: () => NOW },
-    );
 
     expect(result.status).toBe("supported");
     expect(result.evidence.map(({ id }) => id)).not.toContain("host.probe.stale");

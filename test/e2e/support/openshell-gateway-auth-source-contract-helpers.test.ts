@@ -6,14 +6,16 @@ import os from "node:os";
 import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
+import { PORTABLE_HOST_GATEWAY_IP } from "../../../src/lib/onboard/experimental/portable-profile.ts";
 import {
   openShellGatewayAuthArtifactSafetyMarkerName,
   scanAndApproveOpenShellGatewayAuthArtifacts,
 } from "../../../tools/e2e/openshell-gateway-auth-artifact-safety.mts";
 import { ArtifactSink } from "../fixtures/artifacts.ts";
+import { DOCKER_GRPC_PROBE_IMAGE } from "../live/openshell-gateway-auth-probe.ts";
 import {
   assertOpenShellGatewayAuthArtifactsSafe,
-  buildSandboxTokenContainerProbeDockerArgs,
+  buildSandboxTokenContainerProbeInvocation,
   registerSandboxJwtArtifactRedaction,
   skipUnavailableProbeImage,
   withOpenShellGatewayAuthArtifactSafety,
@@ -33,10 +35,17 @@ function withArtifactDir(fn: (dir: string) => void): void {
 }
 
 describe("OpenShell gateway auth source contract helpers", () => {
-  it("mounts only TLS material into the sandbox JWT Docker probe", () => {
+  it("pins the Docker gRPC probe to the reviewed Node runtime", () => {
+    expect(DOCKER_GRPC_PROBE_IMAGE).toBe(
+      "node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea",
+    );
+  });
+
+  it("passes the sandbox JWT through stdin without adding it to container arguments", () => {
     const stateDir = path.resolve("/tmp/nemoclaw-auth-source-state");
-    const args = buildSandboxTokenContainerProbeDockerArgs({
-      authorization: "Bearer sandbox-token",
+    const sandboxToken = "Bearer sandbox-token";
+    const { args, input } = buildSandboxTokenContainerProbeInvocation({
+      authorization: sandboxToken,
       dockerBin: "docker",
       networkName: "nemoclaw-auth-source-net",
       payload: Buffer.from("sandbox request"),
@@ -51,22 +60,26 @@ describe("OpenShell gateway auth source contract helpers", () => {
     ]);
     expect(valuesAfterFlag(args, "--env")).toEqual(
       expect.arrayContaining([
-        "PROBE_AUTHORIZATION=Bearer sandbox-token",
         "PROBE_CA_PATH=/tmp/nemoclaw-probe-ca.crt",
         "PROBE_CLIENT_CERT_PATH=/tmp/nemoclaw-probe-client.crt",
         "PROBE_CLIENT_KEY_PATH=/tmp/nemoclaw-probe-client.key",
       ]),
     );
+    expect(args).toContain("--interactive");
+    expect(input).toBe(sandboxToken);
+    expect(args.at(-1)).toContain('fs.readFileSync(0, "utf8")');
     expect(args).not.toContain(`${stateDir}:${stateDir}:ro`);
 
     const serializedArgs = args.join("\n");
+    expect(serializedArgs).not.toContain(sandboxToken);
+    expect(serializedArgs).not.toContain("PROBE_AUTHORIZATION");
     expect(serializedArgs).not.toContain("jwt/signing.pem");
     expect(serializedArgs).not.toContain("jwt/kid");
     expect(serializedArgs).not.toContain("openshell-gateway.toml");
   });
 
-  it("omits sandbox JWT material from the mTLS-only Docker probe", () => {
-    const args = buildSandboxTokenContainerProbeDockerArgs({
+  it("uses empty stdin for the mTLS-only Docker probe", () => {
+    const { args, input } = buildSandboxTokenContainerProbeInvocation({
       dockerBin: "docker",
       networkName: "nemoclaw-auth-source-net",
       payload: Buffer.from("sandbox request"),
@@ -77,10 +90,11 @@ describe("OpenShell gateway auth source contract helpers", () => {
     expect(
       valuesAfterFlag(args, "--env").some((value) => value.startsWith("PROBE_AUTHORIZATION=")),
     ).toBe(false);
+    expect(input).toBe("");
   });
 
   it("uses host networking to reach a loopback-only Linux gateway", () => {
-    const args = buildSandboxTokenContainerProbeDockerArgs({
+    const { args } = buildSandboxTokenContainerProbeInvocation({
       dockerBin: "docker",
       networkName: "nemoclaw-auth-source-net",
       payload: Buffer.from("sandbox request"),
@@ -91,6 +105,22 @@ describe("OpenShell gateway auth source contract helpers", () => {
 
     expect(valuesAfterFlag(args, "--network")).toEqual(["host"]);
     expect(valuesAfterFlag(args, "--add-host")).toEqual(["host.openshell.internal:127.0.0.1"]);
+  });
+
+  it("uses an explicit portable host gateway on the selected network", () => {
+    const { args } = buildSandboxTokenContainerProbeInvocation({
+      dockerBin: "podman",
+      hostGatewayIp: PORTABLE_HOST_GATEWAY_IP,
+      networkName: "openshell-docker",
+      payload: Buffer.from("sandbox request"),
+      port: 8080,
+      stateDir: path.resolve("/tmp/nemoclaw-auth-source-state"),
+    });
+
+    expect(valuesAfterFlag(args, "--network")).toEqual(["openshell-docker"]);
+    expect(valuesAfterFlag(args, "--add-host")).toEqual([
+      `host.openshell.internal:${PORTABLE_HOST_GATEWAY_IP}`,
+    ]);
   });
 
   it("hard-fails unavailable Docker probe images on GitHub Actions", () => {
@@ -184,21 +214,20 @@ describe("OpenShell gateway auth source contract helpers", () => {
     });
   });
 
-  it.each([
-    "jwt/signing.pem",
-    "jwt/kid",
-    "openshell-gateway.toml",
-  ])("rejects sensitive artifact path %s", (relativePath) => {
-    withArtifactDir((dir) => {
-      const target = path.join(dir, relativePath);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, "redacted\n");
+  it.each(["jwt/signing.pem", "jwt/kid", "openshell-gateway.toml"])(
+    "rejects sensitive artifact path %s",
+    (relativePath) => {
+      withArtifactDir((dir) => {
+        const target = path.join(dir, relativePath);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, "redacted\n");
 
-      expect(() => assertOpenShellGatewayAuthArtifactsSafe(dir)).toThrow(
-        /sensitive auth file name/,
-      );
-    });
-  });
+        expect(() => assertOpenShellGatewayAuthArtifactsSafe(dir)).toThrow(
+          /sensitive auth file name/,
+        );
+      });
+    },
+  );
 
   it("removes rejected artifacts before an unconditional workflow upload can run (#7101)", async () => {
     const parent = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-auth-artifact-scan-"));
@@ -427,15 +456,15 @@ describe("OpenShell gateway auth source contract helpers", () => {
       );
     } finally {
       openSpy.mockRestore();
-      for (const descriptor of [scanSourceFd, copySourceFd].filter(
-        (candidate): candidate is number => candidate !== undefined,
-      )) {
-        try {
-          fs.closeSync(descriptor);
-        } catch {
-          // The implementation already closed the descriptor.
-        }
-      }
+      [scanSourceFd, copySourceFd]
+        .filter((candidate): candidate is number => candidate !== undefined)
+        .forEach((descriptor) => {
+          try {
+            fs.closeSync(descriptor);
+          } catch {
+            // The implementation already closed the descriptor.
+          }
+        });
       fs.rmSync(parent, { recursive: true, force: true });
     }
   });

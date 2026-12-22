@@ -44,7 +44,7 @@ describe("resolveDefaultImageBuildBaseImage", () => {
         dockerfilePath: "/repo/agents/hermes/Dockerfile.base",
         inputPaths: ["/repo/agents/hermes/Dockerfile"],
         pinnedRemoteRef: hermesPin,
-        preferPinnedRemoteRef: true,
+        requirePinnedRemoteRef: true,
         rootDir: "/repo",
         validateImage: validate,
       }),

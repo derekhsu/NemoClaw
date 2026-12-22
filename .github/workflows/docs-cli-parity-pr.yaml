@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-name: Docs / CLI Parity
+name: Docs / Verify CLI and Installer Reference Parity
 
 # Catches drift between the actual `nemoclaw --help` command list and the
 # command headings in `docs/reference/commands.mdx`. This workflow runs on every
@@ -9,7 +9,7 @@ name: Docs / CLI Parity
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, v0]
     types: [opened, reopened, synchronize]
     paths:
       - "src/**"
@@ -32,6 +32,7 @@ concurrency:
 
 jobs:
   cli-parity:
+    name: Docs / Verify CLI and installer reference parity
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -43,7 +44,10 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: "22"
+          node-version: "24.22.1"
+
+      - name: Install reviewed npm
+        uses: ./.github/actions/setup-reviewed-npm
 
       - name: Install dependencies
         run: npm install --ignore-scripts

@@ -5,10 +5,12 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { formatAgentAliasSuffix, resolveAgentNameAlias } from "../agent/aliases";
+import { withCredentialOverrides } from "../credentials/scoped-overrides";
 import { loadServingCatalog } from "../inference/serving/catalog-loader";
 import { NEMOCLAW_SERVING_PRESET_ENV } from "../inference/serving/managed-cluster-discovery";
 import {
   resolveServingProfileSelection,
+  servingBackendProviderKey,
   type ServingProfileListEntry,
   ServingProfileSelectionError,
 } from "../inference/serving/profile-list";
@@ -17,25 +19,63 @@ import {
   servingProfileProvenance,
 } from "../inference/serving/profile-provenance";
 import type { CompiledServingCatalog, ServingProfileProvenance } from "../inference/serving/types";
-import { VLLM_EXTRA_ARGS_ENV } from "../inference/vllm-models";
+import {
+  NEMOCLAW_VLLM_GPU_DEVICE_ENV,
+  normalizeVllmGpuDevice,
+  VLLM_EXTRA_ARGS_ENV,
+} from "../inference/vllm-models";
 import {
   resolveToolDisclosureRequest,
   TOOL_DISCLOSURE_ENV,
   type ToolDisclosure,
 } from "../tool-disclosure";
-import { applyAgentsManifestEnv } from "./agents-manifest";
-import type { OnboardFlags } from "./command-support";
 import {
-  EXPERIMENTAL_PROFILE_ENV,
+  applyAgentsManifestEnv,
+  assertNoPerAgentMaxSpawnDepthJson,
+  takeSelectedAgentsManifest,
+} from "./agents-manifest";
+import {
+  encodeHermesSwitchyardRoutingIntent,
+  HERMES_SWITCHYARD_ROUTING_ENV,
+  HERMES_SWITCHYARD_BINDINGS_ENV,
+  type HermesSwitchyardRoutingIntent,
+  loadSwitchyardOnboardConfig,
+  type OnboardFlags,
+} from "./command-support";
+import { handleOnboardCommandError, reportOnboardCommandError } from "./command/error-reporting";
+import {
   type ExperimentalOnboardProfile,
   PORTABLE_EXPERIMENTAL_PROFILE,
 } from "./docker-driver-platform";
-import { GatewayManagementDeclarationError } from "./gateway-management";
-import { GatewayAuthorityError, gatewayAuthorityFailureLines } from "./gateway-teardown-authority";
+import {
+  loadPortableInferenceDescriptor,
+  PORTABLE_INFERENCE_CREDENTIAL_ENV,
+  type PortableInferenceActivation,
+} from "./experimental/portable-inference-descriptor";
+import {
+  LOCAL_MODEL_PROFILE_ENABLED_ENV,
+  LOCAL_MODEL_PROFILE_RUNTIME_ENV,
+  resolveLocalModelProfilePlan,
+} from "./local-model-profile/plan";
 import { managedSandboxFeatureIssue } from "./managed-sandbox-feature";
-import { DCODE_OBSERVABILITY_FEATURE } from "./observability-policy-presets";
-import { isOpenclawAgent } from "./openclaw-otel-policy-presets";
+import type { DcodeAutoApprovalMode } from "./dcode-auto-approval";
+import { parseReadOnlyHostMounts, requireReadOnlyHostMountRuntimeSupport } from "./host-mount";
+import {
+  DCODE_AGENT_NAME,
+  DCODE_OBSERVABILITY_FEATURE,
+  isDcodeAgent,
+  isOpenclawAgent,
+} from "./observability-policy-presets";
+import { parseExactExternalImageReference } from "./workload/external-image";
 import { NOTICE_ACCEPT_ENV, NOTICE_ACCEPT_FLAG_NAME } from "./usage-notice";
+import {
+  OnboardResumeIntentError,
+  resolveOnboardResumeIntent,
+  type OnboardResumeIntentSnapshot,
+  type ResolvedOnboardResumeIntent,
+  isTrustedOnboardError,
+  redactOnboardDiagnosticText,
+} from "./session-bootstrap";
 
 export interface OnboardCommandOptions {
   tempManagedRuntime: boolean;
@@ -44,14 +84,19 @@ export interface OnboardCommandOptions {
   resume: boolean;
   fresh: boolean;
   recreateSandbox: boolean;
+  apfInterceptorRequested: boolean | null;
   fromDockerfile: string | null;
+  fromImage?: string | null;
   sandboxName: string | null;
+  hostMounts?: import("../state/registry/types").SandboxHostMount[];
   sandboxGpu: "enable" | "disable" | null;
   sandboxGpuDevice: string | null;
+  vllmGpuDevice: string | null;
   acceptThirdPartySoftware: boolean;
   agent: string | null;
   agentsManifest: string | null;
   toolDisclosure: ToolDisclosure | null;
+  dcodeAutoApprovalMode: DcodeAutoApprovalMode | null;
   observabilityEnabled: boolean | null;
   controlUiPort: number | null;
   gpu: boolean;
@@ -59,29 +104,42 @@ export interface OnboardCommandOptions {
   autoYes: boolean;
   noOllamaAutostart: boolean;
   experimentalProfile: ExperimentalOnboardProfile | null;
+  portableInferenceActivation: PortableInferenceActivation | null;
+  deferProcessExit: true;
+  resumeIntentSnapshot: OnboardResumeIntentSnapshot | null;
   servingProfile: string | null;
   servingProfileProvenance: ServingProfileProvenance | null;
+  switchyardRouting?: HermesSwitchyardRoutingIntent;
 }
 
 export interface ResolveOnboardOptionsDeps {
   env: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  arch?: NodeJS.Architecture;
+  runtimeProviders?: import("./runtime-provider/access").RuntimeProviderBundleRegistry;
   listAgents?: () => string[];
   listServingProfiles?: () => ServingProfileListEntry[];
   loadServingCatalog?: () => CompiledServingCatalog;
-  loadSession?: () => { servingProfileProvenance?: ServingProfileProvenance | null } | null;
+  loadSession?: () => {
+    servingProfileProvenance?: ServingProfileProvenance | null;
+    vllmGpuDevice?: string | null;
+  } | null;
   error?: (message?: string) => void;
   exit?: (code: number) => never;
+  resumeIntent?: ResolvedOnboardResumeIntent;
+  resolveResumeIntent?: typeof resolveOnboardResumeIntent;
 }
 
 export interface RunOnboardCommandDeps extends ResolveOnboardOptionsDeps {
   flags: OnboardFlags;
   runOnboard: (options: OnboardCommandOptions) => Promise<void>;
+  loadPortableInferenceDescriptor?: typeof loadPortableInferenceDescriptor;
 }
 
 function fail(deps: ResolveOnboardOptionsDeps, message: string): never {
   const error = deps.error ?? console.error;
   const exit = deps.exit ?? ((code: number) => process.exit(code));
-  error(message);
+  error(redactOnboardDiagnosticText(message));
   return exit(1);
 }
 
@@ -159,6 +217,59 @@ function resolveSandboxGpu(flags: OnboardFlags): "enable" | "disable" | null {
   return null;
 }
 
+function resolveVllmGpuDevice(
+  requested: string | undefined,
+  resume: boolean,
+  deps: ResolveOnboardOptionsDeps,
+): string | null {
+  let normalized: string | null = null;
+  if (requested !== undefined) {
+    try {
+      normalized = normalizeVllmGpuDevice(requested);
+    } catch (error) {
+      fail(deps, `  Invalid --vllm-gpu-device: ${(error as Error).message}.`);
+    }
+  }
+  if (!resume) return normalized;
+
+  const recorded = deps.loadSession?.()?.vllmGpuDevice ?? null;
+  if (!recorded) {
+    if (normalized) {
+      fail(
+        deps,
+        "  --vllm-gpu-device cannot be added while resuming a legacy onboarding session; start fresh instead.",
+      );
+    }
+    return null;
+  }
+  if (normalized && normalized !== recorded) {
+    fail(deps, `  --vllm-gpu-device ${normalized} does not match resumed GPU device ${recorded}.`);
+  }
+  return recorded;
+}
+
+function resolveHostMounts(
+  values: readonly string[] | undefined,
+  experimentalProfile: ExperimentalOnboardProfile | null,
+  deps: ResolveOnboardOptionsDeps,
+): import("../state/registry/types").SandboxHostMount[] {
+  let mounts: import("../state/registry/types").SandboxHostMount[];
+  try {
+    mounts = parseReadOnlyHostMounts(values ?? []);
+  } catch (error) {
+    return fail(deps, `  ${error instanceof Error ? error.message : String(error)}`);
+  }
+  try {
+    requireReadOnlyHostMountRuntimeSupport(mounts, {
+      ...deps,
+      experimentalProfile,
+    });
+  } catch (error) {
+    fail(deps, `  ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return mounts;
+}
+
 function validateObservabilityAgent(
   requested: boolean | undefined,
   agent: string | null,
@@ -166,15 +277,44 @@ function validateObservabilityAgent(
 ): void {
   if (
     agent &&
-    managedSandboxFeatureIssue(DCODE_OBSERVABILITY_FEATURE, { agent, requested }) ===
-      "unsupported-request"
+    managedSandboxFeatureIssue(DCODE_OBSERVABILITY_FEATURE, {
+      agent,
+      requested,
+    }) === "unsupported-request"
   ) {
     fail(deps, "  --observability is supported only with --agent langchain-deepagents-code.");
   }
 }
 
-function resolveExperimentalProfile(flags: OnboardFlags): ExperimentalOnboardProfile | null {
-  return flags["experimental-profile"] === PORTABLE_EXPERIMENTAL_PROFILE
+function validateDcodeAutoApprovalInput(
+  flags: OnboardFlags,
+  agent: string | null,
+  deps: ResolveOnboardOptionsDeps,
+): void {
+  if (flags["dcode-auto-approval"] !== "thread-opt-in") return;
+  const recorded = deps.resumeIntent?.snapshot;
+  const selectedAgent =
+    agent ??
+    (deps.env.NEMOCLAW_AGENT?.trim() || (recorded ? (recorded.recordedAgent ?? "openclaw") : null));
+  const customImage =
+    flags.from !== undefined || flags["from-image"] !== undefined || recorded?.recordedCustomImage;
+  // Fresh interactive selection can resolve an unspecified agent later.
+  if (!selectedAgent && !customImage) return;
+  const resolvedAgent = resolveAgentNameAlias(selectedAgent, [DCODE_AGENT_NAME]) ?? selectedAgent;
+  if (customImage || !isDcodeAgent(resolvedAgent)) {
+    fail(
+      deps,
+      "  --dcode-auto-approval thread-opt-in is supported only with the managed --agent langchain-deepagents-code image.",
+    );
+  }
+}
+
+function resolveExperimentalProfile(
+  flags: OnboardFlags,
+  resumeIntent: ResolvedOnboardResumeIntent | undefined,
+): ExperimentalOnboardProfile | null {
+  return flags["experimental-profile"] === PORTABLE_EXPERIMENTAL_PROFILE ||
+    resumeIntent?.snapshot?.profile === PORTABLE_EXPERIMENTAL_PROFILE
     ? PORTABLE_EXPERIMENTAL_PROFILE
     : null;
 }
@@ -184,12 +324,14 @@ const PROFILE_CONFLICT_ENV = [
   "NEMOCLAW_MODEL",
   "NEMOCLAW_VLLM_MODEL",
   VLLM_EXTRA_ARGS_ENV,
+  "NEMOCLAW_LLAMACPP_RECIPE",
   "NEMOCLAW_MANAGED_CLUSTER_PEERS",
 ] as const;
 
 function validateServingProfileConflicts(
   selectedProfileId: string,
   deps: ResolveOnboardOptionsDeps,
+  allowedLlamaCppRecipeId?: string,
 ): void {
   const existingPreset = String(deps.env[NEMOCLAW_SERVING_PRESET_ENV] ?? "").trim();
   if (existingPreset && existingPreset !== selectedProfileId) {
@@ -198,7 +340,11 @@ function validateServingProfileConflicts(
       `  --profile ${selectedProfileId} conflicts with ${NEMOCLAW_SERVING_PRESET_ENV}=${existingPreset}.`,
     );
   }
-  const conflicts = PROFILE_CONFLICT_ENV.filter((name) => String(deps.env[name] ?? "").trim());
+  const conflicts = PROFILE_CONFLICT_ENV.filter((name) => {
+    const value = String(deps.env[name] ?? "").trim();
+    if (!value) return false;
+    return name !== "NEMOCLAW_LLAMACPP_RECIPE" || value !== allowedLlamaCppRecipeId;
+  });
   if (conflicts.length > 0) {
     fail(deps, `  --profile cannot be combined with inference overrides: ${conflicts.join(", ")}.`);
   }
@@ -224,13 +370,81 @@ function resolveServingProfile(
   return servingProfileProvenance(catalog, selectedProfileId);
 }
 
+function resolveInstallerServingProfile(
+  deps: ResolveOnboardOptionsDeps,
+): ServingProfileProvenance | null {
+  const hasInstallerProfileIntent =
+    String(deps.env[LOCAL_MODEL_PROFILE_ENABLED_ENV] ?? "").trim() !== "" ||
+    String(deps.env[LOCAL_MODEL_PROFILE_RUNTIME_ENV] ?? "").trim() !== "";
+  if (!hasInstallerProfileIntent) return null;
+  try {
+    const catalog = (deps.loadServingCatalog ?? loadServingCatalog)();
+    const plan = resolveLocalModelProfilePlan(catalog, deps.env);
+    if (!plan) return null;
+    validateServingProfileConflicts(plan.preset.metadata.id, deps);
+    return servingProfileProvenance(catalog, plan.preset.metadata.id);
+  } catch (error) {
+    fail(deps, `  ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 function resolveServingProfileLifecycle(
   flags: OnboardFlags,
   deps: ResolveOnboardOptionsDeps,
+  resume: boolean,
 ): ServingProfileProvenance | null {
-  const requested = resolveServingProfile(flags.profile, deps);
-  if (flags.resume !== true) return requested;
-  return resolveResumedServingProfile(requested, deps);
+  const explicit = resolveServingProfile(flags.profile, deps);
+  const installerProfile = resolveInstallerServingProfile(deps);
+  if (
+    explicit &&
+    installerProfile &&
+    JSON.stringify(explicit) !== JSON.stringify(installerProfile)
+  ) {
+    fail(
+      deps,
+      `  --profile ${explicit.preset.id} conflicts with installer local model profile ${installerProfile.preset.id}.`,
+    );
+  }
+  const requested = explicit ?? installerProfile;
+  const settled = resume ? resolveResumedServingProfile(requested, deps) : requested;
+  // Check the profile the run will actually apply, not just an explicit
+  // --profile: the installer and resume paths reach the same environment
+  // application, and an unmapped backend there would set the preset while
+  // leaving the provider unresolved — the silent fall-through to the provider
+  // menu this fixes (#9313).
+  return assertServingProfileProviderSupported(settled, deps);
+}
+
+function assertServingProfileProviderSupported(
+  provenance: ServingProfileProvenance | null,
+  deps: ResolveOnboardOptionsDeps,
+): ServingProfileProvenance | null {
+  const unsupported = provenance !== null && servingProfileProviderKey(provenance) === null;
+  return unsupported
+    ? fail(
+        deps,
+        `  Serving profile '${provenance.preset.id}' uses backend '${provenance.recipe.backend}', which onboarding cannot configure.`,
+      )
+    : provenance;
+}
+
+function activeServingProfileId(provenance: ServingProfileProvenance | null): string | null {
+  if (!provenance || provenance.preset.supportState === "disabled") return null;
+  return provenance.preset.id;
+}
+
+/**
+ * Provider the requested serving profile has to run through.
+ *
+ * The preset alone only tells provider selection *which* profile to serve once
+ * a local-inference provider has been chosen; it never chooses the provider.
+ * Because `--profile` also rejects an explicit `NEMOCLAW_PROVIDER`, leaving
+ * this unset dropped onboarding into the interactive provider menu with the
+ * requested profile unusable (#9313). Returns null for a backend that has no
+ * provider wired up, which the caller reports rather than silently ignoring.
+ */
+export function servingProfileProviderKey(provenance: ServingProfileProvenance): string | null {
+  return servingBackendProviderKey(provenance.recipe.backend);
 }
 
 function resolveResumedServingProfile(
@@ -262,18 +476,12 @@ function resolveResumedServingProfile(
       `  --profile ${requested.preset.id} does not match resumed profile ${current.preset.id}.`,
     );
   }
-  validateServingProfileConflicts(current.preset.id, deps);
+  validateServingProfileConflicts(
+    current.preset.id,
+    deps,
+    current.recipe.backend === "install-llama-cpp" ? current.recipe.id : undefined,
+  );
   return current;
-}
-
-function validateExperimentalProfileLifecycle(
-  flags: OnboardFlags,
-  profile: ExperimentalOnboardProfile | null,
-  deps: ResolveOnboardOptionsDeps,
-): void {
-  if (profile && flags.resume === true) {
-    fail(deps, "  --resume cannot be combined with --experimental-profile portable.");
-  }
 }
 
 function withPortableDefault(
@@ -283,21 +491,93 @@ function withPortableDefault(
   return requested === true || profile !== null;
 }
 
+function resolveOnboardToolDisclosure(
+  flags: OnboardFlags,
+  experimentalProfile: ExperimentalOnboardProfile | null,
+  resume: boolean,
+  deps: ResolveOnboardOptionsDeps,
+): ToolDisclosure | null {
+  if (experimentalProfile && flags["tool-disclosure"] === undefined) {
+    // The hosted installer exports the generic default. Fresh Portable owns
+    // direct disclosure, while resume keeps the recorded sandbox selection.
+    return resume ? null : "direct";
+  }
+  try {
+    return resolveToolDisclosureRequest(flags["tool-disclosure"], deps.env);
+  } catch (error) {
+    fail(deps, `  ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function resolveExternalImageReference(
+  value: string | undefined,
+  deps: ResolveOnboardOptionsDeps,
+): string | null {
+  if (value === undefined) return null;
+  try {
+    return parseExactExternalImageReference(value);
+  } catch (error) {
+    fail(deps, `  ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function resolveSwitchyardRouting(
+  flags: OnboardFlags,
+  agent: string | null,
+  experimentalProfile: ExperimentalOnboardProfile | null,
+  deps: ResolveOnboardOptionsDeps,
+): HermesSwitchyardRoutingIntent | null {
+  const requested = flags["switchyard-config"];
+  if (requested === undefined) return null;
+  const recorded = deps.resumeIntent?.snapshot;
+  const selectedAgent =
+    agent ??
+    (deps.env.NEMOCLAW_AGENT?.trim() || (recorded ? (recorded.recordedAgent ?? "openclaw") : ""));
+  const effectiveAgent = resolveAgentNameAlias(selectedAgent, ["hermes"]) ?? selectedAgent;
+  if (effectiveAgent !== "hermes") {
+    fail(deps, "  --switchyard-config is supported only for Hermes onboarding.");
+  }
+  if (
+    flags.from !== undefined ||
+    flags["from-image"] !== undefined ||
+    recorded?.recordedCustomImage
+  ) {
+    fail(deps, "  --switchyard-config requires the managed Hermes image.");
+  }
+  if (experimentalProfile === PORTABLE_EXPERIMENTAL_PROFILE) {
+    fail(deps, "  --switchyard-config is not supported by the Portable profile.");
+  }
+  if (flags["apf-interceptor"] === true) {
+    fail(deps, "  --switchyard-config requires configured inference providers.");
+  }
+  try {
+    return loadSwitchyardOnboardConfig(path.resolve(requested));
+  } catch (error) {
+    fail(deps, `  ${error instanceof Error ? error.message : "Invalid --switchyard-config."}`);
+  }
+}
+
 export function resolveOnboardOptions(
   flags: OnboardFlags,
   deps: ResolveOnboardOptionsDeps,
 ): OnboardCommandOptions {
-  const experimentalProfile = resolveExperimentalProfile(flags);
-  validateExperimentalProfileLifecycle(flags, experimentalProfile, deps);
+  const experimentalProfile = resolveExperimentalProfile(flags, deps.resumeIntent);
+  const resume = deps.resumeIntent?.effectiveResume ?? flags.resume === true;
   const agent = resolveAgent(flags.agent, deps);
-  const servingProfileProvenance = resolveServingProfileLifecycle(flags, deps);
+  const switchyardRouting = resolveSwitchyardRouting(flags, agent, experimentalProfile, deps);
+  const servingProfileProvenance = resolveServingProfileLifecycle(flags, deps, resume);
+  const vllmGpuDevice = resolveVllmGpuDevice(flags["vllm-gpu-device"], resume, deps);
   validateObservabilityAgent(flags.observability, agent, deps);
-  let toolDisclosure: ToolDisclosure | null;
-  try {
-    toolDisclosure = resolveToolDisclosureRequest(flags["tool-disclosure"], deps.env);
-  } catch (error) {
-    fail(deps, `  ${error instanceof Error ? error.message : String(error)}`);
+  const toolDisclosure = resolveOnboardToolDisclosure(flags, experimentalProfile, resume, deps);
+  const hostMounts = resolveHostMounts(flags["host-mount"], experimentalProfile, deps);
+  if (flags.from !== undefined && flags["from-image"] !== undefined) {
+    fail(deps, "  --from and --from-image cannot both be set.");
   }
+  const fromImage = resolveExternalImageReference(flags["from-image"], deps);
+  if (experimentalProfile === PORTABLE_EXPERIMENTAL_PROFILE && fromImage) {
+    fail(deps, "  --from-image cannot be used with the Portable profile.");
+  }
+  validateDcodeAutoApprovalInput(flags, agent, deps);
   return {
     tempManagedRuntime: flags["temp-managed-runtime"] === true,
     tempManagedRuntimeCatalog: resolveFileOption(
@@ -307,18 +587,23 @@ export function resolveOnboardOptions(
       false,
     ),
     nonInteractive: withPortableDefault(flags["non-interactive"], experimentalProfile),
-    resume: flags.resume === true,
-    fresh: withPortableDefault(flags.fresh, experimentalProfile),
+    resume,
+    fresh: resume ? false : withPortableDefault(flags.fresh, experimentalProfile),
     recreateSandbox: flags["recreate-sandbox"] === true,
+    apfInterceptorRequested: flags["apf-interceptor"] === true ? true : null,
     fromDockerfile: resolveFileOption("--from", flags.from, deps, true),
+    ...(fromImage ? { fromImage } : {}),
     sandboxName: flags.name ?? null,
+    ...(hostMounts.length > 0 ? { hostMounts } : {}),
     sandboxGpu: resolveSandboxGpu(flags),
     sandboxGpuDevice: flags["sandbox-gpu-device"] ?? null,
+    vllmGpuDevice,
     acceptThirdPartySoftware:
       flags[NOTICE_ACCEPT_FLAG_NAME] === true || String(deps.env[NOTICE_ACCEPT_ENV] || "") === "1",
     agent,
     agentsManifest: resolveAgentsManifest(flags.agents, agent, deps),
     toolDisclosure,
+    dcodeAutoApprovalMode: flags["dcode-auto-approval"] ?? null,
     observabilityEnabled: typeof flags.observability === "boolean" ? flags.observability : null,
     controlUiPort: flags["control-ui-port"] ?? null,
     gpu: flags.gpu === true,
@@ -326,8 +611,12 @@ export function resolveOnboardOptions(
     autoYes: withPortableDefault(flags.yes, experimentalProfile),
     noOllamaAutostart: withPortableDefault(flags["no-ollama-autostart"], experimentalProfile),
     experimentalProfile,
-    servingProfile: servingProfileProvenance?.preset.id ?? null,
+    portableInferenceActivation: null,
+    deferProcessExit: true,
+    resumeIntentSnapshot: deps.resumeIntent?.snapshot ?? null,
+    servingProfile: activeServingProfileId(servingProfileProvenance),
     servingProfileProvenance,
+    ...(switchyardRouting ? { switchyardRouting } : {}),
   };
 }
 
@@ -336,74 +625,33 @@ export function resolveOnboardOptions(
 // rejects these with a code so callers can treat them as deliberate
 // cancellation rather than a crash. See src/lib/credentials/store.ts.
 function promptCancellationCode(error: unknown): "EOF" | "SIGINT" | null {
-  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (!isTrustedOnboardError(error)) return null;
+  const descriptor = Object.getOwnPropertyDescriptor(error, "code");
+  if (!descriptor || !("value" in descriptor)) return null;
+  const code = descriptor.value;
   return code === "EOF" || code === "SIGINT" ? code : null;
 }
 
-function handleOnboardCommandError(error: unknown, deps: RunOnboardCommandDeps): void {
-  const cancellationCode = promptCancellationCode(error);
-  if (cancellationCode === "SIGINT") {
-    // The prompt has already restored terminal state and re-raised SIGINT.
-    // Let the onboard signal handler print resumable-step guidance and
-    // preserve status 130 without leaking this rejected prompt error through
-    // oclif as a raw stack trace (#7439).
-    return;
-  }
-  // A rejected NEMOCLAW_GATEWAY_MANAGEMENT contract is operator input error,
-  // not a crash: print the validation reason as a clean single-line CLI error
-  // and exit nonzero instead of re-throwing it into a Node.js stack trace
-  // (#7627). `fail` sets exit code 1.
-  if (error instanceof GatewayManagementDeclarationError) {
-    fail(deps, `  ${error.message}`);
-  }
-  // Gateway-authority refusals are reported, never rethrown. Recreation is not
-  // selected in one place: `--recreate-sandbox` sets the flag, but `runOnboard`
-  // independently honours NEMOCLAW_RECREATE_SANDBOX and reaches the same
-  // journal when it detects sandbox drift. Keying this branch on the flag left
-  // both of those paths emitting a raw stack trace (#8103). Within onboarding
-  // the recreate journal's authority revalidation is the only source of this
-  // typed error, so the operation label holds however recreation was selected.
-  if (error instanceof GatewayAuthorityError) {
-    fail(deps, gatewayAuthorityFailureLines(error, "sandbox recreate").join("\n"));
-  }
-  // Stdin EOF at any onboarding prompt is a cancellation, not a failure:
-  // print a clear message and exit non-zero instead of either crashing with
-  // a stack trace or — as in the original bug — exiting 0 silently (#5976).
-  if (cancellationCode !== "EOF") throw error;
-  fail(deps, "  Installation cancelled");
+/** Read one trusted Error data property without consulting accessors or its prototype. */
+function ownErrorData(error: Error, key: PropertyKey): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(error, key);
+  return descriptor && "value" in descriptor ? descriptor.value : undefined;
 }
 
-function applyPortableEnvironment(
-  options: OnboardCommandOptions,
-  env: NodeJS.ProcessEnv,
-): () => void {
-  if (!options.experimentalProfile) return () => {};
-  const portableEnvDefaults = {
-    [EXPERIMENTAL_PROFILE_ENV]: options.experimentalProfile ?? undefined,
-    [TOOL_DISCLOSURE_ENV]: "direct",
-    NEMOCLAW_PROVIDER: "ollama",
-    NEMOCLAW_MODEL: "qwen3-vl:4b",
-    NEMOCLAW_OLLAMA_NO_AUTOSTART: "1",
-    NEMOCLAW_POLICY_MODE: "suggested",
-    NEMOCLAW_POLICY_TIER: "personal",
-  } as const;
-  const previousPortableEnv = new Map<string, string | undefined>();
-  const restore = () => {
-    for (const [key, value] of previousPortableEnv) {
-      if (value === undefined) delete env[key];
-      else env[key] = value;
-    }
-  };
-  try {
-    for (const [key, value] of Object.entries(portableEnvDefaults)) {
-      previousPortableEnv.set(key, env[key]);
-      if (value !== undefined) env[key] = value;
-    }
-  } catch (error) {
-    restore();
-    throw error;
-  }
-  return restore;
+/** Recognize the internal resume race marker without consulting untrusted inherited state. */
+function isSafeResumeIntentRaceError(error: unknown): boolean {
+  return (
+    isTrustedOnboardError(error) && ownErrorData(error, "nemoclawOnboardResumeIntentRace") === true
+  );
+}
+
+/** Recover a deferred exit only from the internal Error's safe own data fields. */
+function safeDeferredExitCode(error: unknown): number | null {
+  if (!isTrustedOnboardError(error)) return null;
+  if (ownErrorData(error, Symbol.for("nemoclaw.onboard.deferred-exit-error")) !== true) return null;
+  if (ownErrorData(error, "name") !== "OnboardDeferredExitError") return null;
+  const code = ownErrorData(error, "code");
+  return typeof code === "number" && Number.isInteger(code) ? code : null;
 }
 
 function applyServingProfileEnvironment(
@@ -413,9 +661,23 @@ function applyServingProfileEnvironment(
   if (!options.servingProfile) return () => {};
   const previous = env[NEMOCLAW_SERVING_PRESET_ENV];
   env[NEMOCLAW_SERVING_PRESET_ENV] = options.servingProfile;
+  // The preset selects the model once a provider is chosen; the profile's
+  // backend is what selects the provider. Setting only the former left the
+  // provider unresolved and onboarding fell back to the menu (#9313).
+  // `validateServingProfileConflicts` already rejected an operator-supplied
+  // NEMOCLAW_PROVIDER, so nothing of the caller's is being overwritten here.
+  const providerKey = options.servingProfileProvenance
+    ? servingProfileProviderKey(options.servingProfileProvenance)
+    : null;
+  const previousProvider = env.NEMOCLAW_PROVIDER;
+  if (providerKey) env.NEMOCLAW_PROVIDER = providerKey;
   return () => {
     if (previous === undefined) delete env[NEMOCLAW_SERVING_PRESET_ENV];
     else env[NEMOCLAW_SERVING_PRESET_ENV] = previous;
+    if (providerKey) {
+      if (previousProvider === undefined) delete env.NEMOCLAW_PROVIDER;
+      else env.NEMOCLAW_PROVIDER = previousProvider;
+    }
   };
 }
 
@@ -428,31 +690,180 @@ function toolDisclosureEnvironmentOverride(
   return flags["tool-disclosure"] !== undefined ? options.toolDisclosure : null;
 }
 
+async function activatePortableInference(
+  options: OnboardCommandOptions,
+  deps: RunOnboardCommandDeps,
+  env: NodeJS.ProcessEnv,
+): Promise<{
+  options: OnboardCommandOptions;
+  credentialOverrides: Readonly<Record<string, string>>;
+}> {
+  if (!options.experimentalProfile) return { options, credentialOverrides: {} };
+  const descriptor = await (
+    deps.loadPortableInferenceDescriptor ?? loadPortableInferenceDescriptor
+  )({ env });
+  if (!descriptor) return { options, credentialOverrides: {} };
+  return {
+    options: {
+      ...options,
+      portableInferenceActivation: {
+        schemaVersion: descriptor.schemaVersion,
+        baseUrl: descriptor.baseUrl,
+        model: descriptor.model,
+        expiresAt: descriptor.expiresAt,
+      },
+    },
+    credentialOverrides: {
+      [PORTABLE_INFERENCE_CREDENTIAL_ENV]: descriptor.apiKey,
+    },
+  };
+}
+
 export async function runOnboardCommand(deps: RunOnboardCommandDeps): Promise<void> {
-  const options = resolveOnboardOptions(deps.flags, deps);
   const env = deps.env ?? process.env;
-  let restorePortableEnvironment = () => {};
-  let restoreServingProfileEnvironment = () => {};
-  const previousAgentsManifest = env.NEMOCLAW_EXTRA_AGENTS_JSON;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const result = await runOnboardCommandAttempt(deps, env, attempt);
+    if (result === "retry") continue;
+    if (typeof result === "number") deps.exit?.(result) ?? process.exit(result);
+    return;
+  }
+}
+
+type OnboardCommandAttemptResult = "complete" | "retry" | number;
+
+interface OnboardCommandEnvironmentSnapshot {
+  agentsManifest: string | undefined;
+  toolDisclosure: string | undefined;
+  vllmGpuDevice: string | undefined;
+  ollamaAutostart: { present: boolean; value: string | undefined };
+  switchyardRouting: string | undefined;
+  switchyardBindings: string | undefined;
+}
+
+function resolveCommandResumeIntent(deps: RunOnboardCommandDeps): ResolvedOnboardResumeIntent {
+  const explicitProfile =
+    deps.flags["experimental-profile"] === PORTABLE_EXPERIMENTAL_PROFILE ? "portable" : null;
   try {
-    restorePortableEnvironment = applyPortableEnvironment(options, env);
+    return deps.resolveResumeIntent
+      ? deps.resolveResumeIntent({
+          explicitResume: deps.flags.resume === true,
+          fresh: deps.flags.fresh === true,
+          explicitProfile,
+        })
+      : { effectiveResume: deps.flags.resume === true, snapshot: null };
+  } catch (error) {
+    if (error instanceof OnboardResumeIntentError) fail(deps, `  ${error.message}`);
+    throw error;
+  }
+}
+
+function handleOnboardCommandAttemptError(
+  error: unknown,
+  deps: RunOnboardCommandDeps,
+  attempt: number,
+): OnboardCommandAttemptResult {
+  if (isSafeResumeIntentRaceError(error)) {
+    if (attempt === 0) return "retry";
+    return reportOnboardCommandError(
+      deps,
+      "  The onboarding checkpoint changed while resume acquired its lock. Retry the command.",
+    );
+  }
+  const deferredExitCode = safeDeferredExitCode(error);
+  if (deferredExitCode !== null) return deferredExitCode;
+  return handleOnboardCommandError(error, deps, promptCancellationCode(error)) ?? "complete";
+}
+
+function restoreOptionalEnvironmentValue(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  value: string | undefined,
+): void {
+  if (value === undefined) delete env[name];
+  else env[name] = value;
+}
+
+function restoreOnboardCommandEnvironment(
+  env: NodeJS.ProcessEnv,
+  options: OnboardCommandOptions,
+  snapshot: OnboardCommandEnvironmentSnapshot,
+  restoreServingProfileEnvironment: () => void,
+): void {
+  if (options.agentsManifest) {
+    takeSelectedAgentsManifest(env);
+    restoreOptionalEnvironmentValue(env, "NEMOCLAW_EXTRA_AGENTS_JSON", snapshot.agentsManifest);
+  }
+  restoreServingProfileEnvironment();
+  restoreOptionalEnvironmentValue(env, TOOL_DISCLOSURE_ENV, snapshot.toolDisclosure);
+  restoreOptionalEnvironmentValue(env, NEMOCLAW_VLLM_GPU_DEVICE_ENV, snapshot.vllmGpuDevice);
+  if (snapshot.ollamaAutostart.present) {
+    env.NEMOCLAW_OLLAMA_NO_AUTOSTART = snapshot.ollamaAutostart.value ?? "";
+  } else {
+    delete env.NEMOCLAW_OLLAMA_NO_AUTOSTART;
+  }
+  restoreOptionalEnvironmentValue(env, HERMES_SWITCHYARD_ROUTING_ENV, snapshot.switchyardRouting);
+  restoreOptionalEnvironmentValue(env, HERMES_SWITCHYARD_BINDINGS_ENV, snapshot.switchyardBindings);
+}
+
+async function runOnboardCommandAttempt(
+  deps: RunOnboardCommandDeps,
+  env: NodeJS.ProcessEnv,
+  attempt: number,
+): Promise<OnboardCommandAttemptResult> {
+  const resumeIntent = resolveCommandResumeIntent(deps);
+  const resolvedOptions = resolveOnboardOptions(deps.flags, {
+    ...deps,
+    resumeIntent,
+  });
+  let restoreServingProfileEnvironment = () => {};
+  const environmentSnapshot: OnboardCommandEnvironmentSnapshot = {
+    agentsManifest: env.NEMOCLAW_EXTRA_AGENTS_JSON,
+    toolDisclosure: env[TOOL_DISCLOSURE_ENV],
+    vllmGpuDevice: env[NEMOCLAW_VLLM_GPU_DEVICE_ENV],
+    ollamaAutostart: {
+      present: Object.prototype.hasOwnProperty.call(env, "NEMOCLAW_OLLAMA_NO_AUTOSTART"),
+      value: env.NEMOCLAW_OLLAMA_NO_AUTOSTART,
+    },
+    switchyardRouting: env[HERMES_SWITCHYARD_ROUTING_ENV],
+    switchyardBindings: env[HERMES_SWITCHYARD_BINDINGS_ENV],
+  };
+  let options = resolvedOptions;
+  try {
+    const selectedAgent = deps.flags.agent ?? env.NEMOCLAW_AGENT;
+    const validationAgent = resolveAgentNameAlias(selectedAgent, ["openclaw"]) ?? selectedAgent;
+    if (options.agentsManifest) {
+      applyAgentsManifestEnv(options.agentsManifest, env);
+    } else if (isOpenclawAgent(validationAgent)) {
+      assertNoPerAgentMaxSpawnDepthJson(env.NEMOCLAW_EXTRA_AGENTS_JSON);
+    }
+    const activation = await activatePortableInference(resolvedOptions, deps, env);
+    options = activation.options;
     restoreServingProfileEnvironment = applyServingProfileEnvironment(options, env);
-    if (options.noOllamaAutostart) env.NEMOCLAW_OLLAMA_NO_AUTOSTART = "1";
-    // Keep direct callers and the legacy monolithic onboard path on the same
-    // canonical source. No value is written for the default so resume/rebuild
-    // can distinguish an explicit request from an unset environment.
     const toolDisclosure = toolDisclosureEnvironmentOverride(options, deps.flags);
     if (toolDisclosure) env[TOOL_DISCLOSURE_ENV] = toolDisclosure;
-    if (options.agentsManifest) applyAgentsManifestEnv(options.agentsManifest, env);
-    await deps.runOnboard(options);
-  } catch (error) {
-    handleOnboardCommandError(error, deps);
-  } finally {
-    if (options.agentsManifest) {
-      if (previousAgentsManifest === undefined) delete env.NEMOCLAW_EXTRA_AGENTS_JSON;
-      else env.NEMOCLAW_EXTRA_AGENTS_JSON = previousAgentsManifest;
+    if (options.vllmGpuDevice) env[NEMOCLAW_VLLM_GPU_DEVICE_ENV] = options.vllmGpuDevice;
+    else delete env[NEMOCLAW_VLLM_GPU_DEVICE_ENV];
+    if (options.noOllamaAutostart && !options.experimentalProfile) {
+      env.NEMOCLAW_OLLAMA_NO_AUTOSTART = "1";
     }
-    restoreServingProfileEnvironment();
-    restorePortableEnvironment();
+    delete env[HERMES_SWITCHYARD_BINDINGS_ENV];
+    if (options.switchyardRouting) {
+      env[HERMES_SWITCHYARD_ROUTING_ENV] = encodeHermesSwitchyardRoutingIntent(
+        options.switchyardRouting,
+      );
+    } else {
+      delete env[HERMES_SWITCHYARD_ROUTING_ENV];
+    }
+    await withCredentialOverrides(activation.credentialOverrides, () => deps.runOnboard(options));
+    return "complete";
+  } catch (error) {
+    return handleOnboardCommandAttemptError(error, deps, attempt);
+  } finally {
+    restoreOnboardCommandEnvironment(
+      env,
+      options,
+      environmentSnapshot,
+      restoreServingProfileEnvironment,
+    );
   }
 }

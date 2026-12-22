@@ -15,11 +15,7 @@
  * paired-but-idle channel cannot be mistaken for working.
  */
 
-import type {
-  ChannelHealthReport,
-  DiagnosticSeverity,
-  DiagnosticSignal,
-} from "../../channel-health";
+import type { ChannelHealthReport, DiagnosticSignal } from "../../channel-health";
 
 export type { DiagnosticSeverity, DiagnosticSignal } from "../../channel-health";
 
@@ -79,7 +75,7 @@ export type WhatsappProbeInput = {
   // depending on the system clock.
   probedAt: string;
   // Whether the whatsapp preset is recorded in the sandbox registry.
-  presetInRegistry: boolean;
+  presetApplied: boolean;
   // Whether the whatsapp preset's network policy is loaded on the gateway,
   // or null when the gateway could not be reached.
   presetOnGateway: boolean | null;
@@ -93,6 +89,8 @@ export type WhatsappProbeInput = {
 export type WhatsappSessionLocations = {
   gatewaySessionCreds: boolean | null;
   dashboardSessionCreds: boolean | null;
+  gatewaySessionPathSource?: "default" | "config" | "unsupported";
+  gatewaySessionDir?: string;
 };
 
 /**
@@ -130,6 +128,13 @@ function isParseableTimestamp(value: string | null): value is string {
   return value !== null && Number.isFinite(Date.parse(value));
 }
 
+// Successfully started current images migrate this legacy session. If the
+// compatibility probe still sees it, send the operator through the explicit
+// removal flow rather than guessing whether an older image or a migration
+// collision left two credential sets.
+const HERMES_LEGACY_DASHBOARD_SESSION_HINT =
+  "Run `nemoclaw <sandbox> channels remove whatsapp` to clear every WhatsApp session path, then `nemoclaw <sandbox> channels add whatsapp`. Pair again from the dashboard so credentials are stored in `/sandbox/.hermes/platforms/whatsapp/session`. Rerun `nemoclaw <sandbox> channels status --channel whatsapp`.";
+
 function pairingSignal(input: WhatsappProbeInput): DiagnosticSignal {
   if (!input.probeReachable) {
     return {
@@ -154,7 +159,7 @@ function pairingSignal(input: WhatsappProbeInput): DiagnosticSignal {
         severity: "warn",
         detail: "Hermes gateway session path has no WhatsApp credentials",
         hint: dashboardOnly
-          ? "point the Hermes WhatsApp session_path at the dashboard-home session path, then restart the gateway"
+          ? HERMES_LEGACY_DASHBOARD_SESSION_HINT
           : "run `hermes whatsapp` inside the sandbox to display a QR code",
       };
     }
@@ -180,7 +185,8 @@ function hermesDashboardOnlySession(input: WhatsappProbeInput): boolean {
   return (
     input.agent === "hermes" &&
     input.sessionLocations?.gatewaySessionCreds === false &&
-    input.sessionLocations.dashboardSessionCreds === true
+    input.sessionLocations.dashboardSessionCreds === true &&
+    input.sessionLocations.gatewaySessionPathSource !== "config"
   );
 }
 
@@ -189,13 +195,30 @@ function sessionLocationSignal(input: WhatsappProbeInput): DiagnosticSignal | nu
   if (!locations) return null;
   const gateway = locations.gatewaySessionCreds;
   const dashboard = locations.dashboardSessionCreds;
+  if (locations.gatewaySessionPathSource === "config" && gateway !== null) {
+    const configuredPath = locations.gatewaySessionDir
+      ? ` at \`${locations.gatewaySessionDir}\``
+      : "";
+    return gateway
+      ? {
+          label: "Session location",
+          severity: "ok",
+          detail: `the configured Hermes WhatsApp session path${configuredPath} contains credentials`,
+        }
+      : {
+          label: "Session location",
+          severity: "warn",
+          detail: `the configured Hermes WhatsApp session path${configuredPath} has no WhatsApp credentials`,
+          hint: "pair WhatsApp again, or set `platforms.whatsapp.extra.session_path` to the session path that holds the credentials",
+        };
+  }
   if (gateway === false && dashboard === true) {
     return {
       label: "Session location",
       severity: "warn",
       detail:
         "dashboard-home has WhatsApp credentials, but the Hermes gateway session path is empty",
-      hint: "run `nemoclaw <sandbox> config set --key platforms.whatsapp.extra.session_path --value /sandbox/.hermes/profiles/dashboard-home/platforms/whatsapp/session --restart --config-accept-new-path`",
+      hint: HERMES_LEGACY_DASHBOARD_SESSION_HINT,
     };
   }
   if (gateway === true && dashboard === false) {
@@ -225,6 +248,29 @@ function sessionLocationSignal(input: WhatsappProbeInput): DiagnosticSignal | nu
     severity: "info",
     detail: "Hermes session paths could not be inspected",
   };
+}
+
+function sessionPathOverrideSignal(input: WhatsappProbeInput): DiagnosticSignal | null {
+  const source = input.sessionLocations?.gatewaySessionPathSource;
+  if (source === "config") {
+    return {
+      label: "Session path override",
+      severity: "info",
+      detail:
+        "the gateway session check used the path set in `platforms.whatsapp.extra.session_path`",
+      hint: "remove the override after Hermes uses one WhatsApp session path for dashboard pairing and gateway startup",
+    };
+  }
+  if (source === "unsupported") {
+    return {
+      label: "Session path override",
+      severity: "warn",
+      detail:
+        "`platforms.whatsapp.extra.session_path` is not a supported session path, so the gateway session check used the default path",
+      hint: "set `platforms.whatsapp.extra.session_path` to an absolute path under `/sandbox/.hermes` that has no `.` or `..` segment",
+    };
+  }
+  return null;
 }
 
 function websocketSignal(input: WhatsappProbeInput): DiagnosticSignal {
@@ -333,7 +379,7 @@ function inboundSignal(input: WhatsappProbeInput): DiagnosticSignal {
 }
 
 function policyCoverageSignal(input: WhatsappProbeInput): DiagnosticSignal {
-  if (input.presetOnGateway === false && input.presetInRegistry) {
+  if (input.presetOnGateway === false && input.presetApplied) {
     return {
       label: "Policy coverage",
       severity: "fail",
@@ -341,7 +387,7 @@ function policyCoverageSignal(input: WhatsappProbeInput): DiagnosticSignal {
       hint: "rebuild the sandbox so the preset is reapplied to the OpenShell gateway",
     };
   }
-  if (!input.presetInRegistry) {
+  if (!input.presetApplied) {
     // A missing local preset is a deterministic gap regardless of gateway
     // reachability — the next rebuild will not reapply WhatsApp egress and
     // the channel will eventually fail closed. Treat it as a fail so the
@@ -473,7 +519,7 @@ function buildHints(verdict: WhatsappVerdict, input: WhatsappProbeInput): string
       if (hermesDashboardOnlySession(input)) {
         hints.push(
           "Hermes dashboard pairing wrote credentials under dashboard-home, but the gateway reads the default platforms path.",
-          "Use `nemoclaw <sandbox> config set --key platforms.whatsapp.extra.session_path --value /sandbox/.hermes/profiles/dashboard-home/platforms/whatsapp/session --restart --config-accept-new-path` to point the gateway at that session.",
+          HERMES_LEGACY_DASHBOARD_SESSION_HINT,
         );
         break;
       }
@@ -507,10 +553,12 @@ function buildHints(verdict: WhatsappVerdict, input: WhatsappProbeInput): string
 
 export function evaluateWhatsappDiagnostics(input: WhatsappProbeInput): WhatsappDiagnosticReport {
   const sessionSignal = sessionLocationSignal(input);
+  const overrideSignal = sessionPathOverrideSignal(input);
   const signals: DiagnosticSignal[] = [
     configCoverageSignal(input),
     pairingSignal(input),
     ...(sessionSignal ? [sessionSignal] : []),
+    ...(overrideSignal ? [overrideSignal] : []),
     bridgeProcessSignal(input),
     websocketSignal(input),
     inboundSignal(input),

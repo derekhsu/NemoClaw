@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import { expandPublicFixtureConsumers } from "./public-fixture-consumer-workflow.mts";
 import { isDeepStrictEqual } from "node:util";
 import { selectorsForCanonicalE2eId } from "./selector-aliases.mts";
 
@@ -19,7 +20,7 @@ export const TRUSTED_HERMES_SWAP_STEP_NAME = "Provision trusted Hermes E2E swap"
 export const TRUSTED_HERMES_SWAP_STEP_ID = "trusted_hermes_swap";
 
 const TRUSTED_HERMES_SWAP_IF =
-  "github.repository == 'NVIDIA/NemoClaw' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')";
+  "github.repository == 'NVIDIA/NemoClaw' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0')))";
 const TRUSTED_HERMES_E2E_SELECTION = `(${selectorsForCanonicalE2eId("hermes-e2e")
   .flatMap((selector) => [
     `contains(format(',{0},', inputs.jobs), ',${selector},')`,
@@ -60,11 +61,17 @@ export const TRUSTED_HERMES_SWAP_SCRIPT = [
   "  exit 1",
   "}",
   "",
-  'if [[ "${REPOSITORY}" != "NVIDIA/NemoClaw" || "${REF}" != "refs/heads/main" ]]; then',
-  '  fail "workflow must run from NVIDIA/NemoClaw main"',
+  'if [[ "${REPOSITORY}" != "NVIDIA/NemoClaw" ]]; then',
+  '  fail "workflow must run from NVIDIA/NemoClaw"',
   "fi",
   'if [[ "${EVENT_NAME}" != "push" && "${EVENT_NAME}" != "workflow_dispatch" ]]; then',
   '  fail "workflow event must be push or workflow_dispatch"',
+  "fi",
+  'if [[ "${EVENT_NAME}" == "push" && "${REF}" != "refs/heads/main" && "${REF}" != "refs/heads/v0" ]]; then',
+  '  fail "push workflow must run from NVIDIA/NemoClaw main"',
+  "fi",
+  'if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${REF}" != refs/heads/* ]]; then',
+  '  fail "manual workflow must run from an NVIDIA/NemoClaw branch"',
   "fi",
   "# PR E2E mode: maintainer-dispatched PR commit.",
   'if [[ "${EVENT_NAME}" == "workflow_dispatch" && -n "${CHECKOUT_SHA}" ]]; then',
@@ -218,16 +225,19 @@ export const TRUSTED_HERMES_SWAP_SCRIPT = [
 ].join("\n");
 
 const JOB_CONDITIONS = {
-  "agent-turn-latency": `\${{ ${TRUSTED_HERMES_SWAP_IF} }}`,
-  "bedrock-runtime-compatible-anthropic": `\${{ ${TRUSTED_HERMES_SWAP_IF} && matrix.agent == 'hermes' }}`,
-  "channels-stop-start": `\${{ ${TRUSTED_HERMES_SWAP_IF} && matrix.agent == 'hermes' }}`,
-  "common-egress-agent": `\${{ ${TRUSTED_HERMES_SWAP_IF} && matrix.scenario == 'hermes-open-reference' }}`,
-  "hermes-discord": `\${{ ${TRUSTED_HERMES_SWAP_IF} }}`,
   "hermes-e2e": `\${{ ${TRUSTED_HERMES_SWAP_IF} && ${TRUSTED_HERMES_E2E_ELIGIBILITY} }}`,
-  "hermes-inference-switch": `\${{ ${TRUSTED_HERMES_SWAP_IF} }}`,
-  "hermes-shields-config": `\${{ ${TRUSTED_HERMES_SWAP_IF} }}`,
   "mcp-bridge": `\${{ ${TRUSTED_HERMES_SWAP_IF} && matrix.agent == 'hermes' }}`,
-  "security-posture": `\${{ ${TRUSTED_HERMES_SWAP_IF} && matrix.agent == 'hermes' }}`,
+} as const;
+
+const JOB_NEEDS = {
+  "hermes-e2e": ["base-image-publication", "generate-matrix", "package-openshell-sdk"],
+  "mcp-bridge": [
+    "base-image-publication",
+    "generate-matrix",
+    "package-openshell-sdk",
+    "public-fixture-plan",
+    "prepare-public-fixtures",
+  ],
 } as const;
 
 function asRecord(value: unknown): WorkflowRecord {
@@ -241,8 +251,9 @@ function asSteps(value: unknown): WorkflowStep[] {
 }
 
 export function validateTrustedHermesSwapWorkflow(workflowValue: unknown): string[] {
-  const errors: string[] = [];
-  const jobs = asRecord(asRecord(workflowValue).jobs);
+  const expanded = expandPublicFixtureConsumers(workflowValue);
+  const errors: string[] = [...expanded.errors];
+  const jobs = asRecord(asRecord(expanded.workflow).jobs);
 
   for (const [jobName, jobValue] of Object.entries(jobs)) {
     const job = asRecord(jobValue);
@@ -260,7 +271,7 @@ export function validateTrustedHermesSwapWorkflow(workflowValue: unknown): strin
       continue;
     }
 
-    if (job.needs !== "generate-matrix") {
+    if (!isDeepStrictEqual(job.needs, JOB_NEEDS[jobName as keyof typeof JOB_NEEDS])) {
       errors.push(`${jobName} trusted Hermes swap job must depend on controller validation`);
     }
     if (provisionSteps.length !== 1) {

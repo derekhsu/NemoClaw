@@ -1,32 +1,37 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { resolveCurrentOpenShellComputePlan, usesManagedDockerGateway } from "./compute/plan";
+import { resolveCurrentOpenShellComputePlan, usesManagedLocalGateway } from "./compute/plan";
 
 export { resolveCurrentOpenShellComputePlan } from "./compute/plan";
 
-export const EXPERIMENTAL_PROFILE_ENV = "NEMOCLAW_EXPERIMENTAL_PROFILE";
-export const PORTABLE_EXPERIMENTAL_PROFILE = "portable";
-export const PORTABLE_HOST_GATEWAY_IP = "169.254.1.2";
-export const PORTABLE_LOCAL_REGISTRY = "localhost:5000";
+export {
+  DEFAULT_DOCKER_DRIVER_NETWORK_NAME,
+  type DockerNetworkIpamEntry,
+  DOCKER_NETWORK_IPAM_INSPECT_FORMAT,
+  parseDockerNetworkIpamEntries,
+  resolveDockerDriverNetworkName,
+} from "./experimental/docker-network-authority";
 
-export type ExperimentalOnboardProfile = typeof PORTABLE_EXPERIMENTAL_PROFILE;
-
-export function resolveExperimentalOnboardProfile(
-  env: NodeJS.ProcessEnv = process.env,
-): ExperimentalOnboardProfile | null {
-  return env[EXPERIMENTAL_PROFILE_ENV] === PORTABLE_EXPERIMENTAL_PROFILE
-    ? PORTABLE_EXPERIMENTAL_PROFILE
-    : null;
-}
-
-export function isPortableExperimentalProfile(env: NodeJS.ProcessEnv = process.env): boolean {
-  return resolveExperimentalOnboardProfile(env) === PORTABLE_EXPERIMENTAL_PROFILE;
-}
+export {
+  type ExperimentalOnboardProfile,
+  EXPERIMENTAL_PROFILE_ENV,
+  isPortableExperimentalProfile,
+  PORTABLE_ARCHITECTURE,
+  PORTABLE_DOCKER_NETWORK_NAME,
+  PORTABLE_DOCKER_NETWORK_SUBNET,
+  PORTABLE_EXPERIMENTAL_PROFILE,
+  PORTABLE_HOST_GATEWAY_IP,
+  PORTABLE_LOCAL_REGISTRY,
+  PORTABLE_REGISTRY_HOST,
+  PORTABLE_REGISTRY_IP,
+  PORTABLE_REGISTRY_PORT,
+  resolveExperimentalOnboardProfile,
+} from "./experimental/portable-profile";
 
 export function isLinuxDockerDriverGatewayEnabled(
   platform: NodeJS.Platform = process.platform,
   arch: NodeJS.Architecture = process.arch,
 ): boolean {
-  return usesManagedDockerGateway(resolveCurrentOpenShellComputePlan(platform, arch));
+  return usesManagedLocalGateway(resolveCurrentOpenShellComputePlan(platform, arch));
 }

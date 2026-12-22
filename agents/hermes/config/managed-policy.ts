@@ -19,7 +19,27 @@ export {
   hermesProviderKey,
 } from "../../../src/lib/hermes-managed-route.ts";
 
-export const HERMES_MANAGED_POLICY_SCHEMA_VERSION = 1 as const;
+export const HERMES_MANAGED_POLICY_SCHEMA_VERSION = 3 as const;
+
+const SHADOW_MIGRATION_ROUTING_KEYS = [
+  "model",
+  "providers",
+  "custom_providers",
+  "_nemoclaw_upstream",
+] as const;
+
+const SHADOW_MIGRATION_ENV_KEYS = [
+  "API_SERVER_HOST",
+  "API_SERVER_PORT",
+  "TAVILY_API_KEY",
+  "NEMOCLAW_HERMES_TOOL_GATEWAY_BROKER",
+  "HERMES_NEMO_RELAY_PLUGINS_TOML",
+  "FIRECRAWL_GATEWAY_URL",
+  "OPENAI_AUDIO_GATEWAY_URL",
+  "BROWSER_USE_GATEWAY_URL",
+  "FAL_QUEUE_GATEWAY_URL",
+  "MODAL_GATEWAY_URL",
+] as const;
 
 const REMOTE_PLATFORM_TOOLSETS = [
   "web",
@@ -46,6 +66,7 @@ export const MANAGED_IMAGE_HERMES_SUPPORTED_PLATFORMS = [
   "slack",
   "whatsapp",
   "teams",
+  "google_chat",
 ] as const;
 
 // Hermes v0.20.6 also packages platform plugins and built-in adapters that are
@@ -87,25 +108,6 @@ export const MANAGED_IMAGE_HERMES_NEUTRAL_PLATFORMS = [
   "yuanbao",
 ] as const;
 
-const DASHBOARD_ROUTING_KEYS = [
-  "model",
-  "providers",
-  "custom_providers",
-  "_nemoclaw_upstream",
-] as const;
-
-const DASHBOARD_ENV_KEYS = [
-  "API_SERVER_HOST",
-  "API_SERVER_PORT",
-  "TAVILY_API_KEY",
-  "NEMOCLAW_HERMES_TOOL_GATEWAY_BROKER",
-  "FIRECRAWL_GATEWAY_URL",
-  "OPENAI_AUDIO_GATEWAY_URL",
-  "BROWSER_USE_GATEWAY_URL",
-  "FAL_QUEUE_GATEWAY_URL",
-  "MODAL_GATEWAY_URL",
-] as const;
-
 const MANAGED_POLICY_PATHS = [
   "approvals.mode",
   "browser.allow_unsafe_evaluate",
@@ -122,6 +124,7 @@ const MANAGED_POLICY_PATHS = [
   "updates.pre_update_backup",
   "updates.refresh_cua_driver",
 ] as const;
+const WEB_KEYLESS_FALLBACK_PATH = "web.keyless_fallback";
 
 type HermesManagedConfigBase = Record<string, unknown> & {
   _config_version: number;
@@ -153,23 +156,23 @@ type HermesManagedConfigBase = Record<string, unknown> & {
   };
 };
 
-export type HermesManagedConfig = HermesManagedConfigBase & HermesManagedRouting;
+export type HermesManagedConfig = HermesManagedConfigBase & Partial<HermesManagedRouting>;
 
-export type HermesManagedPolicyV1 = {
+export type HermesManagedPolicyV3 = {
   schema_version: typeof HERMES_MANAGED_POLICY_SCHEMA_VERSION;
   config: HermesManagedConfig;
   env_lines: string[];
-  dashboard: {
-    routing_keys: [...typeof DASHBOARD_ROUTING_KEYS];
-    env_keys: [...typeof DASHBOARD_ENV_KEYS];
+  managed_paths: string[];
+  shadow_migration: {
+    routing_keys: [...typeof SHADOW_MIGRATION_ROUTING_KEYS];
+    env_keys: [...typeof SHADOW_MIGRATION_ENV_KEYS];
   };
-  managed_paths: [...typeof MANAGED_POLICY_PATHS];
 };
 
 export function buildHermesManagedPolicy(
   settings: HermesBuildSettings,
   env: NodeJS.ProcessEnv = process.env,
-): HermesManagedPolicyV1 {
+): HermesManagedPolicyV3 {
   const platforms: Record<string, unknown> = {
     api_server: {
       enabled: true,
@@ -186,14 +189,7 @@ export function buildHermesManagedPolicy(
   }
 
   const config: HermesManagedConfigBase = {
-    // Hermes 0.21.3's current schema version. Stamping it here matters: the
-    // managed config hash covers config.yaml byte-for-byte, so a stale stamp
-    // would let startup migration rewrite the file and trip the drift guard.
-    // Migrations v34–v43 are conditional scrubs that are no-ops on this
-    // generated shape. v44 would rewrite the explicit curator retention below
-    // (30/90 days) to the new upstream defaults (14/30); the current stamp keeps
-    // NemoClaw's managed retention authoritative.
-    _config_version: 44,
+    _config_version: 33,
     approvals: {
       // Hermes 0.19 defaults an omitted mode to smart authorization.
       // Automated command authorization needs a separate product decision.
@@ -209,9 +205,8 @@ export function buildHermesManagedPolicy(
       temp_store: 2,
     },
     session_reset: {
-      // Hermes 0.21.3 ignores these values: gateway sessions reset only on
-      // /new, /reset or an explicit suspension, never by time. They stay in
-      // the generated config only to keep its managed layout unchanged.
+      // Preserve the prior daily and idle expiry instead of inheriting an
+      // upstream no-reset default.
       mode: "both",
       at_hour: 4,
       idle_minutes: 1440,
@@ -288,13 +283,14 @@ export function buildHermesManagedPolicy(
     platforms,
   };
 
-  applyHermesManagedRoute(config, {
-    model: settings.model,
-    baseUrl: settings.baseUrl,
-    upstreamProvider: settings.upstreamProvider,
-    inferenceApi: settings.inferenceApi,
-    contextWindow: settings.contextWindow,
-  });
+  if (settings.model !== null)
+    applyHermesManagedRoute(config, {
+      model: settings.model,
+      baseUrl: settings.baseUrl,
+      upstreamProvider: settings.upstreamProvider,
+      inferenceApi: settings.inferenceApi,
+      contextWindow: settings.contextWindow,
+    });
 
   const managedToolGatewayPresets = effectiveManagedToolGatewayPresets(settings);
   if (managedToolGatewayPresets.length > 0) {
@@ -308,16 +304,26 @@ export function buildHermesManagedPolicy(
 
   // An explicit Tavily selection replaces managed Firecrawl settings.
   if (settings.webSearchProvider === "tavily") config.web = { backend: "tavily" };
+  // Without any web backend, Hermes falls back to anonymous public search
+  // backends that sandbox egress blocks. Disable that fallback so web_search is
+  // not offered. A managed gateway backend keeps the Hermes default: its tool
+  // availability check still depends on the fallback. The managed path carries
+  // the value to config-less named profiles through the profile-default patch.
+  const keylessDisabled = settings.webSearchProvider === null && config.web === undefined;
+  if (keylessDisabled) config.web = { keyless_fallback: false };
 
   return {
     schema_version: HERMES_MANAGED_POLICY_SCHEMA_VERSION,
     config,
     env_lines: buildHermesEnvLines(settings, env),
-    dashboard: {
-      routing_keys: [...DASHBOARD_ROUTING_KEYS],
-      env_keys: [...DASHBOARD_ENV_KEYS],
+    managed_paths: [
+      ...MANAGED_POLICY_PATHS,
+      ...(keylessDisabled ? [WEB_KEYLESS_FALLBACK_PATH] : []),
+    ],
+    shadow_migration: {
+      routing_keys: [...SHADOW_MIGRATION_ROUTING_KEYS],
+      env_keys: [...SHADOW_MIGRATION_ENV_KEYS],
     },
-    managed_paths: [...MANAGED_POLICY_PATHS],
   };
 }
 

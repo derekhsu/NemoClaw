@@ -19,6 +19,8 @@ on:
       - .github/workflows/openclaw-standard-image-verify.yaml
       - scripts/patch-bundled-npm-*.mts
       - scripts/lib/patch-bundled-npm-*.mts
+      - scripts/lib/managed-tar8.mts
+      - scripts/lib/openclaw-tar8-*.mts
       - scripts/upgrade-bundled-npm.mts
       - scripts/security/**
       - scripts/check-brew-nested-landlock.sh
@@ -30,6 +32,7 @@ on:
       - agents/openclaw/openclaw-runtime/package-lock.json
       - agents/openclaw/mcporter-runtime/package.json
       - agents/openclaw/mcporter-runtime/package-lock.json
+      - agents/openclaw/managed-image-messaging-runtime/**
       - nemoclaw/package-lock.json
   workflow_dispatch:
 

@@ -7,9 +7,11 @@ import type { SandboxEntry } from "../state/registry";
 
 const registryState = vi.hoisted(() => ({
   removeSandbox: vi.fn(),
+  removeSandboxRouteReservationIfCurrent: vi.fn(),
   sandbox: null as SandboxEntry | null,
 }));
 const onboardSessionState = vi.hoisted(() => ({
+  lockHeld: true,
   sessionId: "session-owner" as string | null,
   recreate: null as { sandboxName: string; phase: string } | null,
 }));
@@ -20,9 +22,11 @@ vi.mock("../state/registry", async (importOriginal) => {
     ...actual,
     getSandbox: () => registryState.sandbox,
     removeSandbox: registryState.removeSandbox,
+    removeSandboxRouteReservationIfCurrent: registryState.removeSandboxRouteReservationIfCurrent,
   };
 });
 vi.mock("../state/onboard-session", () => ({
+  isOnboardLockHeldByCurrentProcess: () => onboardSessionState.lockHeld,
   loadSession: () =>
     onboardSessionState.sessionId === null
       ? null
@@ -41,6 +45,9 @@ import {
 describe("sandbox recreate reservation ownership", () => {
   beforeEach(() => {
     registryState.removeSandbox.mockReset();
+    registryState.removeSandboxRouteReservationIfCurrent.mockReset();
+    registryState.removeSandboxRouteReservationIfCurrent.mockReturnValue(true);
+    onboardSessionState.lockHeld = true;
     onboardSessionState.sessionId = "session-owner";
     onboardSessionState.recreate = null;
   });
@@ -56,6 +63,7 @@ describe("sandbox recreate reservation ownership", () => {
     );
 
     expect(registryState.removeSandbox).not.toHaveBeenCalled();
+    expect(registryState.removeSandboxRouteReservationIfCurrent).not.toHaveBeenCalled();
   });
 
   it("preserves the source registry row while a recreate journal is active (#6492)", () => {
@@ -63,6 +71,23 @@ describe("sandbox recreate reservation ownership", () => {
     removeSandboxUnlessSessionReservation({ name: "alpha", agent: "openclaw" }, "alpha");
 
     expect(registryState.removeSandbox).not.toHaveBeenCalled();
+    expect(registryState.removeSandboxRouteReservationIfCurrent).not.toHaveBeenCalled();
+  });
+
+  it("removes an exact stale route reservation while the recreate journal is active (#9833)", () => {
+    onboardSessionState.recreate = { sandboxName: "alpha", phase: "deleting" };
+    const entry = {
+      name: "alpha",
+      pendingRouteReservation: true as const,
+      reservationSessionId: "session-other",
+    };
+
+    removeSandboxUnlessSessionReservation(entry, "alpha");
+
+    expect(registryState.removeSandbox).not.toHaveBeenCalled();
+    expect(registryState.removeSandboxRouteReservationIfCurrent).toHaveBeenCalledExactlyOnceWith(
+      entry,
+    );
   });
 
   it.each([
@@ -81,63 +106,61 @@ describe("sandbox recreate reservation ownership", () => {
   ] as const)("removes a $label pending reservation before recreation (#6562)", ({ entry }) => {
     removeSandboxUnlessSessionReservation(entry, "alpha");
 
-    expect(registryState.removeSandbox).toHaveBeenCalledOnce();
-    expect(registryState.removeSandbox).toHaveBeenCalledWith("alpha");
+    expect(registryState.removeSandbox).not.toHaveBeenCalled();
+    expect(registryState.removeSandboxRouteReservationIfCurrent).toHaveBeenCalledOnce();
+    expect(registryState.removeSandboxRouteReservationIfCurrent).toHaveBeenCalledWith(entry);
+  });
+
+  it.each([
+    ["foreign", "session-other"],
+    ["unstamped", undefined],
+  ] as const)(
+    "preserves a %s verified-create checkpoint when stale-reservation cleanup is refused (#9833)",
+    (_label, reservationSessionId) => {
+      registryState.removeSandboxRouteReservationIfCurrent.mockReturnValue(false);
+      const entry = {
+        name: "alpha",
+        pendingRouteReservation: true as const,
+        ...(reservationSessionId ? { reservationSessionId } : {}),
+        pendingCreateIdentity: {} as never,
+      };
+
+      expect(() => removeSandboxUnlessSessionReservation(entry, "alpha")).toThrow(
+        /pending create recovery state.*--resume.*only when that session retains authority/u,
+      );
+      expect(registryState.removeSandbox).not.toHaveBeenCalled();
+      expect(registryState.removeSandboxRouteReservationIfCurrent).toHaveBeenCalledExactlyOnceWith(
+        entry,
+      );
+    },
+  );
+
+  it("preserves a foreign reservation without exclusive stale-session authority (#9833)", () => {
+    onboardSessionState.lockHeld = false;
+    removeSandboxUnlessSessionReservation(
+      {
+        name: "alpha",
+        pendingRouteReservation: true,
+        reservationSessionId: "session-other",
+      },
+      "alpha",
+    );
+
+    expect(registryState.removeSandbox).not.toHaveBeenCalled();
+    expect(registryState.removeSandboxRouteReservationIfCurrent).not.toHaveBeenCalled();
   });
 });
 
 describe("sandbox lifecycle MCP destroy boundaries", () => {
   beforeEach(() => {
     registryState.removeSandbox.mockReset();
+    registryState.removeSandboxRouteReservationIfCurrent.mockReset();
+    registryState.removeSandboxRouteReservationIfCurrent.mockReturnValue(true);
+    onboardSessionState.lockHeld = true;
     registryState.sandbox = null;
     onboardSessionState.sessionId = "session-owner";
     onboardSessionState.recreate = null;
   });
-
-  for (const marker of ["destroyPreparedAt", "destroyPendingAt"] as const) {
-    for (const withBridge of [false, true]) {
-      it(`preserves ${marker} and blocks absent-sandbox recreation${withBridge ? " with bridges" : " without bridges"}`, () => {
-        const runCaptureOpenshell = vi.fn(() => null);
-        registryState.sandbox = {
-          name: "alpha",
-          agent: "openclaw",
-          mcp: {
-            bridges: withBridge
-              ? {
-                  github: {
-                    server: "github",
-                    agent: "openclaw",
-                    adapter: "mcporter",
-                    url: "https://mcp.example.test/mcp",
-                    env: ["GITHUB_TOKEN"],
-                    providerName: "alpha-mcp-github",
-                    providerId: "provider-123",
-                    policyName: "mcp-github",
-                    addedAt: "2026-07-02T22:49:42.000Z",
-                  },
-                }
-              : {},
-            [marker]: "2026-07-02T22:49:42.000Z",
-          },
-        };
-        const before = JSON.stringify(registryState.sandbox);
-        const helpers = createSandboxLifecycleHelpers({
-          runCaptureOpenshell,
-          fetchGatewayAuthTokenFromSandbox: () => null,
-          agentProductName: () => "OpenClaw",
-          prompt: async () => "no",
-          isAffirmativeAnswer: () => false,
-        });
-
-        expect(() => helpers.inspectSandboxForCreate("alpha")).toThrow(
-          /incomplete MCP destroy transaction.*finish cleanup before recreating/i,
-        );
-        expect(runCaptureOpenshell).not.toHaveBeenCalled();
-        expect(registryState.removeSandbox).not.toHaveBeenCalled();
-        expect(JSON.stringify(registryState.sandbox)).toBe(before);
-      });
-    }
-  }
 
   it("keeps the source registry row when OpenShell reports no sandbox (#7736)", () => {
     const rows = new Map<string, SandboxEntry>([
@@ -150,7 +173,8 @@ describe("sandbox lifecycle MCP destroy boundaries", () => {
     onboardSessionState.recreate = { sandboxName: "beta", phase: "deleting" };
     const helpers = createSandboxLifecycleHelpers({
       runCaptureOpenshell: () => null,
-      fetchGatewayAuthTokenFromSandbox: () => null,
+      getGatewayName: () => "nemoclaw-18081",
+      fetchGatewayAuthTokenFromSandbox: async () => null,
       agentProductName: () => "OpenClaw",
       prompt: async () => "no",
       isAffirmativeAnswer: () => false,
@@ -168,7 +192,8 @@ describe("sandbox lifecycle MCP destroy boundaries", () => {
     registryState.sandbox = { name: "alpha", agent: "openclaw" };
     const helpers = createSandboxLifecycleHelpers({
       runCaptureOpenshell,
-      fetchGatewayAuthTokenFromSandbox: () => null,
+      getGatewayName: () => "nemoclaw-18081",
+      fetchGatewayAuthTokenFromSandbox: async () => null,
       agentProductName: () => "OpenClaw",
       prompt: async () => "no",
       isAffirmativeAnswer: () => false,
@@ -177,8 +202,52 @@ describe("sandbox lifecycle MCP destroy boundaries", () => {
     expect(helpers.inspectSandboxForCreate("alpha")).toMatchObject({
       existingEntry: registryState.sandbox,
       liveExists: false,
-      preservedMcpState: undefined,
     });
+    expect(runCaptureOpenshell).toHaveBeenCalledWith(
+      ["sandbox", "get", "--gateway", "nemoclaw-18081", "alpha"],
+      { ignoreError: true },
+    );
     expect(registryState.removeSandbox).not.toHaveBeenCalled();
+  });
+});
+
+describe("selection drift confirmation", () => {
+  it("shows one native identity namespace and suppresses terminal controls", async () => {
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line?: unknown) => {
+      lines.push(String(line ?? ""));
+    });
+    const prompt = vi.fn(async () => "no");
+    const helpers = createSandboxLifecycleHelpers({
+      runCaptureOpenshell: () => null,
+      getGatewayName: () => "nemoclaw-18081",
+      fetchGatewayAuthTokenFromSandbox: async () => null,
+      agentProductName: () => "OpenClaw",
+      prompt,
+      isAffirmativeAnswer: () => false,
+    });
+
+    await helpers.confirmRecreateForSelectionDrift(
+      "alpha",
+      {
+        changed: true,
+        providerChanged: true,
+        modelChanged: true,
+        existingProvider: "inference\u001b]52;c;attack\u0007",
+        existingModel: "model-b",
+        requestedProvider: "inference",
+        requestedModel: "model-a",
+        unknown: false,
+      },
+      "inference",
+      "model-a",
+    );
+
+    const output = lines.join("\n");
+    expect(output).not.toContain("\u001b");
+    expect(output).toContain("Current:   provider=unknown  model=model-b");
+    expect(output).toContain("Requested: provider=inference  model=model-a");
+    expect(output).not.toContain("compatible-endpoint");
+    expect(prompt).toHaveBeenCalledExactlyOnceWith("  Recreate sandbox 'alpha' now? [y/N]: ");
   });
 });

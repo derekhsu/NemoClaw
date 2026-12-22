@@ -1,24 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Manifest-driven sandbox state backup and restore.
-//
-// Handles the sandbox→host direction for rebuild. Uses agent manifest
-// state_dirs and configPaths to know what to back up, so it works for any
-// agent type.
-//
-// Credentials are stripped from backups using shared credential-filter.ts.
+// Whole native home/workspace handoff for rebuild and recreation.
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
   constants,
   existsSync,
   fstatSync,
   lstatSync,
-  mkdirSync,
   mkdtempSync,
+  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -26,72 +19,210 @@ import {
   readSync,
   renameSync,
   rmSync,
+  statfsSync,
   statSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { spawnSync } from "child_process";
+import { parse as parseYaml } from "yaml";
 
 import {
   captureSandboxSshConfigCommand,
+  isOpenShellSandboxPolicyCredentialFree,
   resolveOpenshellSandboxSshHost,
 } from "../adapters/openshell/client.js";
+import { buildSelectedOpenShellSubprocessEnv } from "../adapters/openshell/command-argv.js";
 import { resolveOpenshell } from "../adapters/openshell/resolve.js";
+import type { OpenShellRuntimeSelection } from "../adapters/openshell/runtime-selection.js";
 import { OPENSHELL_PROBE_TIMEOUT_MS } from "../adapters/openshell/timeouts.js";
-import type { AgentStateFile } from "../agent/defs.js";
+import type { AgentMcpAdapter } from "../agent/defs.js";
 import { loadAgent } from "../agent/defs.js";
-import { isObjectRecord, type UnknownRecord } from "../core/json-types.js";
+import { isObjectRecord } from "../core/json-types.js";
 import { GATEWAY_PORT } from "../core/ports.js";
-import {
-  BACKUP_FAILURE_ABSENT_AFTER_EXTRACTION,
-  classifyFailedDirsFromTarStderr,
-} from "../domain/backup-failure.js";
+import { NVIDIA_INFERENCE_PLACEHOLDER } from "../inference-credential.js";
+import { NVIDIA_HOSTED_NATIVE_ENDPOINT } from "../inference/native-nvidia/contract.js";
 import { shellQuote } from "../runner.js";
-import { createTempSshConfig } from "../sandbox/temp-ssh-config.js";
-import { sanitizeOpenClawSqliteMachineAuthority } from "../security/openclaw-sqlite-sanitizer.js";
-import { sanitizeSnapshotDirectory } from "../security/snapshot-sanitizer.js";
 import {
-  buildRestoreCleanupCommand,
-  buildRestoreTarArgs,
-  isAllowedStateSymlink,
-} from "./openclaw-managed-extensions.js";
+  createTempSshConfig,
+  runWithTempSshConfigCleanup,
+  runWithTempSshConfigCleanupAsync,
+  type TempSshConfigRunResult,
+} from "../sandbox/temp-ssh-config.js";
 import {
-  discoverFreshOpenClawImagePluginInstalls,
-  hasCompleteOpenClawImagePluginProvenance,
-  type OpenClawImagePluginInstall,
-  parseOpenClawImagePluginInstalls,
-  planOpenClawPluginRestore,
-} from "./openclaw-plugin-restore.js";
-import {
-  extractPreservedEnvAssignments,
-  HERMES_PRESERVED_ENV_INVENTORY,
-  type PreservedEnvFile,
-  type PreservedEnvInventory,
-  validatePreservedEnvFiles,
-} from "./preserved-env/index.js";
+  isConfigValue,
+  isCredentialField,
+  isDependencyLockfile,
+  isSensitiveFile,
+  npmConfigContainsCredentialDirective,
+  sanitizeEnvFileContent,
+  stripCredentials,
+  credentialFindingRule,
+  type CredentialFindingRule,
+  textContainsHighConfidenceCredential,
+  valueLooksLikeSecret,
+} from "../security/credential-filter.js";
+import { inspectMcpDeniedToolSelectors } from "../security/mcp-denied-tool-selector.js";
 import {
   cloneSandboxRuntimeSnapshot,
   type SandboxRuntimeSnapshot,
 } from "./registry/runtime-snapshot.js";
-import type { SandboxEntry, SandboxWorkloadReceipt } from "./registry/types.js";
+import type {
+  SandboxHostLocalInferenceProvenance,
+  SandboxWorkloadReceipt,
+} from "./registry/types.js";
 import { cloneSandboxWorkloadReceipt } from "./registry/workload.js";
-import type { CustomPolicyEntry } from "./registry.js";
 import * as registry from "./registry.js";
 import { isSshTransportFailure } from "./ssh-transport.js";
-import { restoreStateFile } from "./state-file-restore.js";
+import {
+  DCODE_QUICKJS_DIAGNOSTIC,
+  formatDcodeScanDiagnostic,
+  inspectExtractedDcodeSessionsDatabase,
+  inspectExtractedOpenClawDatabase,
+  normalizeDcodeSessionDiagnostic,
+} from "./snapshot/sqlite-credential-scan.js";
+import type { NativeScanDiagnostic } from "./snapshot/native-scan-diagnostic.js";
+import { withoutOpenClawSqliteMachineAuthority } from "./snapshot/openclaw-sqlite-sanitizer.js";
 import { nemoclawStateRoot } from "./state-root.js";
-import { runTarListing, type TarArchiveSource } from "./tar-listing.js";
+import {
+  decodePaxRecords,
+  readArchiveRange,
+  runTarListing,
+  TAR_BLOCK_BYTES,
+  type TarArchiveSource,
+  tarHeaderSize,
+  tarHeaderString,
+  type TarListingNameFormat,
+  type TarListingSource,
+} from "./tar-listing.js";
 
 const HOME_DIR = path.resolve(process.env.HOME || os.homedir());
 const REBUILD_BACKUPS_DIR = path.join(nemoclawStateRoot(HOME_DIR, GATEWAY_PORT), "rebuild-backups");
 
-const MANIFEST_VERSION = 1;
-export const OPENCLAW_IMAGE_PLUGIN_PROVENANCE_RESTORE_ERROR =
-  "custom-image OpenClaw plugin provenance is missing or invalid";
-export const MANAGED_SNAPSHOT_RESTORE_AUTHORITY_ERROR =
-  "managed snapshot restore requires exact content and runtime authority";
+const MANIFEST_VERSION = 2;
+const NATIVE_STATE_ARCHIVE = "native-home.tar";
+export const NATIVE_STATE_CAPTURE_TIMEOUT_MS = 10 * 60 * 1000;
+const NATIVE_STATE_CAPTURE_RESERVE_BYTES = 64 * 1024 * 1024;
+const NATIVE_STATE_CAPTURE_MAX_BYTES = Number.MAX_SAFE_INTEGER - 1;
+const NATIVE_STATE_CREDENTIAL_SCAN_MAX_BYTES = 16 * 1024 * 1024;
+// These paths are NemoClaw control-plane state, not native agent state. The
+// target image regenerates config.json and its root-owned blueprint cache. The
+// OpenClaw doctor marker and warm-up sessions are transient lifecycle state.
+// Native doctor/update captures are private rollback snapshots, explicitly
+// excluded by OpenClaw from backups and support exports. They may contain
+// pre-sanitization credentials; preserve the active state through its normal
+// sanitization path instead of exporting these generation-local snapshots.
+// OpenClaw retired plugin-runtime-deps before 2026.5.2 and excludes that
+// obsolete bundled-plugin dependency cache from its own backups.
+// Hermes' PID and lock files identify processes in one sandbox generation;
+// restoring them over the replacement gateway makes a healthy process appear
+// stale to authenticated lifecycle commands. Hermes' top-level .cache
+// directory holds disposable tool caches (such as uv downloads created during
+// live lazy-dependency checks) that are replacement-owned.
+const NATIVE_STATE_CAPTURE_TAR_EXCLUDES = [
+  "--exclude='./.nemoclaw/config.json'",
+  "--exclude='./.nemoclaw/blueprints'",
+  "--exclude='./.openclaw/.nemoclaw-post-upgrade-doctor'",
+  "--exclude='./.openclaw.update-captures'",
+  "--exclude='./.openclaw-data.update-captures'",
+  "--exclude='./.openclaw/agents/main/sessions/nemoclaw-onboard-warmup-*'",
+  "--exclude='./.openclaw/state/openclaw.sqlite'",
+  "--exclude='./.openclaw/state/openclaw.sqlite-journal'",
+  "--exclude='./.openclaw/state/openclaw.sqlite-shm'",
+  "--exclude='./.openclaw/state/openclaw.sqlite-wal'",
+  "--exclude='./.openclaw-data/state/openclaw.sqlite'",
+  "--exclude='./.openclaw-data/state/openclaw.sqlite-journal'",
+  "--exclude='./.openclaw-data/state/openclaw.sqlite-shm'",
+  "--exclude='./.openclaw-data/state/openclaw.sqlite-wal'",
+  "--exclude='./.hermes/gateway.pid'",
+  "--exclude='./.hermes/runtime/gateway.pid'",
+  "--exclude='./.hermes/runtime/gateway.lock'",
+].join(" ");
+const OPENCLAW_PLUGIN_RUNTIME_DEPS_TAR_EXCLUDES = [
+  "--exclude='./.openclaw/plugin-runtime-deps'",
+  "--exclude='./.openclaw-data/plugin-runtime-deps'",
+].join(" ");
+const HERMES_CACHE_TAR_EXCLUDES = ["--exclude='./.cache'"].join(" ");
+const AGENT_SPECIFIC_CAPTURE_TAR_EXCLUDES: Record<string, string> = {
+  openclaw: OPENCLAW_PLUGIN_RUNTIME_DEPS_TAR_EXCLUDES,
+  hermes: HERMES_CACHE_TAR_EXCLUDES,
+};
+function nativeStateCaptureTarExcludes(agentName: string): string {
+  const extra = AGENT_SPECIFIC_CAPTURE_TAR_EXCLUDES[agentName];
+  return extra
+    ? `${NATIVE_STATE_CAPTURE_TAR_EXCLUDES} ${extra}`
+    : NATIVE_STATE_CAPTURE_TAR_EXCLUDES;
+}
+const PRUNE_STAGED_CACHE_SHELL_FN = [
+  "prune_staged_cache() {",
+  '  local parent="$1" cache="$1/$2" keep_parent_write="${3:-0}" restored_parent_write=0 status=0',
+  '  [ -d "$parent" ] && [ ! -L "$parent" ] || return 0',
+  '  { [ -e "$cache" ] || [ -L "$cache" ]; } || return 0',
+  '  if [ ! -w "$parent" ]; then chmod -- u+w "$parent" || return 1; restored_parent_write=1; fi',
+  '  if [ -d "$cache" ] && [ ! -L "$cache" ]; then find -P "$cache" -type d -exec chmod -- u+rwx {} \\; || status=1; fi',
+  '  if [ "$status" -eq 0 ]; then rm -rf -- "$cache" || status=1; fi',
+  '  if [ "$restored_parent_write" = 1 ] && [ "$keep_parent_write" != 1 ]; then chmod -- u-w "$parent" || status=1; fi',
+  '  return "$status"',
+  "}",
+].join("\n");
+const OPENCLAW_SQLITE_COPY_SCRIPT = String.raw`
+const fs = require("node:fs");
+const path = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
+const root = process.argv[1];
+const relative = process.argv[2];
+const output = process.argv[3];
+const parts = relative.split("/");
+let cursor = root;
+for (let index = 0; index < parts.length; index += 1) {
+  cursor = path.join(cursor, parts[index]);
+  let stat;
+  try {
+    stat = fs.lstatSync(cursor);
+  } catch (error) {
+    if (error && error.code === "ENOENT") process.exit(0);
+    throw error;
+  }
+  const final = index === parts.length - 1;
+  if (stat.isSymbolicLink() || (final ? !stat.isFile() : !stat.isDirectory())) {
+    throw new Error("unsafe OpenClaw database path");
+  }
+}
+const sourceStat = fs.lstatSync(cursor);
+for (const suffix of ["-journal", "-shm", "-wal"]) {
+  try {
+    const companion = fs.lstatSync(cursor + suffix);
+    if (companion.isSymbolicLink() || !companion.isFile()) {
+      throw new Error("unsafe OpenClaw database companion");
+    }
+  } catch (error) {
+    if (!error || error.code !== "ENOENT") throw error;
+  }
+}
+const database = new DatabaseSync(cursor, {
+  allowExtension: false,
+  readOnly: true,
+  timeout: 2_000,
+});
+try {
+  database.prepare("VACUUM INTO ?").run(output);
+} finally {
+  database.close();
+}
+fs.chmodSync(output, sourceStat.mode & 0o777);
+fs.utimesSync(output, sourceStat.atime, sourceStat.mtime);
+`;
+const OPENCLAW_SQLITE_CAPTURE_TARGETS = [
+  { archivePath: ".openclaw/state/openclaw.sqlite", stageName: "modern" },
+  { archivePath: ".openclaw-data/state/openclaw.sqlite", stageName: "legacy" },
+] as const;
+export const MANAGED_REBUILD_RESTORE_AUTHORITY_ERROR =
+  "managed rebuild restore requires exact content and runtime authority";
+export const HOST_LOCAL_INFERENCE_REBUILD_RESTORE_AUTHORITY_ERROR =
+  "host-local inference rebuild restore requires exact content and runtime authority";
 
 function parseJson<T>(text: string): T {
   return JSON.parse(text);
@@ -106,34 +237,33 @@ export interface RebuildManifest {
   agentType: string;
   agentVersion: string | null;
   expectedVersion: string | null;
-  /** Fresh-image plugin baseline captured before user state was restored. */
-  openclawImagePluginInstalls?: OpenClawImagePluginInstall[];
-  /** The plugin baseline is authoritative and must be reconciled during recreation. */
-  reconcileOpenClawImagePluginProvenance?: boolean;
-  stateDirs: string[];
-  /** Directories verified as safe to restore. Absent on older manifests. */
-  backedUpDirs?: string[];
-  /** Declared directories that could not be backed up. Absent on older manifests. */
-  failedBackupDirs?: string[];
-  stateFiles?: StateFileSpec[];
-  /** Single config/state directory */
-  dir: string;
-  /** @deprecated Old field name for `dir` — retained for backward compat with pre-consolidation backups. */
-  writableDir?: string;
+  /**
+   * Opaque copy of the OpenShell-owned native home/workspace. Version 2
+   * manifests always use this instead of a per-agent state inventory.
+   */
+  nativeState?: {
+    root: string;
+    archive: typeof NATIVE_STATE_ARCHIVE;
+    sha256: string;
+  };
   backupPath: string;
   blueprintDigest: string | null;
-  policyPresets?: string[];
-  /**
-   * Custom policy presets applied via `--from-file`/`--from-dir`, captured with
-   * full content so they can be re-applied on restore without the source file.
-   * Like `policyPresets`, these live in the gateway policy engine and are
-   * otherwise lost on destroy/recreate. Always present on snapshots created since
-   * this field was added (possibly an empty array, so restore can reconcile a
-   * zero-custom snapshot); absent only on legacy manifests.
-   */
-  customPolicies?: CustomPolicyEntry[];
-  /** Allowlisted non-secret environment assignments captured for image recreation. */
-  preservedEnv?: PreservedEnvFile[];
+  /** False while strict recovery metadata is still being retained. */
+  backupComplete?: boolean;
+  /** Bounded live-policy handoff retained only while a rebuild transaction is recoverable. */
+  rebuildPolicyHandoff?: {
+    file: string;
+    sha256: string;
+    /** Cleanup-only identity; retired handoffs cannot be consumed for recovery. */
+    retired?: boolean;
+  };
+  /** Source-derived MCP state, including an explicit empty observation, retained during recovery. */
+  rebuildMcpHandoff?: {
+    entries: RebuildMcpHandoffEntry[];
+    runtimeSelection: OpenShellRuntimeSelection;
+    /** Cleanup-only identity; retired handoffs cannot be consumed for recovery. */
+    retired?: boolean;
+  };
   /**
    * Provider-neutral runtime and acceleration state captured before the
    * filesystem copy. Required when `workload` is a managed-image receipt.
@@ -144,46 +274,66 @@ export interface RebuildManifest {
    * snapshot. Older and explicit Dockerfile snapshots omit this field.
    */
   workload?: SandboxWorkloadReceipt;
-  instances?: InstanceBackup[];
-  // Optional user-provided label for `snapshot restore <name>`.
-  name?: string;
+  /** Exact provider-neutral authority for out-of-sandbox inference. */
+  hostLocalInferenceReceipt?: string;
+  /** Explicit hidden-lifecycle provenance paired with the exact receipt. */
+  hostLocalInferenceProvenance?: SandboxHostLocalInferenceProvenance;
 }
 
-// Manifest enriched with a virtual version number computed at list time.
-// Versions are position-based (v1 = oldest by timestamp) and NOT persisted,
-// so they can shift if snapshots are deleted.
-export type SnapshotEntry = RebuildManifest & { snapshotVersion: number };
+export interface RebuildMcpHandoffEntry {
+  server: string;
+  agent: string;
+  adapter?: AgentMcpAdapter;
+  url: string;
+  env: string[];
+  denyTools?: string[];
+  trustedPrivateHost?: string;
+  allowedIps?: string[];
+  providerName?: string;
+  providerId?: string;
+  policyName: string;
+  source?: "native" | "legacy" | "legacy-registry" | "policy";
+}
+
+export type SnapshotEntry = RebuildManifest;
 
 export interface BackupOptions {
-  name?: string | null;
   runtimeSnapshot?: SandboxRuntimeSnapshot;
   workload?: SandboxWorkloadReceipt;
+  hostLocalInferenceReceipt?: string;
+  hostLocalInferenceProvenance?: SandboxHostLocalInferenceProvenance;
   /**
    * Internal publication fence for provider-backed backups. The callback
    * runs after data capture and sanitization but before the manifest becomes
    * visible to restore and rebuild flows.
    */
   validateBeforePublish?: () => void;
-}
-
-export interface InstanceBackup {
-  instanceId: string;
-  agentType: string;
-  dataDir: string;
-  stateDirs: string[];
-  backedUpDirs: string[];
-}
-
-export type StateFileStrategy = "copy" | "sqlite_backup";
-
-export interface StateFileSpec {
-  path: string;
-  strategy: StateFileStrategy;
-  sanitize?: "machine-authority";
+  /** Absolute wall-clock deadline shared with lifecycle cleanup. */
+  deadlineMs?: number;
+  /** Retain an incomplete private backup for bounded caller cleanup. */
+  deferSanitizationDeadlineCleanup?: boolean;
+  /** Publish the manifest as incomplete until strict recovery metadata is retained. */
+  deferCompletionPublication?: boolean;
+  /**
+   * Internal deterministic capture bound used by tests. Production capture
+   * derives its bound from free space in the private backup filesystem.
+   */
+  nativeStateCaptureMaxBytes?: number;
+  /**
+   * Internal provider-owned complete native-state source for a stopped
+   * sandbox. The directory is already a private validated extraction.
+   */
+  nativeStateSource?: {
+    root: string;
+    directory: string;
+    assertCurrent(): void;
+  };
 }
 
 export interface BackupResult {
   success: boolean;
+  /** Directory and non-directory member counts; symbolic links count as files. */
+  nativeArchiveCounts?: { directories: number; files: number };
   // Only set once the backup has been written to disk — absent on
   // precondition failures like an invalid --name.
   manifest?: RebuildManifest;
@@ -204,6 +354,12 @@ export interface BackupResult {
   // sandbox (see isSshTransportFailure), as opposed to an audit rejection or
   // a partial tar read error.
   unreachable?: boolean;
+  // Set when a live SSH native-state capture fails because the sandbox's
+  // same-UID process set kept changing while it was quiesced (the capture
+  // script exits 21). A freshly started sandbox is still booting when its SSH
+  // transport first answers, so retrying after the boot settles can succeed
+  // (#12867). Absent on stopped-state sources and on audit rejections.
+  nativeChurn?: boolean;
 }
 
 export interface RestoreResult {
@@ -230,25 +386,24 @@ export interface SnapshotRestoreOptions {
    */
   readonly authority?: SnapshotRestoreAuthority;
   /** Internal provider fence invoked at the same last-safe mutation edge. */
-  readonly validateBeforeMutation?: () => void;
+  readonly validateBeforeMutation?: () => void | Promise<void>;
 }
 
 export interface RecreatedSandboxRestoreOptions extends SnapshotRestoreOptions {
   /** Agent in the newly created target image, not the backup manifest agent. */
   targetAgentType: string;
-  /** Explicit capability for custom images whose config must be restored wholesale. */
-  allowCustomImageWholeStateFileRestore?: true;
-  /** Pre-captured baseline avoids a second remote read during onboarding finalization. */
-  freshOpenClawImagePluginInstalls?: readonly OpenClawImagePluginInstall[];
+  /** Exact OpenShell target frozen by the enclosing rebuild transaction. */
+  runtimeSelection?: OpenShellRuntimeSelection;
+  /** Keep the replacement's generated Deep Agents config for a recorded selection change. */
+  keepReplacementDeepAgentsConfig?: true;
 }
 
 interface InternalRestoreOptions {
   targetAgentType: string;
-  allowCustomImageWholeStateFileRestore?: true;
-  discoverFreshOpenClawImagePluginInstalls?: true;
-  freshOpenClawImagePluginInstalls?: readonly OpenClawImagePluginInstall[];
+  runtimeSelection?: OpenShellRuntimeSelection;
+  keepReplacementDeepAgentsConfig?: true;
   authority?: SnapshotRestoreAuthority;
-  validateBeforeMutation?: () => void;
+  validateBeforeMutation?: () => void | Promise<void>;
 }
 
 export interface TarValidationResult {
@@ -257,83 +412,158 @@ export interface TarValidationResult {
   violations: string[];
 }
 
-export interface SafeExtractResult {
-  success: boolean;
-  error?: string;
-}
+const REBUILD_MCP_ENTRY_KEYS = new Set([
+  "adapter",
+  "agent",
+  "allowedIps",
+  "denyTools",
+  "env",
+  "policyName",
+  "providerId",
+  "providerName",
+  "server",
+  "source",
+  "trustedPrivateHost",
+  "url",
+]);
+const REBUILD_MCP_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
-}
-
-function isStateFileSpec(value: unknown): value is StateFileSpec {
-  return (
-    isObjectRecord(value) &&
-    typeof value.path === "string" &&
-    (value.strategy === "copy" || value.strategy === "sqlite_backup") &&
-    (value.sanitize === undefined || value.sanitize === "machine-authority") &&
-    normalizeStateFileSpec({
-      path: value.path,
-      strategy: value.strategy,
-      sanitize: value.sanitize,
-    }) !== null
-  );
-}
-
-function isInstanceBackup(value: unknown): value is InstanceBackup {
-  if (!isObjectRecord(value) || !isStateDirArray(value.stateDirs)) return false;
-  return (
-    typeof value.instanceId === "string" &&
-    typeof value.agentType === "string" &&
-    typeof value.dataDir === "string" &&
-    isBackedUpDirArray(value.backedUpDirs, value.stateDirs)
-  );
-}
-
-function isCustomPolicyEntryArray(value: unknown): value is CustomPolicyEntry[] {
-  if (!Array.isArray(value)) return false;
-  if (value.length === 0) return true;
+function isRebuildMcpHandoffEntry(value: unknown): value is RebuildMcpHandoffEntry {
+  if (
+    !isObjectRecord(value) ||
+    Object.keys(value).some((key) => !REBUILD_MCP_ENTRY_KEYS.has(key)) ||
+    typeof value.server !== "string" ||
+    !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/u.test(value.server) ||
+    typeof value.agent !== "string" ||
+    !REBUILD_MCP_NAME_PATTERN.test(value.agent) ||
+    (value.adapter !== undefined &&
+      value.adapter !== "openclaw-config" &&
+      value.adapter !== "hermes-config" &&
+      value.adapter !== "deepagents-config") ||
+    typeof value.url !== "string" ||
+    value.url.length > 4096 ||
+    !Array.isArray(value.env) ||
+    value.env.length > 1 ||
+    !value.env.every((name) => typeof name === "string" && /^[A-Z][A-Z0-9_]{0,127}$/u.test(name)) ||
+    (value.denyTools !== undefined &&
+      (() => {
+        const inspection = inspectMcpDeniedToolSelectors(value.denyTools);
+        return !inspection.ok || !inspection.canonical;
+      })()) ||
+    typeof value.policyName !== "string" ||
+    !REBUILD_MCP_NAME_PATTERN.test(value.policyName) ||
+    (value.trustedPrivateHost !== undefined &&
+      (typeof value.trustedPrivateHost !== "string" ||
+        value.trustedPrivateHost.length > 253 ||
+        /[\r\n\0]/u.test(value.trustedPrivateHost))) ||
+    (value.allowedIps !== undefined &&
+      (!Array.isArray(value.allowedIps) ||
+        value.allowedIps.length > 128 ||
+        !value.allowedIps.every(
+          (address) => typeof address === "string" && address.length > 0 && address.length <= 64,
+        ))) ||
+    (value.providerName !== undefined &&
+      (typeof value.providerName !== "string" ||
+        !REBUILD_MCP_NAME_PATTERN.test(value.providerName))) ||
+    (value.providerId !== undefined &&
+      (typeof value.providerId !== "string" ||
+        !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u.test(value.providerId))) ||
+    (value.source !== undefined &&
+      value.source !== "native" &&
+      value.source !== "legacy" &&
+      value.source !== "legacy-registry" &&
+      value.source !== "policy")
+  ) {
+    return false;
+  }
   try {
-    return registry.normalizeCustomPolicyEntries(value) !== undefined;
+    const url = new URL(value.url);
+    return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash;
   } catch {
     return false;
   }
 }
 
-function cloneOpenClawImagePluginInstalls(
-  installs: readonly OpenClawImagePluginInstall[],
-): OpenClawImagePluginInstall[] {
-  return installs.map((install) => ({
-    ...install,
-    ...(install.loadPaths !== undefined ? { loadPaths: [...install.loadPaths] } : {}),
-  }));
+function isRebuildMcpRuntimeSelection(value: unknown): value is OpenShellRuntimeSelection {
+  return (
+    isObjectRecord(value) &&
+    Object.keys(value).every(
+      (key) => key === "gatewayName" || key === "workspace" || key === "localTlsDir",
+    ) &&
+    typeof value.gatewayName === "string" &&
+    REBUILD_MCP_NAME_PATTERN.test(value.gatewayName) &&
+    value.workspace === "default" &&
+    (value.localTlsDir === undefined ||
+      (typeof value.localTlsDir === "string" &&
+        path.isAbsolute(value.localTlsDir) &&
+        !/[\r\n\0]/u.test(value.localTlsDir)))
+  );
 }
 
-export function hasAuthoritativeOpenClawImagePluginProvenance(value: {
-  agentType?: unknown;
-  dir?: unknown;
-  writableDir?: unknown;
-  openclawImagePluginInstalls?: unknown;
-  reconcileOpenClawImagePluginProvenance?: unknown;
-}): boolean {
-  const dir = typeof value.dir === "string" ? value.dir : value.writableDir;
+function isRebuildMcpHandoff(
+  value: unknown,
+): value is NonNullable<RebuildManifest["rebuildMcpHandoff"]> {
   return (
-    value.agentType === "openclaw" &&
-    typeof dir === "string" &&
-    value.reconcileOpenClawImagePluginProvenance === true &&
-    hasCompleteOpenClawImagePluginProvenance(value.openclawImagePluginInstalls, dir)
+    isObjectRecord(value) &&
+    Object.keys(value).every(
+      (key) => key === "entries" || key === "runtimeSelection" || key === "retired",
+    ) &&
+    Array.isArray(value.entries) &&
+    value.entries.length <= 256 &&
+    value.entries.every(isRebuildMcpHandoffEntry) &&
+    new Set(value.entries.map((entry) => entry.server)).size === value.entries.length &&
+    isRebuildMcpRuntimeSelection(value.runtimeSelection) &&
+    (value.retired === undefined || value.retired === true)
   );
 }
 
 function isRebuildManifest(value: unknown): value is RebuildManifest {
-  if (!isObjectRecord(value) || !isStateDirArray(value.stateDirs)) return false;
-  const dir = typeof value.dir === "string" ? value.dir : value.writableDir;
+  if (!isObjectRecord(value)) return false;
+  const allowedKeys = new Set([
+    "agentType",
+    "agentVersion",
+    "backupComplete",
+    "backupPath",
+    "blueprintDigest",
+    "expectedVersion",
+    "hostLocalInferenceProvenance",
+    "hostLocalInferenceReceipt",
+    "nativeState",
+    "rebuildMcpHandoff",
+    "rebuildPolicyHandoff",
+    "runtimeSnapshot",
+    "sandboxName",
+    "timestamp",
+    "version",
+    "workload",
+  ]);
+  if (Object.keys(value).some((key) => !allowedKeys.has(key))) return false;
   const runtimeSnapshot =
     value.runtimeSnapshot === undefined
       ? undefined
       : cloneSandboxRuntimeSnapshot(value.runtimeSnapshot);
   const workload =
     value.workload === undefined ? undefined : cloneSandboxWorkloadReceipt(value.workload as never);
+  const hostLocalInferenceReceipt = registry.cloneSandboxHostLocalInferenceReceipt(
+    value.hostLocalInferenceReceipt as string | null | undefined,
+  );
+  const hostLocalInferenceProvenance = registry.cloneSandboxHostLocalInferenceProvenance(
+    value.hostLocalInferenceProvenance,
+  );
+  const validHostLocalInferenceProvenance = (() => {
+    if (value.hostLocalInferenceProvenance === undefined) return true;
+    if (!hostLocalInferenceProvenance || typeof hostLocalInferenceReceipt !== "string")
+      return false;
+    try {
+      registry.requireSandboxHostLocalInferenceProvenance(
+        hostLocalInferenceProvenance,
+        hostLocalInferenceReceipt,
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  })();
   return (
     typeof value.version === "number" &&
     typeof value.sandboxName === "string" &&
@@ -341,50 +571,48 @@ function isRebuildManifest(value: unknown): value is RebuildManifest {
     typeof value.agentType === "string" &&
     (value.agentVersion === null || typeof value.agentVersion === "string") &&
     (value.expectedVersion === null || typeof value.expectedVersion === "string") &&
-    (value.backedUpDirs === undefined || isBackedUpDirArray(value.backedUpDirs, value.stateDirs)) &&
-    (value.failedBackupDirs === undefined ||
-      isBackedUpDirArray(value.failedBackupDirs, value.stateDirs)) &&
-    typeof dir === "string" &&
-    (value.openclawImagePluginInstalls === undefined ||
-      parseOpenClawImagePluginInstalls(value.openclawImagePluginInstalls, dir).ok) &&
-    (value.reconcileOpenClawImagePluginProvenance === undefined ||
-      typeof value.reconcileOpenClawImagePluginProvenance === "boolean") &&
-    (value.reconcileOpenClawImagePluginProvenance !== true ||
-      hasAuthoritativeOpenClawImagePluginProvenance(value)) &&
+    (value.backupComplete === undefined || typeof value.backupComplete === "boolean") &&
     typeof value.backupPath === "string" &&
-    (value.stateFiles === undefined ||
-      (Array.isArray(value.stateFiles) && value.stateFiles.every(isStateFileSpec))) &&
+    (value.nativeState === undefined ||
+      (isObjectRecord(value.nativeState) &&
+        typeof value.nativeState.root === "string" &&
+        path.posix.isAbsolute(value.nativeState.root) &&
+        value.nativeState.root !== "/" &&
+        value.nativeState.archive === NATIVE_STATE_ARCHIVE &&
+        typeof value.nativeState.sha256 === "string" &&
+        /^[a-f0-9]{64}$/.test(value.nativeState.sha256))) &&
+    (value.version !== MANIFEST_VERSION || value.nativeState !== undefined) &&
     (value.blueprintDigest === undefined ||
       value.blueprintDigest === null ||
       typeof value.blueprintDigest === "string") &&
-    (value.policyPresets === undefined || isStringArray(value.policyPresets)) &&
-    (value.customPolicies === undefined || isCustomPolicyEntryArray(value.customPolicies)) &&
-    (value.preservedEnv === undefined ||
-      (value.agentType === "hermes" &&
-        validatePreservedEnvFiles(value.preservedEnv, HERMES_PRESERVED_ENV_INVENTORY))) &&
+    (value.rebuildPolicyHandoff === undefined ||
+      (isObjectRecord(value.rebuildPolicyHandoff) &&
+        typeof value.rebuildPolicyHandoff.file === "string" &&
+        typeof value.rebuildPolicyHandoff.sha256 === "string" &&
+        /^[a-f0-9]{64}$/.test(value.rebuildPolicyHandoff.sha256) &&
+        (value.rebuildPolicyHandoff.retired === undefined ||
+          value.rebuildPolicyHandoff.retired === true) &&
+        value.rebuildPolicyHandoff.file ===
+          `rebuild-policy-handoff.${value.rebuildPolicyHandoff.sha256}.yaml`)) &&
+    (value.rebuildMcpHandoff === undefined || isRebuildMcpHandoff(value.rebuildMcpHandoff)) &&
     (value.runtimeSnapshot === undefined || runtimeSnapshot !== undefined) &&
     (value.workload === undefined || workload !== undefined) &&
-    (workload?.kind !== "managed-image" || runtimeSnapshot !== undefined) &&
-    (value.instances === undefined ||
-      (Array.isArray(value.instances) &&
-        value.instances.every((entry) => isInstanceBackup(entry)))) &&
-    (value.name === undefined || typeof value.name === "string")
+    (value.hostLocalInferenceReceipt === undefined ||
+      (typeof hostLocalInferenceReceipt === "string" && hostLocalInferenceReceipt.length > 0)) &&
+    validHostLocalInferenceProvenance &&
+    (workload?.kind !== "managed-image" || runtimeSnapshot !== undefined)
   );
 }
 
 // ── Safe tar extraction ──────────────────────────────────────────
 
-/**
- * Normalize a host path for safe comparison.
- */
+/** Normalize a host path for safe comparison. */
 function normalizeHostPath(input: string): string {
   const resolved = path.resolve(input);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-/**
- * Check whether candidatePath is within rootPath after normalization.
- */
+/** Check whether candidatePath is within rootPath after normalization. */
 function isWithinRoot(candidatePath: string, rootPath: string): boolean {
   const candidate = normalizeHostPath(candidatePath);
   const root = normalizeHostPath(rootPath);
@@ -427,17 +655,31 @@ function rejectSymlinksOnPath(targetPath: string): void {
 }
 
 /**
- * List tar entries and validate every path is within targetDir.
- * Rejects absolute paths, path traversal (..), and null bytes.
+ * List tar entries and confirm that every path stays within targetDir.
+ * Reject absolute paths, .. traversal, NUL bytes, and line breaks in member
+ * paths or link targets. Return a violation when header inspection fails or
+ * deadlineMs passes.
  */
 export function validateTarEntries(
-  tarArchive: TarArchiveSource,
+  tarArchive: TarListingSource,
   targetDir: string,
+  deadlineMs?: number,
+  maxOutputBytes?: number,
+  onNameFormat?: (format: TarListingNameFormat) => void,
 ): TarValidationResult {
   const entries: string[] = [];
-  const listingFailure = runTarListing(tarArchive, ["-tf", "-"], "tar listing", (line) => {
-    entries.push(line);
-  });
+  const listingFailure = runTarListing(
+    tarArchive,
+    ["-tf", "-"],
+    "tar listing",
+    (line) => {
+      entries.push(line);
+    },
+    undefined,
+    deadlineMs,
+    maxOutputBytes,
+    onNameFormat,
+  );
   if (listingFailure) {
     return {
       safe: false,
@@ -472,81 +714,129 @@ export function validateTarEntries(
 }
 
 /**
- * Walk a directory and return violations for any symlinks whose
- * resolved targets don't land within any of the allowed roots.
- *
- * `allowedRoots` always includes the extraction directory (the local host
- * path). Callers pass additional roots — notably `/sandbox` — to permit
- * legitimate intra-sandbox symlinks baked into the sandbox base image
- * (e.g. `/sandbox/.openclaw` → `/sandbox/.openclaw-data`). Those look
- * like "escapes" relative to the extraction temp dir on the host, but
- * are intra-sandbox once the backup is restored. See issue #2268.
+ * Reject archive layouts that create a symlink and then extract another
+ * member through that path. Standalone symlinks remain native state, including
+ * absolute links and links whose targets are outside the native root; only a
+ * later archive write through the link is unsafe at the host extraction
+ * boundary.
  */
-function auditExtractedSymlinks(dirPath: string, allowedRoots: string[]): string[] {
+export function rejectSymlinkExtractionTraversal(
+  tarArchive: TarListingSource,
+  entries: readonly string[],
+  counts?: BackupResult["nativeArchiveCounts"],
+  deadlineMs?: number,
+): string[] {
+  const symlinks: Array<{ entry: string; index: number }> = [];
+  let index = 0;
+  const listingFailure = runTarListing(
+    tarArchive,
+    ["-tvf", "-"],
+    "tar symlink listing",
+    (line) => {
+      const entry = entries[index];
+      if (entry === undefined) return;
+      if (counts) {
+        const kind = line.startsWith("d") ? "directories" : "files";
+        counts[kind] += 1;
+      }
+      if (line.startsWith("l")) symlinks.push({ entry, index });
+      index += 1;
+    },
+    undefined,
+    deadlineMs,
+  );
+  if (listingFailure) return [listingFailure];
+  if (index !== entries.length) return ["tar symlink listing did not match archive inventory"];
+
+  const normalizedEntries = entries.map((entry) =>
+    path.posix.normalize(entry.replace(/^\.\//u, "")).replace(/\/$/u, ""),
+  );
   const violations: string[] = [];
-  if (!existsSync(dirPath)) return violations;
-
-  const walk = (current: string): void => {
-    for (const entry of readdirSync(current, { withFileTypes: true })) {
-      const fullPath = path.join(current, entry.name);
-      try {
-        const stat = lstatSync(fullPath);
-        if (stat.isSymbolicLink()) {
-          const linkTarget = readlinkSync(fullPath);
-
-          // Allowed npm symlinks baked into managed or custom images. The
-          // shared matcher checks both source shape and exact target so the
-          // pre-backup and post-extraction audits enforce the same contract.
-          // A recognized path with a tampered target falls through to the
-          // normal containment check.
-          const relFromDir = path.relative(dirPath, fullPath).split(path.sep).join("/");
-          if (isAllowedStateSymlink(relFromDir, linkTarget)) {
-            continue;
-          }
-
-          // Resolve relative to the symlink's containing directory (standard).
-          const resolvedRelative = path.resolve(path.dirname(fullPath), linkTarget);
-
-          // For absolute symlinks that point into the canonical sandbox data
-          // directory (/sandbox/.openclaw-data/** or /sandbox/.hermes-data/**),
-          // also check whether the target falls within the extraction root when
-          // the leading /sandbox/ prefix is mapped onto the archive root. This
-          // mirrors how the symlink resolves once the backup is restored inside
-          // the sandbox container (where /sandbox/.openclaw-data/* exists).
-          //
-          // Only /sandbox/ prefixed targets receive this treatment so that
-          // symlinks pointing to arbitrary absolute paths (e.g. /etc/passwd)
-          // are still rejected. Fixes #2317.
-          const SANDBOX_DATA_PREFIXES = ["/sandbox/.openclaw-data/", "/sandbox/.hermes-data/"];
-          // Normalize the target first to collapse any .. traversal segments
-          // (e.g. /sandbox/.openclaw-data/../../etc/passwd → /etc/passwd).
-          // Only then check the prefix — this prevents a traversal bypass
-          // where a crafted target starts with an allowed prefix but escapes it.
-          const normalizedTarget = path.posix.normalize(linkTarget);
-          const resolvedInArchive =
-            path.isAbsolute(normalizedTarget) &&
-            SANDBOX_DATA_PREFIXES.some((p) => normalizedTarget.startsWith(p))
-              ? path.resolve(dirPath, normalizedTarget.replace(/^\//, ""))
-              : null;
-
-          const inAnyAllowedRoot =
-            allowedRoots.some((root) => isWithinRoot(resolvedRelative, root)) ||
-            (resolvedInArchive !== null && isWithinRoot(resolvedInArchive, dirPath));
-
-          if (!inAnyAllowedRoot) {
-            violations.push(
-              `symlink escape: ${fullPath} -> ${linkTarget} (resolves to ${resolvedRelative})`,
-            );
-          }
-        } else if (stat.isDirectory()) {
-          walk(fullPath);
-        }
-      } catch {
-        /* skip unreadable entries */
+  for (const symlink of symlinks) {
+    const linkPath = normalizedEntries[symlink.index];
+    if (!linkPath || linkPath === ".") {
+      violations.push(`unsafe symlink entry: ${symlink.entry}`);
+      continue;
+    }
+    for (let later = symlink.index + 1; later < normalizedEntries.length; later += 1) {
+      const candidate = normalizedEntries[later];
+      if (candidate === linkPath || candidate?.startsWith(`${linkPath}/`)) {
+        violations.push(
+          `archive member '${entries[later]}' would extract through symlink '${symlink.entry}'`,
+        );
+        break;
       }
     }
-  };
-  walk(dirPath);
+  }
+  return violations;
+}
+
+/**
+ * Reject hard-link targets that tar would resolve through an earlier archive
+ * symlink. The check runs before extraction so the host never asks tar to
+ * resolve a container-controlled link target.
+ */
+export function rejectHardLinkExtractionTraversal(
+  tarArchive: TarListingSource,
+  entries: readonly string[],
+  deadlineMs?: number,
+): string[] {
+  const symlinks: Array<{ path: string; index: number; entry: string }> = [];
+  const hardLinks: Array<{ target: string; index: number; entry: string }> = [];
+  const violations: string[] = [];
+  let index = 0;
+  const listingFailure = runTarListing(
+    tarArchive,
+    ["-tvf", "-"],
+    "tar link listing",
+    (line) => {
+      const entry = entries[index];
+      if (entry === undefined) return;
+      const normalizedEntry = path.posix.normalize(entry.replace(/^\.\//u, "")).replace(/\/$/u, "");
+      if (line.startsWith("l")) {
+        symlinks.push({ path: normalizedEntry, index, entry });
+      } else if (line.startsWith("h") || / link to /u.test(line)) {
+        const marker = line.lastIndexOf(" link to ");
+        if (marker < 0) {
+          violations.push(`uninspectable hard link: ${entry}`);
+        } else {
+          hardLinks.push({
+            target: line.slice(marker + " link to ".length).trim(),
+            index,
+            entry,
+          });
+        }
+      }
+      index += 1;
+    },
+    undefined,
+    deadlineMs,
+  );
+  if (listingFailure) return [listingFailure];
+  if (index !== entries.length) return ["tar link listing did not match archive inventory"];
+
+  for (const hardLink of hardLinks) {
+    const target = path.posix.normalize(hardLink.target.replace(/^\.\//u, "")).replace(/\/$/u, "");
+    if (
+      hardLink.target.startsWith("/") ||
+      target === ".." ||
+      target.startsWith("../") ||
+      target.includes("\0")
+    ) {
+      violations.push(`unsafe hard-link target '${hardLink.target}' in '${hardLink.entry}'`);
+      continue;
+    }
+    const symlink = symlinks.find(
+      (candidate) =>
+        candidate.index < hardLink.index &&
+        (target === candidate.path || target.startsWith(`${candidate.path}/`)),
+    );
+    if (symlink) {
+      violations.push(
+        `hard-link target '${hardLink.target}' in '${hardLink.entry}' resolves through symlink '${symlink.entry}'`,
+      );
+    }
+  }
   return violations;
 }
 
@@ -556,106 +846,60 @@ function auditExtractedSymlinks(dirPath: string, allowedRoots: string[]): string
  * legitimate reason to contain them, and they can be used to reference
  * files outside the extraction root.
  */
-export function rejectHardLinks(tarArchive: TarArchiveSource): string[] {
+export function rejectHardLinks(tarArchive: TarArchiveSource, deadlineMs?: number): string[] {
   const violations: string[] = [];
-  const listingFailure = runTarListing(tarArchive, ["-tvf", "-"], "tar verbose listing", (line) => {
-    // Both GNU tar and bsdtar prefix hard-link entries with 'h' in verbose mode
-    // and include " link to " in the line.
-    if (line.startsWith("h") || / link to /.test(line)) {
-      violations.push(`hard link: ${line.trim()}`);
-    }
-  });
+  const listingFailure = runTarListing(
+    tarArchive,
+    ["-tvf", "-"],
+    "tar verbose listing",
+    (line) => {
+      // Both GNU tar and bsdtar prefix hard-link entries with 'h' in verbose mode
+      // and include " link to " in the line.
+      if (line.startsWith("h") || / link to /.test(line)) {
+        violations.push(`hard link: ${line.trim()}`);
+      }
+    },
+    undefined,
+    deadlineMs,
+  );
   if (listingFailure) return [listingFailure];
 
   return violations;
 }
 
-/**
- * SECURITY: Validate tar contents, extract with safety flags, then
- * audit for symlink escapes. Nukes the extraction on any violation.
- */
-export function safeTarExtract(tarArchive: TarArchiveSource, targetDir: string): SafeExtractResult {
-  // Phase 1a: Validate entry paths before extraction
-  const validation = validateTarEntries(tarArchive, targetDir);
-  if (!validation.safe) {
-    return {
-      success: false,
-      error: `tar entry validation failed: ${validation.violations.join("; ")}`,
-    };
-  }
-
-  // Phase 1b: Reject hard links (not detectable via tar -tf, require verbose listing)
-  const hardLinkViolations = rejectHardLinks(tarArchive);
-  if (hardLinkViolations.length > 0) {
-    return {
-      success: false,
-      error: `hard link rejected: ${hardLinkViolations.join("; ")}`,
-    };
-  }
-
-  // Phase 2: Extract with --no-same-owner to prevent ownership manipulation
-  let archiveFd: number | null = null;
-  let extractResult: ReturnType<typeof spawnSync>;
-  try {
-    extractResult = Buffer.isBuffer(tarArchive)
-      ? spawnSync("tar", ["-xf", "-", "--no-same-owner", "-C", targetDir], {
-          input: tarArchive,
-          stdio: ["pipe", "pipe", "pipe"],
-          timeout: 60000,
-        })
-      : (() => {
-          archiveFd = openSync(tarArchive.filePath, "r");
-          return spawnSync("tar", ["-xf", "-", "--no-same-owner", "-C", targetDir], {
-            stdio: [archiveFd, "pipe", "pipe"],
-            timeout: 60000,
-          });
-        })();
-  } finally {
-    if (archiveFd !== null) closeSync(archiveFd);
-  }
-
-  if (extractResult.status !== 0) {
-    return {
-      success: false,
-      error: `tar extraction failed (exit ${extractResult.status}): ${(extractResult.stderr?.toString() || "").substring(0, 200)}`,
-    };
-  }
-
-  // Phase 3: Post-extraction symlink audit (symlink targets are not
-  // visible in `tar -tf` output, so we must check after extraction).
-  // Allow targets inside either the host extraction dir OR the canonical
-  // sandbox root (/sandbox) — the latter covers legitimate intra-sandbox
-  // symlinks baked into the base image (see #2268).
-  const symlinkViolations = auditExtractedSymlinks(targetDir, [targetDir, "/sandbox"]);
-  if (symlinkViolations.length > 0) {
-    // Nuke the extraction — do not leave attacker-controlled symlinks on host
-    try {
-      rmSync(targetDir, { recursive: true, force: true });
-      mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-    } catch {
-      /* best effort cleanup */
-    }
-    return {
-      success: false,
-      error: `post-extraction symlink audit failed: ${symlinkViolations.join("; ")}`,
-    };
-  }
-
-  return { success: true };
-}
-
 // ── Helpers ────────────────────────────────────────────────────────
 
-export function getSshConfig(sandboxName: string): string | null {
+export function getSshConfig(
+  sandboxName: string,
+  runtimeOptions: {
+    env?: NodeJS.ProcessEnv;
+    gatewayName?: string;
+    replaceEnv?: boolean;
+    timeoutMs?: number;
+  } = {},
+): string | null {
   const openshellBinary = resolveOpenshell();
   if (!openshellBinary) return null;
 
   const result = captureSandboxSshConfigCommand(openshellBinary, sandboxName, {
+    ...runtimeOptions,
     ignoreError: true,
-    timeout: OPENSHELL_PROBE_TIMEOUT_MS,
+    timeout: runtimeOptions.timeoutMs ?? OPENSHELL_PROBE_TIMEOUT_MS,
   });
   if (result.status !== 0) return null;
   return result.output;
+}
+
+function selectedSshConfigOptions(
+  runtimeSelection?: OpenShellRuntimeSelection,
+): Parameters<typeof getSshConfig>[1] {
+  return runtimeSelection
+    ? {
+        env: buildSelectedOpenShellSubprocessEnv(runtimeSelection),
+        gatewayName: runtimeSelection.gatewayName,
+        replaceEnv: true,
+      }
+    : undefined;
 }
 
 export function sshArgs(configFile: string, sandboxName: string): string[] {
@@ -680,6 +924,27 @@ export function sshArgs(configFile: string, sandboxName: string): string[] {
   ];
 }
 
+/** Probe only the SSH transport, bounded by one absolute deadline. */
+export function probeSandboxSshReachable(sandboxName: string, deadlineMs: number): boolean {
+  const configTimeoutMs = remainingBackupTimeoutMs(deadlineMs, OPENSHELL_PROBE_TIMEOUT_MS);
+  if (configTimeoutMs === null) return false;
+  const sshConfig = getSshConfig(sandboxName, { timeoutMs: configTimeoutMs });
+  if (!sshConfig) return false;
+
+  const tempSshConfig = createTempSshConfig(sshConfig, "nemoclaw-readiness-");
+  const sshPhase = runWithTempSshConfigCleanup(tempSshConfig, () => {
+    const probeTimeoutMs = remainingBackupTimeoutMs(deadlineMs, OPENSHELL_PROBE_TIMEOUT_MS);
+    if (probeTimeoutMs === null) return false;
+    const result = spawnSync("ssh", [...sshArgs(tempSshConfig.file, sandboxName), ":"], {
+      stdio: ["ignore", "ignore", "pipe"],
+      timeout: probeTimeoutMs,
+    });
+    return result.status === 0 && !result.error && !result.signal;
+  });
+  if (sshPhase.cleanupError) throw sshPhase.cleanupError;
+  return sshPhase.result;
+}
+
 function computeBlueprintDigest(): string | null {
   // Look for blueprint.yaml relative to the agent-defs ROOT
   const candidates = [
@@ -699,80 +964,6 @@ function computeBlueprintDigest(): string | null {
   return null;
 }
 
-export interface BackupSanitizationOperations {
-  sanitizeDirectory: (backupPath: string) => void;
-  removeBackup: (backupPath: string) => void;
-  backupExists: (backupPath: string) => boolean;
-}
-
-const DEFAULT_BACKUP_SANITIZATION_OPERATIONS: BackupSanitizationOperations = {
-  sanitizeDirectory: sanitizeSnapshotDirectory,
-  removeBackup: (backupPath) => rmSync(backupPath, { recursive: true, force: true }),
-  backupExists: existsSync,
-};
-
-/** @visibleForTesting */
-export function sanitizeBackupDirectory(
-  dirPath: string,
-  overrides: Partial<BackupSanitizationOperations> = {},
-): void {
-  const operations = { ...DEFAULT_BACKUP_SANITIZATION_OPERATIONS, ...overrides };
-
-  try {
-    operations.sanitizeDirectory(dirPath);
-  } catch (error) {
-    try {
-      operations.removeBackup(dirPath);
-    } catch (cleanupError) {
-      throw new Error("Credential sanitization failed and backup cleanup failed", {
-        cause: cleanupError,
-      });
-    }
-    if (operations.backupExists(dirPath)) {
-      throw new Error("Credential sanitization failed and the incomplete backup remains", {
-        cause: error,
-      });
-    }
-    throw new Error("Credential sanitization failed; removed the incomplete backup", {
-      cause: error,
-    });
-  }
-}
-
-function sanitizeMachineAuthorityStateFiles(
-  backupPath: string,
-  stateFiles: readonly StateFileSpec[],
-): void {
-  for (const spec of stateFiles) {
-    if (spec.sanitize !== "machine-authority") continue;
-    const localPath = path.join(backupPath, spec.path);
-    if (!existsSync(localPath)) continue;
-    const error = sanitizeOpenClawSqliteMachineAuthority(localPath);
-    if (error !== null) throw new Error(error);
-  }
-}
-
-export interface IncompleteSnapshotRemoval {
-  readonly removed: boolean;
-  readonly error?: string;
-}
-
-export function removeIncompleteSnapshot(
-  backupPath: string,
-  overrides: Partial<Pick<BackupSanitizationOperations, "removeBackup" | "backupExists">> = {},
-): IncompleteSnapshotRemoval {
-  const operations = { ...DEFAULT_BACKUP_SANITIZATION_OPERATIONS, ...overrides };
-  try {
-    operations.removeBackup(backupPath);
-  } catch (error) {
-    return { removed: false, error: error instanceof Error ? error.message : String(error) };
-  }
-  if (operations.backupExists(backupPath)) {
-    return { removed: false, error: "the snapshot directory still exists after removal" };
-  }
-  return { removed: true };
-}
-
 // ── Logging ────────────────────────────────────────────────────────
 
 const _verbose = () => process.env.NEMOCLAW_REBUILD_VERBOSE === "1";
@@ -781,350 +972,12 @@ function _log(msg: string): void {
   if (_verbose()) console.error(`  [sandbox-state ${new Date().toISOString()}] ${msg}`);
 }
 
-// ── Naming / versioning helpers ────────────────────────────────────
-
-const VERSION_SELECTOR_RE = /^v(\d+)$/i;
-const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
-const SAFE_DYNAMIC_STATE_DIR_RE = /^[A-Za-z0-9._-]+$/;
-
-export function validateSnapshotName(name: string): string | null {
-  if (!NAME_RE.test(name)) {
-    return (
-      `Invalid snapshot name '${name}'. Use 1–63 chars from [A-Za-z0-9._-], ` +
-      `starting with an alphanumeric.`
-    );
-  }
-  if (VERSION_SELECTOR_RE.test(name)) {
-    return (
-      `Snapshot name '${name}' conflicts with the auto-assigned version format ` +
-      `(v<N>). Pick a different name.`
-    );
-  }
-  return null;
-}
-
-function normalizeStateFilePath(filePath: string): string | null {
-  if (!filePath || filePath.includes("\0") || path.isAbsolute(filePath)) return null;
-  const normalized = path.posix.normalize(filePath.replace(/\\/g, "/"));
-  if (normalized === "." || normalized.startsWith("../") || normalized === "..") return null;
-  return normalized;
-}
-
-function isSafeStateDirPath(dirPath: string): boolean {
-  if (!dirPath || dirPath.includes("\0") || path.isAbsolute(dirPath)) return false;
-  const normalized = path.posix.normalize(dirPath.replace(/\\/g, "/"));
-  return (
-    normalized === dirPath &&
-    normalized !== "." &&
-    normalized !== ".." &&
-    !normalized.startsWith("../")
-  );
-}
-
-function isAllowedDiscoveredStateDir(
-  candidate: string,
-  exactDirectories: readonly string[],
-  directoryPrefixes: readonly string[],
-): boolean {
-  if (exactDirectories.includes(candidate)) return true;
-  return (
-    SAFE_DYNAMIC_STATE_DIR_RE.test(candidate) &&
-    directoryPrefixes.some((prefix) => candidate.startsWith(prefix))
-  );
-}
-
-function hasStateDirectorySources(
-  exactDirectories: readonly string[],
-  directoryPrefixes: readonly string[],
-): boolean {
-  return exactDirectories.length > 0 || directoryPrefixes.length > 0;
-}
-
-function describeStateDirDiscoveryFailure(
-  result: ReturnType<typeof spawnSync>,
-  invalidDirectories: readonly string[],
-): { log: string; unreachable: boolean; error?: string } | null {
-  if (result.status !== 0) {
-    return {
-      log: `FAILED: SSH dir check exited ${String(result.status)} — cannot determine which dirs exist`,
-      unreachable: isSshTransportFailure(result),
-    };
-  }
-  if (invalidDirectories.length > 0) {
-    return {
-      log: `SECURITY: State directory discovery returned undeclared or unsafe entries: ${invalidDirectories.map((entry) => JSON.stringify(entry)).join(", ")}`,
-      unreachable: false,
-      error: "State directory discovery returned undeclared or unsafe entries",
-    };
-  }
-  return null;
-}
-
-function isStateDirArray(value: unknown): value is string[] {
-  return isStringArray(value) && value.every(isSafeStateDirPath);
-}
-
-function isBackedUpDirArray(value: unknown, stateDirs: string[]): value is string[] {
-  const stateDirSet = new Set(stateDirs);
-  return (
-    isStringArray(value) &&
-    value.every((dirName) => isSafeStateDirPath(dirName) && stateDirSet.has(dirName))
-  );
-}
-
-function existingBackupDirs(backupPath: string, dirNames: string[]): string[] {
-  const existing: string[] = [];
-  for (const dirName of dirNames) {
-    try {
-      if (lstatSync(path.join(backupPath, dirName)).isDirectory()) {
-        existing.push(dirName);
-      }
-    } catch {
-      /* missing, broken, or inaccessible backup entry */
-    }
-  }
-  return existing;
-}
-
-function normalizeStateFileSpec(spec: AgentStateFile | StateFileSpec): StateFileSpec | null {
-  const normalized = normalizeStateFilePath(spec.path);
-  if (!normalized) return null;
-  if (spec.strategy !== "copy" && spec.strategy !== "sqlite_backup") return null;
-  if (spec.sanitize !== undefined && spec.sanitize !== "machine-authority") return null;
-  // Machine-authority sanitization rewrites the captured database in place;
-  // only the consistent single-file sqlite_backup strategy produces a safe
-  // artifact to scrub.
-  if (spec.sanitize !== undefined && spec.strategy !== "sqlite_backup") return null;
-  return {
-    path: normalized,
-    strategy: spec.strategy,
-    ...(spec.sanitize !== undefined ? { sanitize: spec.sanitize } : {}),
-  };
-}
-
-function normalizeStateFileSpecsPreservingDuplicates(
-  specs: readonly (AgentStateFile | StateFileSpec)[],
-): StateFileSpec[] {
-  return specs.flatMap((spec) => {
-    const normalized = normalizeStateFileSpec(spec);
-    return normalized ? [normalized] : [];
-  });
-}
-
-function normalizeStateFileSpecs(
-  specs: readonly (AgentStateFile | StateFileSpec)[],
-): StateFileSpec[] {
-  const normalized: StateFileSpec[] = [];
-  const seen = new Set<string>();
-  for (const next of normalizeStateFileSpecsPreservingDuplicates(specs)) {
-    const key = `${next.strategy}:${next.path}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    normalized.push(next);
-  }
-  return normalized;
-}
-
-function stateFileRemotePath(dir: string, filePath: string): string {
-  return `${dir.replace(/\/+$/, "")}/${filePath}`;
-}
-
-const SQLITE_BACKUP_PY = [
-  "import sqlite3, sys",
-  "src, dst = sys.argv[1], sys.argv[2]",
-  "# Read-write open is required: a read-only connection cannot rebuild the",
-  "# WAL index of a cleanly closed database, so backup() would fail to open it.",
-  "src_conn = sqlite3.connect(src, timeout=30)",
-  "dst_conn = sqlite3.connect(dst, timeout=30)",
-  "try:",
-  "    dst_conn.execute('PRAGMA busy_timeout=30000')",
-  "    src_conn.backup(dst_conn)",
-  "    ok = dst_conn.execute('PRAGMA quick_check').fetchone()[0]",
-  "    if ok != 'ok':",
-  "        raise SystemExit('sqlite quick_check failed: ' + str(ok))",
-  "finally:",
-  "    dst_conn.close()",
-  "    src_conn.close()",
-].join("\n");
-
-export function buildStateFileBackupCommand(dir: string, spec: StateFileSpec): string {
-  const remotePath = stateFileRemotePath(dir, spec.path);
-  const quotedRemotePath = shellQuote(remotePath);
-  if (spec.strategy === "sqlite_backup") {
-    return [
-      `src=${quotedRemotePath}`,
-      '[ ! -e "$src" ] && exit 2',
-      '[ -f "$src" ] && [ ! -L "$src" ] || { echo "unsafe sqlite state file: $src" >&2; exit 10; }',
-      'hardlink_count="$(find "$src" -maxdepth 0 -type f -links +1 -print 2>/dev/null | wc -l | tr -d " ")"',
-      '[ "${hardlink_count:-0}" = "0" ] || { echo "hard-linked sqlite state file rejected: $src" >&2; exit 11; }',
-      'tmp="$(mktemp /tmp/nemoclaw-sqlite-backup.XXXXXX)"',
-      "trap 'rm -f \"$tmp\"' EXIT",
-      `/usr/bin/python3 -I -S -c ${shellQuote(SQLITE_BACKUP_PY)} "$src" "$tmp" && cat -- "$tmp"`,
-    ].join("; ");
-  }
-
-  return [
-    `src=${quotedRemotePath}`,
-    '[ ! -e "$src" ] && exit 2',
-    '[ -f "$src" ] && [ ! -L "$src" ] || { echo "unsafe state file: $src" >&2; exit 10; }',
-    'hardlink_count="$(find "$src" -maxdepth 0 -type f -links +1 -print 2>/dev/null | wc -l | tr -d " ")"',
-    '[ "${hardlink_count:-0}" = "0" ] || { echo "hard-linked state file rejected: $src" >&2; exit 11; }',
-    'cat -- "$src"',
-  ].join("; ");
-}
-
-type StateFileBackupOutcome = "backed_up" | "missing" | "failed";
-
-interface StateFileBackupResult {
-  outcome: StateFileBackupOutcome;
-  // Set on "failed" when the SSH probe itself failed at the transport level
-  // (exit 255, signal-killed, spawn error). The caller (backupSandboxState)
-  // propagates this into BackupResult.unreachable so that
-  // NEMOCLAW_SKIP_UNREACHABLE_SANDBOX_BACKUP=1 activates for state-file
-  // failures too, not only the initial dir probe. See #6188.
-  unreachable: boolean;
-}
-
-function capturePreservedEnvFile(
-  configFile: string,
-  sandboxName: string,
-  dir: string,
-  inventory: PreservedEnvInventory,
-): { outcome: StateFileBackupOutcome; file?: PreservedEnvFile; unreachable: boolean } {
-  const command = buildStateFileBackupCommand(dir, {
-    path: inventory.path,
-    strategy: "copy",
-  });
-  _log(`Capturing preserved environment assignments from ${inventory.path}`);
-  const result = spawnSync("ssh", [...sshArgs(configFile, sandboxName), command], {
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 30000,
-    maxBuffer: 1024 * 1024,
-  });
-  if (result.status === 2) return { outcome: "missing", unreachable: false };
-  if (result.status !== 0 || result.error || result.signal || !result.stdout) {
-    const detail =
-      (result.stderr?.toString() || "").trim() ||
-      result.error?.message ||
-      (result.signal ? `signal ${result.signal}` : `exit ${String(result.status)}`);
-    _log(`FAILED: preserved environment capture ${inventory.path}: ${detail.substring(0, 200)}`);
-    return { outcome: "failed", unreachable: isSshTransportFailure(result) };
-  }
-  try {
-    const assignments = extractPreservedEnvAssignments(result.stdout.toString("utf8"), inventory);
-    _log(
-      `Captured ${assignments.length} preserved environment ${assignments.length === 1 ? "key" : "keys"} from ${inventory.path}`,
-    );
-    return {
-      outcome: "backed_up",
-      file: { path: inventory.path, assignments },
-      unreachable: false,
-    };
-  } catch (error) {
-    _log(
-      `FAILED: preserved environment capture ${inventory.path}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return { outcome: "failed", unreachable: false };
-  }
-}
-
-function capturePreservedEnvFiles(
-  configFile: string,
-  sandboxName: string,
-  dir: string,
-  inventories: readonly PreservedEnvInventory[],
-): { files: PreservedEnvFile[]; failedPaths: string[]; unreachable: boolean } {
-  const files: PreservedEnvFile[] = [];
-  const failedPaths: string[] = [];
-  let unreachable = false;
-  for (const inventory of inventories) {
-    const result = capturePreservedEnvFile(configFile, sandboxName, dir, inventory);
-    if (result.outcome === "backed_up" && result.file) {
-      files.push(result.file);
-    } else if (result.outcome === "failed") {
-      failedPaths.push(inventory.path);
-      if (result.unreachable) unreachable = true;
-    }
-  }
-  return { files, failedPaths, unreachable };
-}
-
-function captureAgentPreservedEnvFiles(
-  agentName: string,
-  configFile: string,
-  sandboxName: string,
-  dir: string,
-  manifest: RebuildManifest,
-  failedFiles: string[],
-): boolean {
-  if (agentName !== "hermes") return false;
-  const preserved = capturePreservedEnvFiles(
-    configFile,
-    sandboxName,
-    dir,
-    HERMES_PRESERVED_ENV_INVENTORY,
-  );
-  manifest.preservedEnv = preserved.files;
-  failedFiles.push(...preserved.failedPaths);
-  return preserved.unreachable;
-}
-
-function backupStateFile(
-  configFile: string,
-  sandboxName: string,
-  dir: string,
-  spec: StateFileSpec,
-  backupPath: string,
-): StateFileBackupResult {
-  const command = buildStateFileBackupCommand(dir, spec);
-  _log(`Backing up state file ${spec.path} (${spec.strategy})`);
-  const result = spawnSync("ssh", [...sshArgs(configFile, sandboxName), command], {
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 120000,
-    maxBuffer: 256 * 1024 * 1024,
-  });
-
-  if (result.status === 2) return { outcome: "missing", unreachable: false };
-  const emptySqliteBackup = spec.strategy === "sqlite_backup" && result.stdout?.length === 0;
-  if (result.status !== 0 || result.error || result.signal || !result.stdout || emptySqliteBackup) {
-    const detail =
-      (result.stderr?.toString() || "").trim() ||
-      result.error?.message ||
-      (result.signal
-        ? `signal ${result.signal}`
-        : emptySqliteBackup
-          ? "empty output"
-          : `exit ${String(result.status)}`);
-    _log(`FAILED: state file backup ${spec.path}: ${detail.substring(0, 200)}`);
-    return { outcome: "failed", unreachable: isSshTransportFailure(result) };
-  }
-
-  const localPath = path.join(backupPath, spec.path);
-  const parent = path.dirname(localPath);
-  rejectSymlinksOnPath(parent);
-  mkdirSync(parent, { recursive: true, mode: 0o700 });
-  rejectSymlinksOnPath(localPath);
-  writeFileSync(localPath, result.stdout);
-  chmodSync(localPath, 0o600);
-  return { outcome: "backed_up", unreachable: false };
-}
-
-// ── Backup ─────────────────────────────────────────────────────────
-
-/**
- * Back up all state directories from a running sandbox.
- * Uses the agent manifest to determine which directories contain state.
- */
-
-export { buildStateFileRestoreCommand } from "./state-file-restore.js";
-// isSshTransportFailure lives in ./ssh-transport now. Re-exported here for
-// backwards compatibility with callers that used to import it from this
-// module. Prefer importing directly from ./ssh-transport in new code.
-export { isSshTransportFailure };
-
+/** Normalize provider and workload authority before snapshot publication. */
 function normalizeSnapshotBackupAuthority(options: BackupOptions): {
   readonly runtimeSnapshot?: SandboxRuntimeSnapshot;
   readonly workload?: SandboxWorkloadReceipt;
+  readonly hostLocalInferenceReceipt?: string;
+  readonly hostLocalInferenceProvenance?: SandboxHostLocalInferenceProvenance;
   readonly error?: string;
 } {
   const runtimeSnapshot =
@@ -1133,11 +986,38 @@ function normalizeSnapshotBackupAuthority(options: BackupOptions): {
       : cloneSandboxRuntimeSnapshot(options.runtimeSnapshot);
   const workload =
     options.workload === undefined ? undefined : cloneSandboxWorkloadReceipt(options.workload);
+  const hostLocalInferenceReceipt = registry.cloneSandboxHostLocalInferenceReceipt(
+    options.hostLocalInferenceReceipt,
+  );
+  const hostLocalInferenceProvenance = registry.cloneSandboxHostLocalInferenceProvenance(
+    options.hostLocalInferenceProvenance,
+  );
   if (options.runtimeSnapshot !== undefined && runtimeSnapshot === undefined) {
-    return { error: "snapshot runtime state is invalid or cannot be represented" };
+    return {
+      error: "snapshot runtime state is invalid or cannot be represented",
+    };
   }
   if (options.workload !== undefined && workload === undefined) {
     return { error: "snapshot workload authority is invalid" };
+  }
+  if (
+    options.hostLocalInferenceReceipt !== undefined &&
+    typeof hostLocalInferenceReceipt !== "string"
+  ) {
+    return { error: "snapshot host-local inference authority is invalid" };
+  }
+  if (options.hostLocalInferenceProvenance !== undefined) {
+    if (!hostLocalInferenceProvenance || typeof hostLocalInferenceReceipt !== "string") {
+      return { error: "snapshot host-local inference provenance is invalid" };
+    }
+    try {
+      registry.requireSandboxHostLocalInferenceProvenance(
+        hostLocalInferenceProvenance,
+        hostLocalInferenceReceipt,
+      );
+    } catch {
+      return { error: "snapshot host-local inference provenance is invalid" };
+    }
   }
   if (workload?.kind === "managed-image" && runtimeSnapshot === undefined) {
     return { error: "managed snapshot is missing provider runtime state" };
@@ -1145,6 +1025,8 @@ function normalizeSnapshotBackupAuthority(options: BackupOptions): {
   return {
     ...(runtimeSnapshot === undefined ? {} : { runtimeSnapshot }),
     ...(workload === undefined ? {} : { workload }),
+    ...(typeof hostLocalInferenceReceipt === "string" ? { hostLocalInferenceReceipt } : {}),
+    ...(hostLocalInferenceProvenance ? { hostLocalInferenceProvenance } : {}),
   };
 }
 
@@ -1171,585 +1053,2363 @@ function validateSnapshotPublication(
     }
   }
 }
+function nativeStateFailure(error: string, unreachable = false, nativeChurn = false): BackupResult {
+  return {
+    success: false,
+    backedUpDirs: [],
+    failedDirs: ["."],
+    backedUpFiles: [],
+    failedFiles: [],
+    error,
+    ...(unreachable ? { unreachable: true } : {}),
+    ...(nativeChurn ? { nativeChurn: true } : {}),
+  };
+}
 
-function resolveOpenClawBackupMetadata(
-  agentName: string,
-  sandbox: SandboxEntry | null,
-  configDir: string,
-): {
-  readonly reconcileImagePluginProvenance: boolean;
-  readonly pluginInstalls?: OpenClawImagePluginInstall[];
-  readonly error?: string;
-} {
-  const reconcileImagePluginProvenance =
-    agentName === "openclaw" && Boolean(sandbox?.fromDockerfile);
-  if (
-    agentName !== "openclaw" ||
-    (!reconcileImagePluginProvenance && sandbox?.openclawImagePluginInstalls === undefined)
-  ) {
-    return { reconcileImagePluginProvenance };
-  }
-  const provenance = parseOpenClawImagePluginInstalls(
-    sandbox?.openclawImagePluginInstalls,
-    configDir,
+function resolveNativeStateRoot(
+  configFile: string,
+  sandboxName: string,
+  selectedEnv?: NodeJS.ProcessEnv,
+  timeoutMs = 30_000,
+): { root: string } | { error: string; unreachable: boolean } {
+  const probe = spawnSync(
+    "ssh",
+    [
+      ...sshArgs(configFile, sandboxName),
+      `set -eu; work=$(pwd -P); cd -- "$HOME"; home=$(pwd -P); printf '%s\\0%s\\0' "$home" "$work"`,
+    ],
+    {
+      ...(selectedEnv ? { env: selectedEnv } : {}),
+      encoding: null,
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: timeoutMs,
+      maxBuffer: 1024 * 1024,
+    },
   );
-  if (!provenance.ok) {
+  if (probe.status !== 0 || probe.error || probe.signal || !Buffer.isBuffer(probe.stdout)) {
+    const detail =
+      probe.error?.message ??
+      (probe.signal
+        ? `signal ${probe.signal}`
+        : probe.stderr?.toString().trim() || `exit ${String(probe.status)}`);
     return {
-      reconcileImagePluginProvenance,
-      error: "registered OpenClaw image plugin provenance is missing or invalid",
+      error: `Could not resolve the OpenShell native home/workspace: ${detail}`,
+      unreachable: isSshTransportFailure(probe),
     };
   }
+  const fields = probe.stdout.toString("utf8").split("\0");
+  if (fields.length !== 3 || fields[2] !== "") {
+    return {
+      error: "OpenShell returned a malformed native home/workspace identity",
+      unreachable: false,
+    };
+  }
+  const [home, workspace] = fields;
+  const valid = (value: string): boolean =>
+    path.posix.isAbsolute(value) &&
+    value === path.posix.normalize(value) &&
+    value !== "/" &&
+    !/[\0-\x1f\x7f]/u.test(value) &&
+    value !== "/.openshell" &&
+    !value.startsWith("/.openshell/");
+  if (!valid(home) || !valid(workspace)) {
+    return {
+      error:
+        "OpenShell native home/workspace must be canonical absolute paths outside '/.openshell'",
+      unreachable: false,
+    };
+  }
+  if (workspace === home || workspace.startsWith(`${home}/`)) return { root: home };
+  if (home.startsWith(`${workspace}/`)) return { root: workspace };
   return {
-    reconcileImagePluginProvenance,
-    pluginInstalls: cloneOpenClawImagePluginInstalls(provenance.pluginInstalls),
+    error: `OpenShell native home '${home}' and workspace '${workspace}' do not share a safe persistence root`,
+    unreachable: false,
   };
+}
+
+function sha256File(filePath: string): string {
+  const descriptor = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    return sha256Descriptor(descriptor);
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+function structuredContentIsCredentialFree(entry: string, raw: string): boolean {
+  const normalized = path.posix.normalize(entry.replace(/^\.\//u, ""));
+  const fileName = path.posix.basename(normalized).toLowerCase();
+  let value: unknown;
+  try {
+    value = fileName.endsWith(".json") ? JSON.parse(raw) : parseYaml(raw);
+  } catch {
+    return false;
+  }
+  if (value === null || value === undefined) return true;
+  if (!isConfigValue(value)) return false;
+  if (typeof value === "string" && valueLooksLikeSecret(value)) return false;
+  if (nativeStructuredAuthorityKind(normalized, fileName) === "openclaw-config") {
+    const models = isObjectRecord(value) ? value.models : null;
+    const providers = isObjectRecord(models) ? models.providers : null;
+    const inference = isObjectRecord(providers) ? providers.inference : null;
+    if (
+      isObjectRecord(inference) &&
+      inference.apiKey === "${NVIDIA_INFERENCE_API_KEY}" &&
+      inference.baseUrl === "https://integrate.api.nvidia.com/v1"
+    ) {
+      value = structuredClone(value);
+      const clonedModels = (value as Record<string, unknown>).models as Record<string, unknown>;
+      const clonedProviders = clonedModels.providers as Record<string, unknown>;
+      const clonedInference = clonedProviders.inference as Record<string, unknown>;
+      clonedInference.apiKey = "unused";
+    }
+  }
+  return isDeepStrictEqual(stripNativeStructuredCredentials(value, normalized), value);
+}
+
+function dependencyPackageManifestDiagnostic(raw: string): NativeScanDiagnostic | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return { kind: "archive-inspection" };
+  }
+  if (!isConfigValue(value)) return { kind: "archive-inspection" };
+  const inspect = (candidate: unknown, parentField?: string): CredentialFindingRule | null => {
+    if (typeof candidate === "string") {
+      const directRule = dependencyStringCredentialRule(candidate);
+      if (directRule) return directRule;
+      if (
+        parentField &&
+        isDependencyCredentialField(parentField) &&
+        valueLooksLikeSecret(candidate)
+      ) {
+        return (
+          credentialFindingRule(candidate, { opaqueAssignments: false }) ?? "credential-assignment"
+        );
+      }
+      return null;
+    }
+    if (Array.isArray(candidate)) {
+      for (const child of candidate) {
+        const rule = inspect(child);
+        if (rule) return rule;
+      }
+      return null;
+    }
+    if (candidate && typeof candidate === "object") {
+      for (const [key, child] of Object.entries(candidate)) {
+        const rule = inspect(child, key);
+        if (rule) return rule;
+      }
+    }
+    return null;
+  };
+  const rule = inspect(value);
+  return rule ? { kind: "credential-content", finding: { rule } } : null;
+}
+
+type ExtractedNativeCredentialCandidate =
+  | { kind: "content"; content: Buffer }
+  | { kind: "oversize" };
+
+function readExtractedNativeCredentialCandidate(
+  scanRoot: string,
+  entry: string,
+): ExtractedNativeCredentialCandidate | null {
+  const candidatePath = path.resolve(scanRoot, entry);
+  if (!isWithinRoot(candidatePath, scanRoot)) return null;
+  let descriptor: number | null = null;
+  try {
+    descriptor = openSync(
+      candidatePath,
+      constants.O_RDONLY |
+        constants.O_NOFOLLOW |
+        (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0),
+    );
+    const opened = fstatSync(descriptor);
+    if (!opened.isFile()) return null;
+    if (opened.size > NATIVE_STATE_CREDENTIAL_SCAN_MAX_BYTES) return { kind: "oversize" };
+    return { kind: "content", content: readFileSync(descriptor) };
+  } catch {
+    return null;
+  } finally {
+    if (descriptor !== null) closeSync(descriptor);
+  }
+}
+
+const NATIVE_CREDENTIAL_SCAN_CHUNK_BYTES = 64 * 1024;
+const NATIVE_CREDENTIAL_SCAN_OVERLAP_CHARS = 4096;
+const NATIVE_TAR_METADATA_MAX_BYTES = 1024 * 1024;
+
+const DEPENDENCY_NAME_MAP_FIELDS = new Set([
+  "dependencies",
+  "devDependencies",
+  "optionalDependencies",
+  "peerDependencies",
+  "peerDependenciesMeta",
+  "packages",
+]);
+
+function isDependencyCredentialField(key: string): boolean {
+  const normalized = key.replace(/^_+/u, "");
+  return normalized.toLowerCase() === "auth" || isCredentialField(normalized);
+}
+
+function dependencyStringCredentialRule(value: string): CredentialFindingRule | null {
+  const candidates = value.match(/https?:\/\/[^\s"'<>]+/gu) ?? [];
+  let nonUrlContent = value;
+  for (const candidate of candidates) {
+    try {
+      const url = new URL(candidate);
+      const decodeUrlPart = (part: string): string | null => {
+        try {
+          return decodeURIComponent(part);
+        } catch {
+          return null;
+        }
+      };
+      if (url.password) {
+        // Fall back to the raw password so malformed percent-encoding cannot downgrade a fingerprint.
+        const decodedPassword = decodeUrlPart(url.password) ?? url.password;
+        return textContainsHighConfidenceCredential(decodedPassword)
+          ? "credential-fingerprint"
+          : "credential-assignment";
+      }
+      if (url.username) {
+        const decodedUsername = decodeUrlPart(url.username);
+        if (decodedUsername === null) {
+          // Preserve whole-URL fingerprint scanning when username percent-decoding fails.
+          if (textContainsHighConfidenceCredential(candidate)) {
+            return "credential-fingerprint";
+          }
+        } else if (textContainsHighConfidenceCredential(decodedUsername)) {
+          return "credential-fingerprint";
+        }
+      }
+      for (const [key, queryValue] of url.searchParams) {
+        if (queryValue && isDependencyCredentialField(key)) {
+          return textContainsHighConfidenceCredential(queryValue)
+            ? "credential-fingerprint"
+            : "credential-assignment";
+        }
+      }
+      nonUrlContent = nonUrlContent.replace(candidate, "");
+    } catch {
+      if (textContainsHighConfidenceCredential(candidate)) return "credential-fingerprint";
+      if (/^[a-z][a-z0-9+.-]*:\/\/[^/\s?#]*:[^@/\s?#]+@/iu.test(candidate)) {
+        return "credential-assignment";
+      }
+    }
+  }
+  return textContainsHighConfidenceCredential(nonUrlContent) ? "credential-fingerprint" : null;
+}
+
+function dependencyValueCredentialRule(
+  value: unknown,
+  parentField?: string,
+): CredentialFindingRule | null {
+  if (typeof value === "string") return dependencyStringCredentialRule(value);
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const rule = dependencyValueCredentialRule(entry);
+      if (rule) return rule;
+    }
+    return null;
+  }
+  if (value === null || typeof value !== "object") return null;
+
+  const keysAreDependencyNames =
+    parentField !== undefined && DEPENDENCY_NAME_MAP_FIELDS.has(parentField);
+  for (const [key, child] of Object.entries(value)) {
+    if (
+      !keysAreDependencyNames &&
+      isDependencyCredentialField(key) &&
+      child !== null &&
+      child !== undefined &&
+      child !== ""
+    ) {
+      return typeof child === "string"
+        ? (credentialFindingRule(child, { opaqueAssignments: false }) ?? "credential-assignment")
+        : "credential-assignment";
+    }
+    const nested = dependencyValueCredentialRule(child, key);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function yarnV1LockfileDiagnostic(raw: string): NativeScanDiagnostic | null {
+  if (raw.includes("\uFFFD") || !/^# yarn lockfile v1\r?$/mu.test(raw)) {
+    return { kind: "archive-inspection" };
+  }
+  let selectorSeen = false;
+  for (const line of raw.split(/\r?\n/u)) {
+    if (!line.trim() || line.startsWith("#")) continue;
+    if (!/^\s/u.test(line)) {
+      if (!line.endsWith(":")) return { kind: "archive-inspection" };
+      selectorSeen = true;
+      continue;
+    }
+    if (!selectorSeen || /\t/u.test(line)) return { kind: "archive-inspection" };
+    const property = /^ {2}([A-Za-z_][A-Za-z0-9_-]*)(?::|\s+)(.*)$/u.exec(line);
+    if (property) {
+      if (isDependencyCredentialField(property[1]!) && property[2]!.trim()) {
+        const rule =
+          credentialFindingRule(property[2]!, { opaqueAssignments: false }) ??
+          "credential-assignment";
+        return { kind: "credential-content", finding: { rule } };
+      }
+      continue;
+    }
+    if (/^ {4,}(?:"[^"]+"|'[^']+'|\S+)\s+(?:"[^"]*"|'[^']*'|\S+)$/u.test(line)) continue;
+    return { kind: "archive-inspection" };
+  }
+  return selectorSeen ? null : { kind: "archive-inspection" };
+}
+
+function dependencyLockfileDiagnostic(name: string, raw: string): NativeScanDiagnostic | null {
+  const rawRule = dependencyStringCredentialRule(raw);
+  if (rawRule) return { kind: "credential-content", finding: { rule: rawRule } };
+  try {
+    const parsed: unknown = name.endsWith(".json") ? JSON.parse(raw) : parseYaml(raw);
+    const rule = dependencyValueCredentialRule(parsed);
+    return rule ? { kind: "credential-content", finding: { rule } } : null;
+  } catch {
+    if (name === "yarn.lock") return yarnV1LockfileDiagnostic(raw);
+    // A recognized lockfile must be structurally inspectable before its opaque
+    // contents can cross the host-side persistence boundary.
+    return { kind: "archive-inspection" };
+  }
+}
+
+function paxMetadata(
+  payload: Buffer,
+): { readonly path: string | null; readonly sparse: boolean } | undefined {
+  const records = decodePaxRecords(payload);
+  if (records === null) return undefined;
+  let archivePath: string | null = null;
+  let sparse = false;
+  for (const { key, value } of records) {
+    if (key === "path") {
+      if (!value) return undefined;
+      archivePath = value;
+    }
+    if (key.startsWith("GNU.sparse.")) sparse = true;
+  }
+  return { path: archivePath, sparse };
+}
+
+function writeArchiveRange(descriptor: number, position: number, content: Buffer): boolean {
+  let written = 0;
+  while (written < content.byteLength) {
+    const count = writeSync(
+      descriptor,
+      content,
+      written,
+      content.byteLength - written,
+      position + written,
+    );
+    if (count === 0) return false;
+    written += count;
+  }
+  return true;
+}
+
+function withoutHermesMachineLocalApiKey(payload: Buffer): Buffer {
+  const source = payload.toString("latin1");
+  const sanitized = source.replace(
+    /^[\t ]*(?:export[\t ]+)?API_SERVER_KEY[\t ]*=[^\r\n]*(?:\r?\n|$)/gmu,
+    (line) => {
+      const newline = line.endsWith("\r\n") ? "\r\n" : line.endsWith("\n") ? "\n" : "";
+      return `${" ".repeat(line.length - newline.length)}${newline}`;
+    },
+  );
+  return sanitized === source ? payload : Buffer.from(sanitized, "latin1");
+}
+
+type NativeStructuredAuthorityKind = "openclaw-config" | "credential-json" | "credential-yaml";
+
+function nativeStructuredAuthorityKind(
+  normalized: string,
+  fileName: string,
+): NativeStructuredAuthorityKind | null {
+  if (/^\.openclaw\/openclaw\.json(?:\.last-good|\.bak\.[^/]*)?$/u.test(normalized)) {
+    return "openclaw-config";
+  }
+  if (
+    isSensitiveFile(fileName) ||
+    /^\.(?:openclaw|openclaw-data)\/(?:devices|identity)\/(?:device(?:-auth)?|paired|pending)\.json$/u.test(
+      normalized,
+    ) ||
+    (!fileName.startsWith("._") &&
+      /^\.(?:openclaw|openclaw-data)\/credentials\/.+\.json$/u.test(normalized))
+  ) {
+    return "credential-json";
+  }
+  if (
+    normalized === ".hermes/config.yaml" ||
+    normalized === ".hermes/config.yml" ||
+    /^\.hermes\/backups\/config\/config\.ya?ml\.[^/]+$/u.test(normalized)
+  ) {
+    return "credential-yaml";
+  }
+  return null;
+}
+
+const HERMES_MANAGED_CONFIG = ".hermes/config.yaml";
+const HERMES_OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1";
+const HERMES_OPENROUTER_TEMPLATE = "${OPENROUTER_API_KEY}";
+
+/** Preserve the non-secret template only for the route that generated it. */
+function stripNativeStructuredCredentials(config: unknown, normalized: string): unknown {
+  const sanitized = stripCredentials(config);
+  if (
+    normalized !== HERMES_MANAGED_CONFIG ||
+    !isObjectRecord(config) ||
+    !isObjectRecord(sanitized)
+  ) {
+    return sanitized;
+  }
+  const upstream = config._nemoclaw_upstream;
+  const model = config.model;
+  const providers = config.providers;
+  const custom = config.custom_providers;
+  if (!isObjectRecord(upstream)) return sanitized;
+  const provider = upstream.provider;
+  if (provider !== "openrouter-api" && provider !== "nvidia-prod") return sanitized;
+  const endpoint =
+    provider === "nvidia-prod" ? NVIDIA_HOSTED_NATIVE_ENDPOINT : HERMES_OPENROUTER_ENDPOINT;
+  const template =
+    provider === "nvidia-prod" ? NVIDIA_INFERENCE_PLACEHOLDER : HERMES_OPENROUTER_TEMPLATE;
+  const managed = isObjectRecord(providers) ? providers[provider] : null;
+  const matches = Array.isArray(custom)
+    ? custom.filter((entry) => isObjectRecord(entry) && entry.name === provider)
+    : [];
+  if (
+    !isObjectRecord(model) ||
+    !isObjectRecord(managed) ||
+    !Array.isArray(custom) ||
+    upstream.provider_key !== provider ||
+    typeof upstream.model !== "string" ||
+    !upstream.model ||
+    upstream.model !== model.default ||
+    model.provider !== "custom" ||
+    model.base_url !== endpoint ||
+    model.api_key !== template ||
+    managed.name !== provider ||
+    managed.api !== endpoint ||
+    managed.default_model !== model.default ||
+    managed.api_key !== template ||
+    matches.length !== 1 ||
+    !isObjectRecord(matches[0]) ||
+    matches[0].base_url !== endpoint ||
+    matches[0].api_key !== template
+  ) {
+    return sanitized;
+  }
+  // The generic scrub still removes every unrelated credential. Restore only
+  // the three NemoClaw-owned references that Hermes expands from fresh env.
+  const sanitizedModel = sanitized.model;
+  const sanitizedProviders = sanitized.providers;
+  const sanitizedCustom = sanitized.custom_providers;
+  const sanitizedManaged = isObjectRecord(sanitizedProviders) ? sanitizedProviders[provider] : null;
+  const matchIndex = custom.indexOf(matches[0]);
+  if (
+    isObjectRecord(sanitizedModel) &&
+    isObjectRecord(sanitizedManaged) &&
+    Array.isArray(sanitizedCustom) &&
+    isObjectRecord(sanitizedCustom[matchIndex])
+  ) {
+    sanitizedModel.api_key = template;
+    sanitizedManaged.api_key = template;
+    sanitizedCustom[matchIndex].api_key = template;
+  }
+  return sanitized;
+}
+
+function sanitizedStructuredAuthority(
+  payload: Buffer,
+  size: number,
+  normalized: string,
+  kind: NativeStructuredAuthorityKind,
+): Buffer | string {
+  let config: unknown;
+  try {
+    config =
+      kind === "credential-yaml"
+        ? parseYaml(payload.toString("utf8"))
+        : JSON.parse(payload.toString("utf8"));
+  } catch {
+    return `the machine-local configuration at '${normalized}' is not valid structured data`;
+  }
+  if (!isConfigValue(config)) {
+    return `the machine-local configuration at '${normalized}' is not a plain configuration value`;
+  }
+
+  let sanitized: unknown = config;
+  if (kind === "openclaw-config") {
+    if (!isObjectRecord(config)) {
+      return `the OpenClaw configuration at '${normalized}' is not an object`;
+    }
+    const gateway = config.gateway;
+    if (isObjectRecord(gateway) && Object.hasOwn(gateway, "auth")) {
+      sanitized = structuredClone(config);
+      const sanitizedGateway = (sanitized as Record<string, unknown>).gateway;
+      if (isObjectRecord(sanitizedGateway)) delete sanitizedGateway.auth;
+    }
+  } else if (
+    kind === "credential-json" &&
+    /^(?:\.openclaw|\.openclaw-data)\/identity\/device\.json$/u.test(normalized)
+  ) {
+    // The complete native-home archive keeps the path but cannot retain the
+    // machine-local private key. Leave an explicit, narrowly recognized
+    // startup placeholder instead of a partial identity that OpenClaw would
+    // correctly reject as corrupt legacy state.
+    sanitized = { nemoclawSanitizedDeviceIdentity: 1 };
+  } else {
+    sanitized = stripNativeStructuredCredentials(config, normalized);
+  }
+  if (isDeepStrictEqual(sanitized, config)) return payload;
+
+  const serialized = Buffer.from(JSON.stringify(sanitized), "utf8");
+  if (serialized.byteLength > NATIVE_STATE_CREDENTIAL_SCAN_MAX_BYTES) {
+    return `the machine-local configuration at '${normalized}' is too large to sanitize safely`;
+  }
+  const replacement = Buffer.alloc(Math.max(size, serialized.byteLength), 0x20);
+  serialized.copy(replacement);
+  return replacement;
+}
+
+function assertArchiveSanitationDeadline(deadlineMs: number | undefined): void {
+  if (backupDeadlineExpired(deadlineMs)) {
+    throw new Error("Native archive sanitation exceeded the backup deadline");
+  }
+}
+
+/** Grow a private tar member, copying the tail backwards to preserve overlapping ranges. */
+function growArchiveMember(
+  descriptor: number,
+  header: Buffer,
+  headerOffset: number,
+  nextOffset: number,
+  archiveSize: number,
+  replacementSize: number,
+  maxBytes: number,
+  deadlineMs: number | undefined,
+): number {
+  const newNextOffset =
+    headerOffset + TAR_BLOCK_BYTES + Math.ceil(replacementSize / TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES;
+  const growth = newNextOffset - nextOffset;
+  if (!Number.isSafeInteger(archiveSize + growth))
+    throw new Error("the native archive is too large");
+  if (archiveSize + growth > maxBytes) {
+    throw new Error(
+      `Native archive sanitation exceeded the ${maxBytes}-byte backup-space limit. Free backup-disk space or reduce the native home, then retry.`,
+    );
+  }
+  if (growth > 0) {
+    for (let end = archiveSize; end > nextOffset;) {
+      assertArchiveSanitationDeadline(deadlineMs);
+      const start = Math.max(nextOffset, end - 1024 * 1024);
+      const chunk = readArchiveRange(descriptor, start, end - start);
+      assertArchiveSanitationDeadline(deadlineMs);
+      if (!chunk || !writeArchiveRange(descriptor, start + growth, chunk)) {
+        throw new Error("could not grow the native archive");
+      }
+      end = start;
+    }
+  }
+  assertArchiveSanitationDeadline(deadlineMs);
+  const paddingOffset = headerOffset + TAR_BLOCK_BYTES + replacementSize;
+  if (!writeArchiveRange(descriptor, paddingOffset, Buffer.alloc(newNextOffset - paddingOffset))) {
+    throw new Error("could not pad the native archive member");
+  }
+  header.write(`${replacementSize.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
+  header.fill(0x20, 148, 156);
+  const checksum = header.reduce((sum, byte) => sum + byte, 0);
+  header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+  assertArchiveSanitationDeadline(deadlineMs);
+  if (!writeArchiveRange(descriptor, headerOffset, header)) {
+    throw new Error("could not update the native archive member size");
+  }
+  return growth;
+}
+
+/**
+ * Remove machine-local runtime authority from the private archive copy. The
+ * live native tree is never modified, and all other native state is retained.
+ * Structured configuration can grow during serialization. Move subsequent
+ * members in bounded chunks. Replacement startup creates fresh local authority.
+ */
+export function sanitizeMachineLocalArchiveConfig(
+  archivePath: string,
+  maxBytes = NATIVE_STATE_CAPTURE_MAX_BYTES,
+  deadlineMs?: number,
+): string | null {
+  const hermesTarget = ".hermes/.env";
+  const openClawDatabaseTargets = new Set([
+    ".openclaw/state/openclaw.sqlite",
+    ".openclaw-data/state/openclaw.sqlite",
+  ]);
+  const openClawDatabaseCompanions = new Set(
+    [...openClawDatabaseTargets].flatMap((target) => [
+      `${target}-journal`,
+      `${target}-shm`,
+      `${target}-wal`,
+    ]),
+  );
+  let descriptor: number | null = null;
+  try {
+    descriptor = openSync(archivePath, constants.O_RDWR | constants.O_NOFOLLOW);
+    let archiveSize = fstatSync(descriptor).size;
+    let offset = 0;
+    let globalPath: string | null = null;
+    let nextPath: string | null = null;
+    const found = new Set<string>();
+    while (offset < archiveSize) {
+      assertArchiveSanitationDeadline(deadlineMs);
+      const header = readArchiveRange(descriptor, offset, TAR_BLOCK_BYTES);
+      if (!header) return "could not read the native archive";
+      if (header.every((byte) => byte === 0)) return null;
+      const size = tarHeaderSize(header);
+      if (size === null) return "the native archive has an invalid member size";
+      const dataOffset = offset + TAR_BLOCK_BYTES;
+      let nextOffset = dataOffset + Math.ceil(size / TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES;
+      if (!Number.isSafeInteger(nextOffset) || nextOffset > archiveSize) {
+        return "the native archive is truncated";
+      }
+      const type = String.fromCharCode(header[156] ?? 0);
+      const name = tarHeaderString(header, 0, 100);
+      const prefix = tarHeaderString(header, 345, 155);
+      const headerPath = prefix ? `${prefix}/${name}` : name;
+      if (type === "x" || type === "g" || type === "L" || type === "K") {
+        if (size > NATIVE_TAR_METADATA_MAX_BYTES) return "the native archive metadata is too large";
+        const metadata = readArchiveRange(descriptor, dataOffset, size);
+        if (!metadata) return "could not read the native archive metadata";
+        if (type === "x" || type === "g") {
+          const parsed = paxMetadata(metadata);
+          if (parsed === undefined) return "the native archive has invalid PAX metadata";
+          if (type === "g" && parsed.path !== null) globalPath = parsed.path;
+          if (type === "x" && parsed.path !== null) nextPath = parsed.path;
+        } else if (type === "L") {
+          nextPath = metadata.toString("utf8").replace(/\0.*$/su, "");
+          if (!nextPath) return "the native archive has an invalid GNU long path";
+        } else if (!metadata.toString("utf8").replace(/\0.*$/su, "")) {
+          return "the native archive has an invalid GNU long link";
+        }
+      } else {
+        const entry = nextPath ?? globalPath ?? headerPath;
+        nextPath = null;
+        const normalized = path.posix.normalize(entry.replace(/^\.\//u, ""));
+        if (openClawDatabaseCompanions.has(normalized)) {
+          return `the native archive contains the transient OpenClaw database companion '${normalized}'`;
+        }
+        const fileName = path.posix.basename(normalized).toLowerCase();
+        const structuredKind = nativeStructuredAuthorityKind(normalized, fileName);
+        if (
+          structuredKind ||
+          normalized === hermesTarget ||
+          openClawDatabaseTargets.has(normalized)
+        ) {
+          if (found.has(normalized)) {
+            return `the native archive contains duplicate machine-local configuration at '${normalized}'`;
+          }
+          found.add(normalized);
+          if (type !== "0" && type !== "\0" && type !== "7") {
+            return `the machine-local configuration at '${normalized}' is not a regular archive member`;
+          }
+          if (size > NATIVE_STATE_CREDENTIAL_SCAN_MAX_BYTES) {
+            return `the machine-local configuration at '${normalized}' is too large to sanitize safely`;
+          }
+          const payload = readArchiveRange(descriptor, dataOffset, size);
+          if (!payload) return `could not read the machine-local configuration at '${normalized}'`;
+          let replacement: Buffer;
+          if (normalized === hermesTarget) {
+            replacement = withoutHermesMachineLocalApiKey(payload);
+          } else if (openClawDatabaseTargets.has(normalized)) {
+            const sanitized = withoutOpenClawSqliteMachineAuthority(payload);
+            if (typeof sanitized === "string") return sanitized;
+            replacement = sanitized;
+          } else {
+            const sanitized = sanitizedStructuredAuthority(
+              payload,
+              size,
+              normalized,
+              structuredKind!,
+            );
+            if (typeof sanitized === "string") return sanitized;
+            replacement = sanitized;
+          }
+          if (replacement !== payload) {
+            if (replacement.byteLength > size) {
+              const growth = growArchiveMember(
+                descriptor,
+                header,
+                offset,
+                nextOffset,
+                archiveSize,
+                replacement.byteLength,
+                maxBytes,
+                deadlineMs,
+              );
+              archiveSize += growth;
+              nextOffset += growth;
+            }
+            assertArchiveSanitationDeadline(deadlineMs);
+            if (!writeArchiveRange(descriptor, dataOffset, replacement)) {
+              return `could not sanitize the machine-local configuration at '${normalized}'`;
+            }
+          }
+        }
+      }
+      offset = nextOffset;
+    }
+    return offset === archiveSize ? null : "the native archive is malformed";
+  } catch (error) {
+    return `could not sanitize machine-local configuration: ${error instanceof Error ? error.message : String(error)}`;
+  } finally {
+    if (descriptor !== null) closeSync(descriptor);
+  }
+}
+
+function shouldSkipNativeRawCredentialScan(fileName: string): boolean {
+  return isDependencyLockfile(fileName);
+}
+
+type DcodeSessionsDatabaseEntryRole = "database" | "sidecar" | null;
+
+const DCODE_SESSIONS_DATABASE_ENTRY = ".deepagents/.state/sessions.db";
+const DCODE_SESSIONS_DATABASE_SIDECARS = new Set(["-journal", "-shm", "-wal"]);
+
+function dcodeSessionsDatabaseEntryRole(entry: string): DcodeSessionsDatabaseEntryRole {
+  const normalized = path.posix.normalize(entry.replace(/^\.\//u, ""));
+  if (normalized === DCODE_SESSIONS_DATABASE_ENTRY) return "database";
+  for (const suffix of DCODE_SESSIONS_DATABASE_SIDECARS) {
+    if (normalized === `${DCODE_SESSIONS_DATABASE_ENTRY}${suffix}`) return "sidecar";
+  }
+  return null;
+}
+
+function isOpenClawDatabaseEntry(entry: string): boolean {
+  const normalized = path.posix.normalize(entry.replace(/^\.\//u, ""));
+  return OPENCLAW_SQLITE_CAPTURE_TARGETS.some(({ archivePath }) => archivePath === normalized);
+}
+
+function isBundledProviderProfileSchema(entry: string): boolean {
+  const normalized = path.posix.normalize(entry.replace(/^\.\//u, ""));
+  return /^\.nemoclaw\/blueprints\/[^/]+\/provider-profiles\/[^/]+\.(?:json|ya?ml)$/u.test(
+    normalized,
+  );
+}
+
+const NATIVE_DEPENDENCY_TREE_SEGMENTS = new Set([".venv", "node_modules", "site-packages", "venv"]);
+
+function isNativeDependencyTreeEntry(entry: string): boolean {
+  const normalized = path.posix.normalize(entry.replace(/^\.\//u, ""));
+  const segments = normalized.split("/");
+  return (
+    normalized.startsWith(".hermes/lazy-packages/") ||
+    segments.some((segment) => NATIVE_DEPENDENCY_TREE_SEGMENTS.has(segment))
+  );
+}
+
+function shouldScanNativeOpaqueAssignments(
+  entry: string,
+  fileName: string,
+  providerProfileSchema: boolean,
+): boolean {
+  const normalized = path.posix.normalize(entry.replace(/^\.\//u, ""));
+  const structuredKind = nativeStructuredAuthorityKind(normalized, fileName);
+  return (
+    providerProfileSchema ||
+    structuredKind !== null ||
+    fileName === ".env" ||
+    fileName.endsWith(".env") ||
+    /^\.openclaw\/agents\/[^/]+\/(?:history|session)\.log$/u.test(normalized)
+  );
+}
+
+function scanNativeTarFilePayload(
+  descriptor: number,
+  position: number,
+  size: number,
+  credentialOptions: { opaqueAssignments: boolean; sqlBindParameters: boolean },
+  npmConfig: boolean,
+  providerProfileSchema: boolean,
+  openclawConfig: boolean,
+  hermesManagedConfig: boolean,
+  privateKeyHeader: boolean,
+  dependencyBinary: boolean,
+  dcodeSidecar: boolean,
+  deadlineMs: number | undefined,
+): CredentialFindingRule | false | null | "deadline" {
+  const chunk = Buffer.allocUnsafe(NATIVE_CREDENTIAL_SCAN_CHUNK_BYTES);
+  let remaining = size;
+  let offset = position;
+  let overlap = "";
+  while (remaining > 0) {
+    if (backupDeadlineExpired(deadlineMs)) return "deadline";
+    const requested = Math.min(remaining, chunk.byteLength);
+    const count = readSync(descriptor, chunk, 0, requested, offset);
+    if (count === 0) return null;
+    if (dependencyBinary && offset === position && chunk.subarray(0, count).includes(0)) {
+      return false;
+    }
+    let raw = overlap + chunk.subarray(0, count).toString("utf8");
+    if (dcodeSidecar) raw = normalizeDcodeSessionDiagnostic(raw);
+    // Carry normalized diagnostics so an overlap cannot retain only their token assignment.
+    const nextOverlap = raw.slice(-NATIVE_CREDENTIAL_SCAN_OVERLAP_CHARS);
+    if (dcodeSidecar && remaining > count) {
+      const diagnosticStart = raw.lastIndexOf("\0");
+      if (diagnosticStart >= 0 && DCODE_QUICKJS_DIAGNOSTIC.startsWith(raw.slice(diagnosticStart))) {
+        // The next chunk completes this possible diagnostic. At EOF, scan incomplete bytes normally.
+        raw = raw.slice(0, diagnosticStart);
+      }
+    }
+    if (npmConfig && npmConfigContainsCredentialDirective(raw)) return "credential-assignment";
+    // Provider profiles describe whether injected material is secret with a
+    // boolean schema field. Mask only that declaration; an opaque string in
+    // the same field (or any other credential assignment) still fails closed.
+    const credentialScanInput = providerProfileSchema
+      ? raw.replace(
+          /^([ \t]*(?:"secret"|secret)[ \t]*:[ \t]*)(?:true|false)([ \t]*,?[ \t]*(?:#.*)?)$/gimu,
+          "$1unused$2",
+        )
+      : openclawConfig
+        ? raw.replace(/("apiKey"\s*:\s*")\$\{NVIDIA_INFERENCE_API_KEY\}(")/gu, "$1unused$2")
+        : hermesManagedConfig
+          ? // The structured scan admits these literals only in the three
+            // validated managed slots; raw scanning still catches other secrets.
+            raw
+              .replaceAll(HERMES_OPENROUTER_TEMPLATE, "unused")
+              .replaceAll(NVIDIA_INFERENCE_PLACEHOLDER, "unused")
+          : raw;
+    const matchedRule = credentialFindingRule(credentialScanInput, {
+      ...credentialOptions,
+      privateKeyHeader,
+      scannedPrefixLength: overlap.length,
+    });
+    if (matchedRule) {
+      return matchedRule;
+    }
+    overlap = nextOverlap;
+    offset += count;
+    remaining -= count;
+  }
+  return false;
+}
+
+type NativeArchiveCredentialViolation = string | { entry: string; deadlineExpired: true } | null;
+type RawTarArchiveEntries =
+  | string[]
+  | { entry: string; deadlineExpired: true }
+  | { failure: string };
+const NATIVE_ARCHIVE_INSPECTION_TIMEOUT =
+  "Native home/workspace archive inspection exceeded its deadline";
+
+function walkNativeTarMembers(
+  descriptor: number,
+  rawEntries?: string[],
+  onMember?: (
+    entry: string,
+    type: string,
+    dataOffset: number,
+    size: number,
+  ) => NativeArchiveCredentialViolation,
+  deadlineMs?: number,
+): NativeArchiveCredentialViolation {
+  const archiveSize = fstatSync(descriptor).size;
+  let offset = 0;
+  let globalPath: string | null = null;
+  let nextPath: string | null = null;
+  while (offset < archiveSize) {
+    if (backupDeadlineExpired(deadlineMs)) {
+      return { entry: rawEntries?.at(-1) ?? "native state archive", deadlineExpired: true };
+    }
+    const header = readArchiveRange(descriptor, offset, TAR_BLOCK_BYTES);
+    if (!header) return "native state credential scan";
+    if (header.every((byte) => byte === 0)) {
+      return nextPath === null ? null : "native state credential scan";
+    }
+    const size = tarHeaderSize(header);
+    if (size === null) return "native state credential scan";
+    const dataOffset = offset + TAR_BLOCK_BYTES;
+    const dataEnd = dataOffset + size;
+    const nextOffset = dataOffset + Math.ceil(size / TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES;
+    if (!Number.isSafeInteger(dataEnd) || nextOffset > archiveSize) {
+      return "native state credential scan";
+    }
+    const type = String.fromCharCode(header[156] ?? 0);
+    // Sparse formats can expand a small archive payload into an arbitrarily
+    // large logical file and bypass the bounded raw-byte credential scan.
+    if (type === "S") return "native state sparse archive entry";
+    const name = tarHeaderString(header, 0, 100);
+    const prefix = tarHeaderString(header, 345, 155);
+    const headerPath = prefix ? `${prefix}/${name}` : name;
+    if (type === "x" || type === "g" || type === "L" || type === "K") {
+      if (size > NATIVE_TAR_METADATA_MAX_BYTES) return "native state credential scan";
+      const metadata = readArchiveRange(descriptor, dataOffset, size);
+      if (!metadata) return "native state credential scan";
+      if (type === "x" || type === "g") {
+        const parsed = paxMetadata(metadata);
+        if (parsed === undefined) return "native state credential scan";
+        if (parsed.sparse) return "native state sparse archive entry";
+        if (type === "g" && parsed.path !== null) globalPath = parsed.path;
+        if (type === "x" && parsed.path !== null) nextPath = parsed.path;
+      } else if (type === "L") {
+        nextPath = metadata.toString("utf8").replace(/\0.*$/su, "");
+        if (!nextPath) return "native state credential scan";
+      } else if (!metadata.toString("utf8").replace(/\0.*$/su, "")) {
+        return "native state credential scan";
+      }
+    } else {
+      const entry = nextPath ?? globalPath ?? headerPath;
+      nextPath = null;
+      rawEntries?.push(type === "5" && !entry.endsWith("/") ? `${entry}/` : entry);
+      const violation = onMember?.(entry, type, dataOffset, size) ?? null;
+      if (violation) return violation;
+    }
+    offset = nextOffset;
+  }
+  if (backupDeadlineExpired(deadlineMs)) {
+    return { entry: rawEntries?.at(-1) ?? "native state archive", deadlineExpired: true };
+  }
+  return offset === archiveSize && nextPath === null ? null : "native state credential scan";
+}
+
+function readRawTarArchiveEntries(descriptor: number, deadlineMs?: number): RawTarArchiveEntries {
+  const entries: string[] = [];
+  const violation = walkNativeTarMembers(descriptor, entries, undefined, deadlineMs);
+  return violation === null
+    ? entries
+    : typeof violation === "string"
+      ? {
+          failure:
+            violation === "native state credential scan"
+              ? "native state archive header could not be parsed"
+              : violation,
+        }
+      : violation;
+}
+
+const BSD_TAR_LISTING_ESCAPES = new Map<number, number>([
+  [0x5c, 0x5c], // \\
+  [0x61, 0x07], // alert
+  [0x62, 0x08], // backspace
+  [0x66, 0x0c], // form feed
+  [0x6e, 0x0a], // line feed
+  [0x72, 0x0d], // carriage return
+  [0x74, 0x09], // tab
+  [0x76, 0x0b], // vertical tab
+]);
+
+/** Decode only bsdtar's documented listing escapes; reject partial or unknown escapes. */
+function decodeBsdtarListingBytes(listedName: string): Buffer | null {
+  const source = Buffer.from(listedName, "utf8");
+  const decoded = Buffer.allocUnsafe(source.length);
+  let output = 0;
+  for (let index = 0; index < source.length; index++) {
+    let byte = source[index]!;
+    if (byte === 0x5c) {
+      index++;
+      if (index >= source.length) return null;
+      const escaped = source[index]!;
+      const simple = BSD_TAR_LISTING_ESCAPES.get(escaped);
+      if (simple !== undefined) {
+        byte = simple;
+      } else {
+        if (escaped < 0x30 || escaped > 0x37 || index + 2 >= source.length) return null;
+        const middle = source[index + 1]!;
+        const last = source[index + 2]!;
+        if (middle < 0x30 || middle > 0x37 || last < 0x30 || last > 0x37) return null;
+        byte = (escaped - 0x30) * 64 + (middle - 0x30) * 8 + last - 0x30;
+        if (byte > 0xff) return null;
+        index += 2;
+      }
+    }
+    decoded[output++] = byte;
+  }
+  return decoded.subarray(0, output);
+}
+
+function nativeTarEntryMatches(
+  entry: string,
+  listed: string,
+  nameFormat: TarListingNameFormat,
+): boolean {
+  return nameFormat === "literal"
+    ? listed === entry
+    : (decodeBsdtarListingBytes(listed)?.equals(Buffer.from(entry, "utf8")) ?? false);
+}
+
+function nativeTarInventoriesMatch(
+  rawEntries: readonly string[] | null,
+  listedEntries: readonly string[],
+  nameFormat: TarListingNameFormat | null,
+): boolean {
+  if (rawEntries === null || nameFormat === null || rawEntries.length !== listedEntries.length) {
+    return false;
+  }
+  return rawEntries.every((entry, index) =>
+    nativeTarEntryMatches(entry, listedEntries[index]!, nameFormat),
+  );
+}
+
+/** Compare actual archive members with tar's bounded listing without retaining another name array. */
+export function nativeTarInventoryViolation(
+  archivePath: string,
+  listedEntries: readonly string[],
+  nameFormat: TarListingNameFormat | null,
+  deadlineMs?: number,
+): string | null {
+  const mismatch = "tar raw header inventory did not match archive listing";
+  if (nameFormat === null) return mismatch;
+  let descriptor: number | null = null;
+  let index = 0;
+  try {
+    descriptor = openSync(archivePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const violation = walkNativeTarMembers(
+      descriptor,
+      undefined,
+      (entry, type) => {
+        const listed = listedEntries[index++];
+        const rawName = type === "5" && !entry.endsWith("/") ? `${entry}/` : entry;
+        const listedName = type === "5" && listed && !listed.endsWith("/") ? `${listed}/` : listed;
+        return listedName !== undefined && nativeTarEntryMatches(rawName, listedName, nameFormat)
+          ? null
+          : mismatch;
+      },
+      deadlineMs,
+    );
+    if (violation !== null) {
+      return typeof violation === "string"
+        ? violation === "native state credential scan"
+          ? "native state archive header could not be parsed"
+          : violation
+        : "native state archive validation exceeded its deadline";
+    }
+    return index === listedEntries.length ? null : mismatch;
+  } catch {
+    return "native state archive could not be read";
+  } finally {
+    if (descriptor !== null) closeSync(descriptor);
+  }
+}
+
+function stageDescriptorArchiveCopy(
+  sourceDescriptor: number,
+  destinationPath: string,
+  deadlineMs: number,
+): void {
+  const size = fstatSync(sourceDescriptor).size;
+  if (!Number.isSafeInteger(size) || size < 0) {
+    throw new Error("Native archive fallback staging cannot inspect the archive size");
+  }
+  let capacity: { bavail: bigint; bsize: bigint };
+  try {
+    capacity = statfsSync(path.dirname(destinationPath), { bigint: true });
+  } catch {
+    throw new Error("Native archive fallback staging cannot inspect local disk capacity");
+  }
+  if (capacity.bavail < 0n || capacity.bsize <= 0n) {
+    throw new Error("Native archive fallback staging cannot inspect local disk capacity");
+  }
+  if (BigInt(size) > capacity.bavail * capacity.bsize) {
+    throw new Error("Native archive fallback staging has insufficient local disk space");
+  }
+  try {
+    const targetDescriptor = openSync(
+      destinationPath,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+      0o600,
+    );
+    try {
+      let position = 0;
+      while (position < size) {
+        if (backupDeadlineExpired(deadlineMs)) {
+          throw new Error("Native archive fallback staging exceeded the extraction deadline");
+        }
+        const chunk = readArchiveRange(
+          sourceDescriptor,
+          position,
+          Math.min(64 * 1024, size - position),
+        );
+        if (!chunk || !writeArchiveRange(targetDescriptor, position, chunk)) {
+          throw new Error("Native archive fallback staging could not copy the private archive");
+        }
+        position += chunk.byteLength;
+      }
+      if (backupDeadlineExpired(deadlineMs)) {
+        throw new Error("Native archive fallback staging exceeded the extraction deadline");
+      }
+    } finally {
+      closeSync(targetDescriptor);
+    }
+  } catch (error) {
+    rmSync(destinationPath, { force: true });
+    if (error instanceof Error && "code" in error && error.code === "ENOSPC") {
+      throw new Error("Native archive fallback staging has insufficient local disk space", {
+        cause: error,
+      });
+    }
+    throw error;
+  }
+}
+
+/** Confirm an extraction contains exactly the requested paths and their parent directories. */
+function extractedNativeMembersMatch(
+  targetRoot: string,
+  members: readonly string[],
+  deadlineMs: number,
+): boolean {
+  const missing = new Set<string>();
+  for (const member of members) {
+    let relative = member.replace(/^(?:\.\/)+/u, "").replace(/\/+$/u, "");
+    while (relative && relative !== ".") {
+      missing.add(relative);
+      relative = path.posix.dirname(relative);
+    }
+  }
+  const pending = [targetRoot];
+  try {
+    while (pending.length > 0) {
+      if (backupDeadlineExpired(deadlineMs)) {
+        throw new Error("Native archive extraction exceeded its deadline");
+      }
+      const directory = pending.pop()!;
+      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        if (backupDeadlineExpired(deadlineMs)) {
+          throw new Error("Native archive extraction exceeded its deadline");
+        }
+        const full = path.join(directory, entry.name);
+        const relative = path.relative(targetRoot, full).split(path.sep).join("/");
+        if (!missing.delete(relative)) return false;
+        if (entry.isDirectory()) pending.push(full);
+      }
+    }
+    return missing.size === 0;
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message === "Native archive extraction exceeded its deadline"
+    ) {
+      throw error;
+    }
+    return false;
+  }
+}
+
+function extractSelectedNativeArchiveMembers(
+  archiveSource: { archivePath: string } | { descriptor: number },
+  temporaryDir: string,
+  targetRoot: string,
+  members: readonly string[],
+  deadlineMs = Date.now() + NATIVE_STATE_CAPTURE_TIMEOUT_MS,
+): ReturnType<typeof spawnSync> {
+  const extractionDeadlineMs = Math.min(deadlineMs, Date.now() + NATIVE_STATE_CAPTURE_TIMEOUT_MS);
+  const memberList = path.join(temporaryDir, "members");
+  const runPass = (
+    patterns: readonly string[],
+    useStagedDescriptorCopy: boolean,
+  ): ReturnType<typeof spawnSync> => {
+    mkdirSync(targetRoot, { recursive: true, mode: 0o700 });
+    writeFileSync(memberList, Buffer.from(`${patterns.join("\0")}\0`), { mode: 0o600 });
+    let archiveDescriptor: number | null = null;
+    let shouldCloseDescriptor = false;
+    try {
+      if ("archivePath" in archiveSource) {
+        archiveDescriptor = openSync(
+          archiveSource.archivePath,
+          constants.O_RDONLY | constants.O_NOFOLLOW,
+        );
+        shouldCloseDescriptor = true;
+      } else if (useStagedDescriptorCopy) {
+        const stagedPath = path.join(temporaryDir, "archive-retry.tar");
+        stageDescriptorArchiveCopy(archiveSource.descriptor, stagedPath, extractionDeadlineMs);
+        archiveDescriptor = openSync(stagedPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+        shouldCloseDescriptor = true;
+      } else {
+        archiveDescriptor = archiveSource.descriptor;
+      }
+      const timeout = remainingBackupTimeoutMs(
+        extractionDeadlineMs,
+        NATIVE_STATE_CAPTURE_TIMEOUT_MS,
+      );
+      if (timeout === null) {
+        throw new Error("Native archive extraction exceeded its deadline");
+      }
+      return spawnSync(
+        "tar",
+        [
+          "--no-same-owner",
+          "--no-recursion",
+          "--null",
+          "-xf",
+          "-",
+          "-C",
+          targetRoot,
+          "-T",
+          memberList,
+        ],
+        {
+          stdio: [archiveDescriptor, "pipe", "pipe"],
+          timeout,
+          maxBuffer: 1024 * 1024,
+        },
+      );
+    } finally {
+      if (shouldCloseDescriptor && archiveDescriptor !== null) closeSync(archiveDescriptor);
+    }
+  };
+  const initial = runPass(members, false);
+  const needsLiteralBackslashCheck = members.some((member) => member.includes("\\"));
+  if (
+    !needsLiteralBackslashCheck ||
+    (initial.status === 0 &&
+      !initial.error &&
+      !initial.signal &&
+      extractedNativeMembersMatch(targetRoot, members, extractionDeadlineMs))
+  ) {
+    return initial;
+  }
+  rmSync(targetRoot, { recursive: true, force: true });
+  const retried = runPass(
+    members.map((member) => member.replace(/[\\*?[\]]/gu, "\\$&")),
+    true,
+  );
+  if (
+    retried.status === 0 &&
+    !retried.error &&
+    !retried.signal &&
+    !extractedNativeMembersMatch(targetRoot, members, extractionDeadlineMs)
+  ) {
+    throw new Error("Native archive extraction did not select only requested members");
+  }
+  return retried;
+}
+
+function formatNativeArchiveRefusal(entry: string, diagnostic: NativeScanDiagnostic): string {
+  const base = `Rebuild was aborted because the native state archive contains credential-bearing or uninspectable content at '${entry}'.`;
+  if (diagnostic.kind === "credential-content") {
+    const rule = diagnostic.finding?.rule ?? "credential-content";
+    if (isNativeDependencyTreeEntry(entry)) {
+      return `${base} (rule: ${rule}) Installed third-party dependency files such as package metadata or documentation can match a token pattern. Confirm no credentials are stored there, record your installed requirements, remove the flagged dependency before retrying backup or rebuild, and reinstall it after backup or rebuild succeeds; otherwise move real credentials to supported OpenShell credential storage and retry.`;
+    }
+    return `${base} (rule: ${rule}) Move credentials to supported OpenShell credential storage and retry.`;
+  }
+  const category =
+    diagnostic.kind === "sqlite-inspection"
+      ? `sqlite-inspection/${diagnostic.reason}`
+      : diagnostic.kind;
+  return `${base} (category: ${category}) Archive or file inspection could not verify that the content is credential-free. Inspect the reported path and retry.`;
+}
+
+function nativeArchiveRawCredentialViolation(
+  archivePath: string,
+  deadlineMs: number | undefined,
+  rawEntries?: string[],
+  reportDiagnostic: (diagnostic: NativeScanDiagnostic) => void = () => {},
+): NativeArchiveCredentialViolation {
+  let descriptor: number | null = null;
+  try {
+    descriptor = openSync(archivePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    return walkNativeTarMembers(
+      descriptor,
+      rawEntries,
+      (entry, type, dataOffset, size) => {
+        if (type !== "0" && type !== "\0" && type !== "7") return null;
+        const fileName = path.posix.basename(entry).toLowerCase();
+        const dcodeSessionsDatabaseRole = dcodeSessionsDatabaseEntryRole(entry);
+        // SQLite inspection of the main database does not cover unused sidecar bytes.
+        if (
+          shouldSkipNativeRawCredentialScan(fileName) ||
+          dcodeSessionsDatabaseRole === "database" ||
+          isOpenClawDatabaseEntry(entry)
+        ) {
+          return null;
+        }
+        // Dependency source is not a credential authority and generated
+        // bundles can contain accidental token-shaped bytes. Package
+        // manifests still receive a structure-aware scan below.
+        const providerProfileSchema = isBundledProviderProfileSchema(entry);
+        const dependencyTree = isNativeDependencyTreeEntry(entry);
+        const openclawConfig =
+          nativeStructuredAuthorityKind(
+            path.posix.normalize(entry.replace(/^\.\//u, "")),
+            fileName,
+          ) === "openclaw-config";
+        const hermesManagedConfig =
+          path.posix.normalize(entry.replace(/^\.\//u, "")) === HERMES_MANAGED_CONFIG;
+        const violation = scanNativeTarFilePayload(
+          descriptor!,
+          dataOffset,
+          size,
+          {
+            opaqueAssignments:
+              dcodeSessionsDatabaseRole === "sidecar" ||
+              shouldScanNativeOpaqueAssignments(entry, fileName, providerProfileSchema),
+            sqlBindParameters: dcodeSessionsDatabaseRole === "sidecar",
+          },
+          fileName === ".npmrc",
+          providerProfileSchema,
+          openclawConfig,
+          hermesManagedConfig,
+          !dependencyTree,
+          dependencyTree,
+          dcodeSessionsDatabaseRole === "sidecar",
+          deadlineMs,
+        );
+        if (violation === "deadline") return { entry, deadlineExpired: true };
+        if (violation === null) return "native state credential scan";
+        if (violation) {
+          reportDiagnostic({ kind: "credential-content", finding: { rule: violation } });
+          return entry;
+        }
+        return null;
+      },
+      deadlineMs,
+    );
+  } catch {
+    return "native state credential scan";
+  } finally {
+    if (descriptor !== null) closeSync(descriptor);
+  }
+}
+
+function nativeArchiveCredentialViolation(
+  archivePath: string,
+  entries: readonly string[],
+  deadlineMs: number | undefined,
+  reportDiagnostic: (diagnostic: NativeScanDiagnostic) => void = () => {},
+): NativeArchiveCredentialViolation {
+  const rawEntries: string[] = [];
+  const rawViolation = nativeArchiveRawCredentialViolation(
+    archivePath,
+    deadlineMs,
+    rawEntries,
+    reportDiagnostic,
+  );
+  if (rawViolation) return rawViolation;
+  if (rawEntries.length !== entries.length) return "native state credential scan";
+  const candidates: Array<{
+    entry: string;
+    fileName: string;
+    isDependencyPackage: boolean;
+    dcodeSessionsDatabaseRole: DcodeSessionsDatabaseEntryRole;
+    isOpenClawDatabase: boolean;
+    isEnv: boolean;
+    isLockfile: boolean;
+  }> = [];
+  for (const entry of new Set(rawEntries)) {
+    if (entry.endsWith("/")) continue;
+    const fileName = path.posix.basename(entry).toLowerCase();
+    const isLockfile = isDependencyLockfile(fileName);
+    const isDependencyPackage = fileName === "package.json" && isNativeDependencyTreeEntry(entry);
+    const dcodeSessionsDatabaseRole = dcodeSessionsDatabaseEntryRole(entry);
+    const isOpenClawDatabase = isOpenClawDatabaseEntry(entry);
+    const isSensitive = isSensitiveFile(fileName);
+    const isOpenClawConfig =
+      nativeStructuredAuthorityKind(path.posix.normalize(entry.replace(/^\.\//u, "")), fileName) ===
+      "openclaw-config";
+    const isHermesManagedConfig =
+      path.posix.normalize(entry.replace(/^\.\//u, "")) === HERMES_MANAGED_CONFIG;
+    const isEnv = fileName === ".env" || fileName.endsWith(".env");
+    if (
+      !isLockfile &&
+      !isDependencyPackage &&
+      dcodeSessionsDatabaseRole === null &&
+      !isOpenClawDatabase &&
+      !isEnv &&
+      !isSensitive &&
+      !isOpenClawConfig &&
+      !isHermesManagedConfig
+    ) {
+      continue;
+    }
+    candidates.push({
+      entry,
+      fileName,
+      isDependencyPackage,
+      dcodeSessionsDatabaseRole,
+      isOpenClawDatabase,
+      isEnv,
+      isLockfile,
+    });
+  }
+  if (candidates.length === 0) return null;
+  const dcodeSessionsDatabase = candidates.find(
+    ({ dcodeSessionsDatabaseRole }) => dcodeSessionsDatabaseRole === "database",
+  );
+  const orphanedDcodeSessionsDatabaseSidecar = candidates.find(
+    ({ dcodeSessionsDatabaseRole }) => dcodeSessionsDatabaseRole === "sidecar",
+  );
+  if (!dcodeSessionsDatabase && orphanedDcodeSessionsDatabaseSidecar) {
+    reportDiagnostic({ kind: "sqlite-inspection", reason: "file-access" });
+    return orphanedDcodeSessionsDatabaseSidecar.entry;
+  }
+
+  const temporary = mkdtempSync(path.join(path.dirname(archivePath), ".native-scan-"));
+  const scanRoot = path.join(temporary, "root");
+  try {
+    let extracted: ReturnType<typeof spawnSync>;
+    try {
+      extracted = extractSelectedNativeArchiveMembers(
+        { archivePath },
+        temporary,
+        scanRoot,
+        candidates.map(({ entry }) => entry),
+        deadlineMs,
+      );
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        (error.message === "Native archive extraction exceeded its deadline" ||
+          error.message === "Native archive fallback staging exceeded the extraction deadline")
+      ) {
+        return {
+          entry: candidates[0]?.entry ?? "native state credential scan",
+          deadlineExpired: true,
+        };
+      }
+      reportDiagnostic({ kind: "extraction" });
+      return candidates[0]?.entry ?? "native state credential scan";
+    }
+    if ((extracted.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
+      return {
+        entry: candidates[0]?.entry ?? "native state credential scan",
+        deadlineExpired: true,
+      };
+    }
+    if (extracted.status !== 0 || extracted.error || extracted.signal) {
+      reportDiagnostic({ kind: "extraction" });
+      return candidates[0]?.entry ?? "native state credential scan";
+    }
+    for (const candidate of candidates) {
+      if (candidate.dcodeSessionsDatabaseRole === "sidecar") continue;
+      if (candidate.dcodeSessionsDatabaseRole === "database") {
+        const containsCredential = inspectExtractedDcodeSessionsDatabase(
+          scanRoot,
+          candidate.entry,
+          (reason) => reportDiagnostic({ kind: "sqlite-inspection", reason }),
+          (finding) => reportDiagnostic({ kind: "credential-content", finding }),
+        );
+        if (containsCredential !== false) return candidate.entry;
+        continue;
+      }
+      if (candidate.isOpenClawDatabase) {
+        const containsCredential = inspectExtractedOpenClawDatabase(
+          scanRoot,
+          candidate.entry,
+          (reason) => {
+            console.error(`OpenClaw database inspection failed (${reason}).`);
+            reportDiagnostic({ kind: "sqlite-inspection", reason });
+          },
+        );
+        if (containsCredential !== false) {
+          if (containsCredential) reportDiagnostic({ kind: "credential-content" });
+          return candidate.entry;
+        }
+        continue;
+      }
+      const extractedCandidate = readExtractedNativeCredentialCandidate(scanRoot, candidate.entry);
+      if (!extractedCandidate) {
+        reportDiagnostic({ kind: "extraction" });
+        return candidate.entry;
+      }
+      if (extractedCandidate.kind === "oversize") {
+        if (
+          candidate.isLockfile ||
+          candidate.isDependencyPackage ||
+          path.posix.normalize(candidate.entry.replace(/^\.\//u, "")) === HERMES_MANAGED_CONFIG
+        )
+          return candidate.entry;
+        continue;
+      }
+      const raw = extractedCandidate.content.toString("utf8");
+      if (candidate.isLockfile) {
+        const diagnostic = dependencyLockfileDiagnostic(candidate.fileName, raw);
+        if (diagnostic) {
+          reportDiagnostic(diagnostic);
+          return candidate.entry;
+        }
+        continue;
+      }
+      if (candidate.isDependencyPackage) {
+        const diagnostic = dependencyPackageManifestDiagnostic(raw);
+        if (diagnostic) {
+          reportDiagnostic(diagnostic);
+          return candidate.entry;
+        }
+        continue;
+      }
+      if (
+        (candidate.isEnv && sanitizeEnvFileContent(raw) !== raw) ||
+        (!candidate.isEnv && !structuredContentIsCredentialFree(candidate.entry, raw))
+      ) {
+        reportDiagnostic({ kind: "credential-content" });
+        return candidate.entry;
+      }
+    }
+    return null;
+  } finally {
+    rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
+function sha256Descriptor(descriptor: number): string {
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  let position = 0;
+  for (;;) {
+    const bytesRead = readSync(descriptor, buffer, 0, buffer.byteLength, position);
+    if (bytesRead === 0) break;
+    hash.update(buffer.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+  return hash.digest("hex");
+}
+
+type OpenedNativeArchive = { descriptor: number; entries: string[] } | { error: string };
+
+function copyNativeArchiveToPrivateDescriptor(
+  sourceDescriptor: number,
+  stagingDirectory: string,
+  nativeRoot: string,
+  deadlineMs: number,
+): {
+  descriptor: number;
+  sha256: string;
+  entries: string[];
+  violations: string[];
+} {
+  const temporaryRoot = mkdtempSync(path.join(stagingDirectory, ".native-restore-"));
+  const privatePath = path.join(temporaryRoot, "archive.tar");
+  let descriptor: number | null = null;
+  try {
+    descriptor = openSync(
+      privatePath,
+      constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | constants.O_NOFOLLOW,
+      0o600,
+    );
+    const hash = createHash("sha256");
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    let position = 0;
+    for (;;) {
+      if (backupDeadlineExpired(deadlineMs)) throw new Error(NATIVE_ARCHIVE_INSPECTION_TIMEOUT);
+      const bytesRead = readSync(sourceDescriptor, buffer, 0, buffer.byteLength, position);
+      if (bytesRead === 0) break;
+      hash.update(buffer.subarray(0, bytesRead));
+      let written = 0;
+      while (written < bytesRead) {
+        written += writeSync(descriptor, buffer, written, bytesRead - written, position + written);
+      }
+      position += bytesRead;
+    }
+    let nameFormat: TarListingNameFormat | null = null;
+    const validation = validateTarEntries(
+      { filePath: privatePath },
+      nativeRoot,
+      deadlineMs,
+      undefined,
+      (format) => {
+        nameFormat = format;
+      },
+    );
+    const rawInventory = validation.safe ? readRawTarArchiveEntries(descriptor, deadlineMs) : null;
+    if (rawInventory && !Array.isArray(rawInventory) && "deadlineExpired" in rawInventory) {
+      throw new Error(NATIVE_ARCHIVE_INSPECTION_TIMEOUT);
+    }
+    const rawEntries = rawInventory;
+    const rawInventoryViolations =
+      rawEntries && !Array.isArray(rawEntries) && "failure" in rawEntries
+        ? [rawEntries.failure]
+        : validation.safe &&
+            !nativeTarInventoriesMatch(
+              Array.isArray(rawEntries) ? rawEntries : null,
+              validation.entries,
+              nameFormat,
+            )
+          ? ["tar raw header inventory did not match archive listing"]
+          : [];
+    const symlinkViolations =
+      validation.safe && rawInventoryViolations.length === 0
+        ? rejectSymlinkExtractionTraversal(
+            { filePath: privatePath },
+            validation.entries,
+            undefined,
+            deadlineMs,
+          )
+        : [];
+    const hardLinkTraversalViolations =
+      validation.safe && rawInventoryViolations.length === 0
+        ? rejectHardLinkExtractionTraversal(
+            { filePath: privatePath },
+            validation.entries,
+            deadlineMs,
+          )
+        : [];
+    const result = {
+      descriptor,
+      sha256: hash.digest("hex"),
+      entries: Array.isArray(rawEntries) ? rawEntries : validation.entries,
+      violations: [
+        ...validation.violations,
+        ...rawInventoryViolations,
+        ...symlinkViolations,
+        ...hardLinkTraversalViolations,
+      ],
+    };
+    descriptor = null;
+    return result;
+  } finally {
+    if (descriptor !== null) closeSync(descriptor);
+    rmSync(temporaryRoot, { recursive: true, force: true });
+  }
+}
+
+function openValidatedNativeArchive(
+  archivePath: string,
+  expectedSha256: string,
+  nativeRoot: string,
+  deadlineMs = Date.now() + NATIVE_STATE_CAPTURE_TIMEOUT_MS,
+): OpenedNativeArchive {
+  let sourceDescriptor: number | null = null;
+  let restoreDescriptor: number | null = null;
+  const identityError = "Native home/workspace archive identity does not match its manifest";
+  try {
+    sourceDescriptor = openSync(archivePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const sourceIdentity = fstatSync(sourceDescriptor);
+    if (!sourceIdentity.isFile()) return { error: identityError };
+    const privateArchive = copyNativeArchiveToPrivateDescriptor(
+      sourceDescriptor,
+      path.dirname(archivePath),
+      nativeRoot,
+      deadlineMs,
+    );
+    restoreDescriptor = privateArchive.descriptor;
+    if (
+      fstatSync(restoreDescriptor).size !== sourceIdentity.size ||
+      privateArchive.sha256 !== expectedSha256
+    ) {
+      return { error: identityError };
+    }
+    const finalIdentity = fstatSync(sourceDescriptor);
+    if (
+      finalIdentity.dev !== sourceIdentity.dev ||
+      finalIdentity.ino !== sourceIdentity.ino ||
+      finalIdentity.size !== sourceIdentity.size ||
+      finalIdentity.mtimeMs !== sourceIdentity.mtimeMs ||
+      finalIdentity.ctimeMs !== sourceIdentity.ctimeMs
+    ) {
+      return { error: identityError };
+    }
+    if (privateArchive.violations.length > 0) {
+      return {
+        error: `Native home/workspace archive is unsafe: ${privateArchive.violations.join("; ")}`,
+      };
+    }
+    const descriptor = restoreDescriptor;
+    restoreDescriptor = null;
+    return { descriptor, entries: privateArchive.entries };
+  } catch (error) {
+    if (error instanceof Error && error.message === NATIVE_ARCHIVE_INSPECTION_TIMEOUT) {
+      return { error: NATIVE_ARCHIVE_INSPECTION_TIMEOUT };
+    }
+    const code =
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      typeof error.code === "string" &&
+      /^[A-Z0-9_]+$/.test(error.code)
+        ? ` (${error.code})`
+        : "";
+    return {
+      error: `Native home/workspace archive is missing or unreadable${code}`,
+    };
+  } finally {
+    if (sourceDescriptor !== null) closeSync(sourceDescriptor);
+    if (restoreDescriptor !== null) closeSync(restoreDescriptor);
+  }
+}
+
+/**
+ * Inspect a digest-bound native-state archive through a private extraction.
+ * The temporary tree is removed before this function returns.
+ */
+function rejectNativeStateInspection(message: string): never {
+  throw new Error(message);
+}
+
+export function inspectNativeSandboxState<T>(
+  backupPath: string,
+  inspect: (nativeRoot: string) => T,
+  member?: string,
+): T {
+  const manifest = readManifest(backupPath);
+  if (!manifest?.nativeState || manifest.version !== MANIFEST_VERSION) {
+    rejectNativeStateInspection(
+      "Backup does not contain a supported complete native home/workspace archive",
+    );
+  }
+  const archivePath = path.join(backupPath, manifest.nativeState.archive);
+  const openedArchive = openValidatedNativeArchive(
+    archivePath,
+    manifest.nativeState.sha256,
+    manifest.nativeState.root,
+  );
+  if ("error" in openedArchive) rejectNativeStateInspection(openedArchive.error);
+  const temporary = mkdtempSync(path.join(backupPath, ".native-inspect-"));
+  const extractionRoot = path.join(temporary, "root");
+  try {
+    mkdirSync(extractionRoot, { mode: 0o700 });
+    let result: ReturnType<typeof spawnSync>;
+    if (member !== undefined) {
+      const normalizedMember = path.posix.normalize(member.replace(/^\.\//u, ""));
+      if (
+        normalizedMember === "." ||
+        path.posix.isAbsolute(normalizedMember) ||
+        normalizedMember === ".." ||
+        normalizedMember.startsWith("../")
+      ) {
+        throw new Error("Native home/workspace inspection member is invalid");
+      }
+      const matchingEntries = openedArchive.entries.filter((entry) => {
+        const normalizedEntry = path.posix
+          .normalize(entry.replace(/^\.\//u, ""))
+          .replace(/\/$/u, "");
+        return (
+          normalizedEntry === normalizedMember || normalizedEntry.startsWith(`${normalizedMember}/`)
+        );
+      });
+      if (matchingEntries.length === 0) {
+        mkdirSync(path.join(extractionRoot, normalizedMember), {
+          recursive: true,
+          mode: 0o700,
+        });
+        return inspect(extractionRoot);
+      }
+      result = extractSelectedNativeArchiveMembers(
+        { descriptor: openedArchive.descriptor },
+        temporary,
+        extractionRoot,
+        matchingEntries,
+      );
+    } else {
+      result = spawnSync("tar", ["--no-same-owner", "-xf", "-", "-C", extractionRoot], {
+        stdio: [openedArchive.descriptor, "pipe", "pipe"],
+        timeout: NATIVE_STATE_CAPTURE_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+      });
+    }
+    if (result.status !== 0 || result.error || result.signal) {
+      const detail =
+        result.error?.message ??
+        (result.signal
+          ? `signal ${result.signal}`
+          : result.stderr?.toString().trim() || `exit ${String(result.status)}`);
+      throw new Error(
+        `Native home/workspace archive could not be extracted for inspection: ${detail.substring(0, 240)}`,
+      );
+    }
+    return inspect(extractionRoot);
+  } finally {
+    closeSync(openedArchive.descriptor);
+    rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
+export function nativeStateCaptureMaxBytes(
+  backupPath: string,
+  override?: number,
+  concurrentCopies = 1,
+): number {
+  if (!Number.isSafeInteger(concurrentCopies) || concurrentCopies <= 0) {
+    throw new Error("Native state capture concurrent-copy count must be a positive integer");
+  }
+  if (override !== undefined) {
+    if (
+      !Number.isSafeInteger(override) ||
+      override <= 0 ||
+      override > NATIVE_STATE_CAPTURE_MAX_BYTES
+    ) {
+      throw new Error(
+        `Native state capture limit must be an integer between 1 and ${NATIVE_STATE_CAPTURE_MAX_BYTES}`,
+      );
+    }
+  }
+  const stats = statfsSync(backupPath, { bigint: true });
+  const available = stats.bavail * stats.bsize;
+  const reserve = BigInt(NATIVE_STATE_CAPTURE_RESERVE_BYTES);
+  const bounded = available > reserve ? available - reserve : 0n;
+  const configuredMaximum = BigInt(override ?? NATIVE_STATE_CAPTURE_MAX_BYTES);
+  const maximumPerCopy = configuredMaximum / BigInt(concurrentCopies);
+  const availablePerCopy = bounded / BigInt(concurrentCopies);
+  return Number(availablePerCopy > maximumPerCopy ? maximumPerCopy : availablePerCopy);
+}
+
+function capturePreparedNativeState(
+  source: NonNullable<BackupOptions["nativeStateSource"]>,
+  archiveDescriptor: number,
+  maxBytes: number,
+  timeoutMs: number,
+  agentName: string,
+): ReturnType<typeof spawnSync> {
+  source.assertCurrent();
+  const sourceStat = lstatSync(source.directory);
+  if (!sourceStat.isDirectory() || sourceStat.isSymbolicLink()) {
+    throw new Error("Prepared stopped native state root is not a directory");
+  }
+  const sqliteStage = mkdtempSync(path.join(os.tmpdir(), "nemoclaw-openclaw-sqlite-copy-"));
+  try {
+    const materializationStartedAt = Date.now();
+    for (const target of OPENCLAW_SQLITE_CAPTURE_TARGETS) {
+      const remainingMs = timeoutMs - (Date.now() - materializationStartedAt);
+      if (remainingMs <= 0) throw new Error("Prepared native-state SQLite capture timed out");
+      const result = spawnSync(
+        process.execPath,
+        [
+          "--no-warnings",
+          "-e",
+          OPENCLAW_SQLITE_COPY_SCRIPT,
+          source.directory,
+          target.archivePath,
+          path.join(sqliteStage, target.stageName),
+        ],
+        { stdio: "ignore", timeout: remainingMs },
+      );
+      if (result.status !== 0 || result.error || result.signal) {
+        throw new Error("Could not materialize a consistent private OpenClaw database copy");
+      }
+    }
+    const remainingMs = timeoutMs - (Date.now() - materializationStartedAt);
+    if (remainingMs <= 0) throw new Error("Prepared native-state SQLite capture timed out");
+    // GNU tar can emit each hard-linked file as independent archive content
+    // without following symbolic links (`--hard-dereference` is hard-link-only).
+    // BSD tar cannot, so stage a metadata-preserving private copy there; cp does
+    // not preserve hard-link identity unless explicitly requested to do so.
+    return spawnSync(
+      "bash",
+      [
+        "-o",
+        "pipefail",
+        "-c",
+        [
+          "source=$1",
+          "sqlite_stage=$2",
+          "exclude_openclaw_plugin_deps=${3:-}",
+          "exclude_hermes_cache=${4:-}",
+          "if tar --hard-dereference -cf - --files-from /dev/null >/dev/null 2>&1; then",
+          `  set -- tar -C "$source" --hard-dereference ${nativeStateCaptureTarExcludes(agentName)} '--transform=s|^modern$|./.openclaw/state/openclaw.sqlite|' '--transform=s|^legacy$|./.openclaw-data/state/openclaw.sqlite|' -cf - .`,
+          '  [ ! -f "$sqlite_stage/modern" ] || set -- "$@" -C "$sqlite_stage" modern',
+          '  [ ! -f "$sqlite_stage/legacy" ] || set -- "$@" -C "$sqlite_stage" legacy',
+          '  "$@"',
+          "else",
+          '  stage=$(mktemp -d "${TMPDIR:-/tmp}/nemoclaw-stopped-native-capture.XXXXXX")',
+          '  cleanup_stage() { find -P "$stage" -type d -exec chmod -- u+rwx {} \\; 2>/dev/null || :; rm -rf -- "$stage"; }',
+          "  trap cleanup_stage EXIT HUP INT TERM",
+          '  cp -RpP "$source/." "$stage/" || { cleanup_stage; exit 1; }',
+          '  rm -f -- "$stage/.nemoclaw/config.json"',
+          '  rm -rf -- "$stage/.nemoclaw/blueprints"',
+          '  rm -f -- "$stage/.openclaw/.nemoclaw-post-upgrade-doctor"',
+          '  rm -rf -- "$stage/.openclaw.update-captures" "$stage/.openclaw-data.update-captures"',
+          PRUNE_STAGED_CACHE_SHELL_FN,
+          '  if [ "$exclude_openclaw_plugin_deps" = 1 ]; then',
+          '    prune_staged_cache "$stage/.openclaw" plugin-runtime-deps || { cleanup_stage; exit 1; }',
+          '    prune_staged_cache "$stage/.openclaw-data" plugin-runtime-deps || { cleanup_stage; exit 1; }',
+          "  fi",
+          '  if [ "$exclude_hermes_cache" = 1 ]; then',
+          '    prune_staged_cache "$stage" .cache || { cleanup_stage; exit 1; }',
+          "  fi",
+          '  rm -rf -- "$stage"/.openclaw/agents/main/sessions/nemoclaw-onboard-warmup-*',
+          '  rm -f -- "$stage/.openclaw/state/openclaw.sqlite"*',
+          '  rm -f -- "$stage/.openclaw-data/state/openclaw.sqlite"*',
+          '  if [ -f "$sqlite_stage/modern" ]; then mkdir -p "$stage/.openclaw/state"; cp -p "$sqlite_stage/modern" "$stage/.openclaw/state/openclaw.sqlite"; fi',
+          '  if [ -f "$sqlite_stage/legacy" ]; then mkdir -p "$stage/.openclaw-data/state"; cp -p "$sqlite_stage/legacy" "$stage/.openclaw-data/state/openclaw.sqlite"; fi',
+          '  rm -f -- "$stage/.hermes/gateway.pid"',
+          '  rm -f -- "$stage/.hermes/runtime/gateway.pid"',
+          '  rm -f -- "$stage/.hermes/runtime/gateway.lock"',
+          '  tar -C "$stage" -cf - -- .',
+          "  tar_status=$?",
+          "  cleanup_stage",
+          '  exit "$tar_status"',
+          "fi",
+        ].join("\n") + ' | head -c "$NEMOCLAW_NATIVE_CAPTURE_LIMIT_PLUS_ONE"',
+        "nemoclaw-stopped-native-capture",
+        source.directory,
+        sqliteStage,
+        agentName === "openclaw" ? "1" : "0",
+        agentName === "hermes" ? "1" : "0",
+      ],
+      {
+        env: {
+          ...process.env,
+          COPYFILE_DISABLE: "1",
+          NEMOCLAW_NATIVE_CAPTURE_LIMIT_PLUS_ONE: String(maxBytes + 1),
+        },
+        stdio: ["ignore", archiveDescriptor, "pipe"],
+        timeout: remainingMs,
+        maxBuffer: 1024 * 1024,
+      },
+    );
+  } finally {
+    rmSync(sqliteStage, { recursive: true, force: true });
+  }
+}
+
+function remainingBackupTimeoutMs(
+  deadlineMs: number | undefined,
+  maximumMs: number,
+): number | null {
+  if (deadlineMs === undefined) return maximumMs;
+  const remainingMs = Math.floor(deadlineMs - Date.now());
+  return remainingMs > 0 ? Math.min(maximumMs, remainingMs) : null;
+}
+
+function backupDeadlineExpired(deadlineMs: number | undefined): boolean {
+  return deadlineMs !== undefined && (!Number.isFinite(deadlineMs) || deadlineMs <= Date.now());
+}
+
+function withSshCleanupResult<T extends BackupResult | RestoreResult>({
+  result,
+  cleanupError,
+}: TempSshConfigRunResult<T>): T {
+  return cleanupError
+    ? {
+        ...result,
+        success: false,
+        ...("unreachable" in result ? { unreachable: false } : {}),
+        // A failed SSH cleanup must be repaired before another capture attempt.
+        ...("nativeChurn" in result ? { nativeChurn: false } : {}),
+        error: [result.error, `${cleanupError.message}. Remove that directory before retrying.`]
+          .filter(Boolean)
+          .join(" "),
+      }
+    : result;
+}
+
+/** Capture one opaque archive of the OpenShell-owned native home/workspace. */
+function backupNativeSandboxState(
+  sandboxName: string,
+  options: BackupOptions,
+  onDirectoryCreated: (backupPath: string) => void,
+): BackupResult {
+  if (backupDeadlineExpired(options.deadlineMs)) {
+    return nativeStateFailure("Sandbox backup deadline expired before backup started", true);
+  }
+  const sandbox = registry.getSandbox(sandboxName);
+  const agentName = sandbox?.agent || "openclaw";
+  const agent = loadAgent(agentName);
+  const authority = normalizeSnapshotBackupAuthority(options);
+  if (authority.error) return nativeStateFailure(authority.error);
+
+  const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const backupPath = path.join(REBUILD_BACKUPS_DIR, sandboxName, timestamp);
+  if (existsSync(backupPath))
+    return nativeStateFailure(`Snapshot path '${backupPath}' already exists; retry the backup.`);
+  rejectSymlinksOnPath(backupPath);
+  mkdirSync(path.dirname(backupPath), { recursive: true, mode: 0o700 });
+  // Claim only a new leaf so failure cleanup cannot remove a concurrent backup.
+  mkdirSync(backupPath, { mode: 0o700 });
+  onDirectoryCreated(backupPath);
+  rejectSymlinksOnPath(backupPath);
+
+  let temporary: ReturnType<typeof createTempSshConfig> | null = null;
+  const capture = (): BackupResult => {
+    let rootResult: { root: string } | { error: string; unreachable: boolean };
+    if (options.nativeStateSource) {
+      const root = options.nativeStateSource.root;
+      rootResult =
+        path.posix.isAbsolute(root) && root === path.posix.normalize(root) && root !== "/"
+          ? { root }
+          : {
+              error: "Prepared stopped native state has an invalid persistence root",
+              unreachable: false,
+            };
+    } else {
+      const sshConfigTimeoutMs = remainingBackupTimeoutMs(
+        options.deadlineMs,
+        OPENSHELL_PROBE_TIMEOUT_MS,
+      );
+      if (sshConfigTimeoutMs === null) {
+        rmSync(backupPath, { recursive: true, force: true });
+        return nativeStateFailure("Sandbox backup deadline expired before SSH discovery", true);
+      }
+      const sshConfig = getSshConfig(sandboxName, { timeoutMs: sshConfigTimeoutMs });
+      if (!sshConfig) {
+        rmSync(backupPath, { recursive: true, force: true });
+        return nativeStateFailure("Could not get SSH configuration for native state capture", true);
+      }
+      temporary = createTempSshConfig(sshConfig, "nemoclaw-native-state-");
+      const rootTimeoutMs = remainingBackupTimeoutMs(options.deadlineMs, 30_000);
+      if (rootTimeoutMs === null) {
+        rmSync(backupPath, { recursive: true, force: true });
+        return nativeStateFailure("Sandbox backup deadline expired before native-root discovery");
+      }
+      rootResult = resolveNativeStateRoot(temporary.file, sandboxName, undefined, rootTimeoutMs);
+    }
+    if ("error" in rootResult) {
+      rmSync(backupPath, { recursive: true, force: true });
+      return nativeStateFailure(rootResult.error, rootResult.unreachable);
+    }
+    let maxBytes: number;
+    try {
+      maxBytes = nativeStateCaptureMaxBytes(backupPath, options.nativeStateCaptureMaxBytes);
+    } catch (error) {
+      rmSync(backupPath, { recursive: true, force: true });
+      const detail = error instanceof Error ? error.message : String(error);
+      return nativeStateFailure(
+        `Could not determine a safe native home/workspace capture limit: ${detail}`,
+      );
+    }
+    if (maxBytes === 0) {
+      rmSync(backupPath, { recursive: true, force: true });
+      return nativeStateFailure(
+        `Native home/workspace capture has no space available after the ${NATIVE_STATE_CAPTURE_RESERVE_BYTES}-byte safety reserve. Free backup-disk space and retry.`,
+      );
+    }
+
+    const archivePath = path.join(backupPath, NATIVE_STATE_ARCHIVE);
+    const archiveFd = openSync(
+      archivePath,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+      0o600,
+    );
+    let result: ReturnType<typeof spawnSync>;
+    try {
+      const captureTimeoutMs = remainingBackupTimeoutMs(
+        options.deadlineMs,
+        NATIVE_STATE_CAPTURE_TIMEOUT_MS,
+      );
+      if (captureTimeoutMs === null) {
+        rmSync(backupPath, { recursive: true, force: true });
+        return nativeStateFailure("Sandbox backup deadline expired before native-state capture");
+      }
+      if (options.nativeStateSource) {
+        result = capturePreparedNativeState(
+          options.nativeStateSource,
+          archiveFd,
+          maxBytes,
+          captureTimeoutMs,
+          agentName,
+        );
+      } else {
+        if (!temporary) throw new Error("Native state SSH configuration is unavailable");
+        // The SSH command runs as the sandbox user. Freeze every other process
+        // owned by that user before reading the complete native tree. Materialize
+        // any OpenClaw database plus committed WAL state into a private standalone
+        // copy, then stream that copy with the other process-quiescent files.
+        // Keep the SSH ancestry live so the archive can stream, and always resume
+        // processes through the EXIT trap, including tar failures and signals.
+        const command = [
+          "set -eu",
+          `root=${shellQuote(rootResult.root)}`,
+          '{ [ -d "$root" ] && [ ! -L "$root" ]; } || exit 20',
+          'db_stage=$(mktemp -d "${TMPDIR:-/tmp}/nemoclaw-openclaw-sqlite-copy.XXXXXX")',
+          "uid=$(id -u)",
+          "self=$$",
+          'ancestors=" $self "',
+          "cursor=$PPID",
+          'while [ "$cursor" -gt 1 ] 2>/dev/null; do ancestors="$ancestors$cursor "; parent=""; { while IFS=":" read -r key value; do if [ "$key" = "PPid" ]; then set -- $value; parent=${1:-}; break; fi; done; } 2>/dev/null < "/proc/$cursor/status" || break; cursor=$parent; [ -n "$cursor" ] || break; done',
+          // A foreign or vanished final PID is normal; do not let its failed UID
+          // comparison become the function status under set -e.
+          'collect_candidates() { candidates=""; for proc in /proc/[0-9]*; do pid=${proc##*/}; case "$ancestors" in *" $pid "*) continue ;; esac; owner=""; while IFS=":" read -r key value; do if [ "$key" = "Uid" ]; then set -- $value; owner=${1:-}; break; fi; done 2>/dev/null < "$proc/status" || :; [ "$owner" = "$uid" ] && candidates="$candidates $pid"; done; return 0; }',
+          'stopped=""',
+          'resume() { [ -z "$stopped" ] || kill -CONT $stopped 2>/dev/null || :; rm -rf -- "$db_stage"; }',
+          "trap resume EXIT HUP INT TERM",
+          "quiesce_pass=0",
+          'while :; do collect_candidates; newly_stopped=""; for pid in $candidates; do case " $stopped " in *" $pid "*) ;; *) if kill -STOP "$pid" 2>/dev/null; then stopped="$stopped $pid"; newly_stopped=1; fi ;; esac; done; [ -n "$newly_stopped" ] || break; quiesce_pass=$((quiesce_pass + 1)); [ "$quiesce_pass" -lt 10 ] || exit 21; done',
+          // A group leader can be a zombie while sibling threads still run.
+          // Require every remaining task to be stopped or exited before capture.
+          'for pid in $stopped; do attempts=0; while [ -d "/proc/$pid" ]; do pending=""; observed=""; for task in /proc/$pid/task/[0-9]*; do [ -d "$task" ] || continue; observed=1; state=""; { while IFS=":" read -r key value; do if [ "$key" = "State" ]; then set -- $value; state=${1:-}; break; fi; done; } 2>/dev/null < "$task/status" || { [ ! -d "$task" ] && continue; }; case "$state" in T*|Z*|X*|x*) ;; *) pending=1 ;; esac; done; [ -n "$observed" ] || { [ ! -d "/proc/$pid" ] && break; pending=1; }; [ -n "$pending" ] || break; attempts=$((attempts + 1)); [ "$attempts" -lt 100 ] || exit 21; sleep 0.01; done; done',
+          "collect_candidates",
+          'for pid in $candidates; do case " $stopped " in *" $pid "*) ;; *) exit 21 ;; esac; done',
+          'if [ -e "$root/.openclaw/state/openclaw.sqlite" ] || [ -L "$root/.openclaw/state/openclaw.sqlite" ] || [ -e "$root/.openclaw-data/state/openclaw.sqlite" ] || [ -L "$root/.openclaw-data/state/openclaw.sqlite" ]; then command -v node >/dev/null 2>&1 || exit 22; node --no-warnings -e ' +
+            shellQuote(OPENCLAW_SQLITE_COPY_SCRIPT) +
+            ' "$root" .openclaw/state/openclaw.sqlite "$db_stage/modern" || exit 22; node --no-warnings -e ' +
+            shellQuote(OPENCLAW_SQLITE_COPY_SCRIPT) +
+            ' "$root" .openclaw-data/state/openclaw.sqlite "$db_stage/legacy" || exit 22; fi',
+          // Expand hard links into independent file content without following
+          // symbolic links; GNU tar's --hard-dereference is hard-link-only.
+          `set -- tar -C "$root" --hard-dereference ${nativeStateCaptureTarExcludes(agentName)} '--transform=s|^modern$|./.openclaw/state/openclaw.sqlite|' '--transform=s|^legacy$|./.openclaw-data/state/openclaw.sqlite|' -cf - .`,
+          '[ ! -f "$db_stage/modern" ] || set -- "$@" -C "$db_stage" modern',
+          '[ ! -f "$db_stage/legacy" ] || set -- "$@" -C "$db_stage" legacy',
+          '"$@"',
+        ].join("; ");
+        result = spawnSync(
+          "bash",
+          [
+            "-o",
+            "pipefail",
+            "-c",
+            '"$@" | head -c "$NEMOCLAW_NATIVE_CAPTURE_LIMIT_PLUS_ONE"',
+            "nemoclaw-native-capture",
+            "ssh",
+            ...sshArgs(temporary.file, sandboxName),
+            command,
+          ],
+          {
+            env: {
+              ...process.env,
+              NEMOCLAW_NATIVE_CAPTURE_LIMIT_PLUS_ONE: String(maxBytes + 1),
+            },
+            stdio: ["ignore", archiveFd, "pipe"],
+            timeout: captureTimeoutMs,
+            maxBuffer: 1024 * 1024,
+          },
+        );
+      }
+    } catch (error) {
+      rmSync(backupPath, { recursive: true, force: true });
+      return nativeStateFailure(
+        `Native home/workspace capture failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      closeSync(archiveFd);
+    }
+    const archiveSize = statSync(archivePath).size;
+    if (archiveSize > maxBytes) {
+      rmSync(backupPath, { recursive: true, force: true });
+      return nativeStateFailure(
+        `Native home/workspace capture exceeded the ${maxBytes}-byte backup-space limit. Free backup-disk space or reduce the native home, then retry.`,
+      );
+    }
+    if (result.status !== 0 || result.error || result.signal || archiveSize === 0) {
+      const detail =
+        result.error?.message ??
+        (result.signal
+          ? `signal ${result.signal}`
+          : result.stderr?.toString().trim() || `exit ${String(result.status)}`);
+      rmSync(backupPath, { recursive: true, force: true });
+      const changedDuringRead =
+        !options.nativeStateSource &&
+        result.status === 1 &&
+        /file changed as we read it/iu.test(result.stderr?.toString() ?? "");
+      // Exit 21 is the quiesce guard: the booting sandbox kept spawning or
+      // forking same-UID processes while the capture froze the tree, so no
+      // consistent filesystem boundary existed to archive. This is a transient
+      // boot condition, not a transport failure or an audit rejection, so it is
+      // surfaced separately for the stopped-sandbox backup flow to retry.
+      const nativeChurn = !options.nativeStateSource && result.status === 21 && !result.signal;
+      return nativeStateFailure(
+        changedDuringRead
+          ? "Native home/workspace capture changed while it was read after quiescing; no backup was published. Retry after stopping the sandbox."
+          : `Native home/workspace capture failed: ${detail.substring(0, 240)}`,
+        !options.nativeStateSource && isSshTransportFailure(result),
+        nativeChurn,
+      );
+    }
+    if (backupDeadlineExpired(options.deadlineMs)) {
+      rmSync(backupPath, { recursive: true, force: true });
+      return nativeStateFailure("Native home/workspace capture exceeded the backup deadline");
+    }
+    // Reject sparse encodings with the bounded raw parser before invoking the
+    // platform tar. GNU tar and bsdtar diagnose malformed or unsupported sparse
+    // fixtures differently, but the security boundary must be deterministic.
+    const rawArchiveViolation = nativeArchiveRawCredentialViolation(
+      archivePath,
+      options.deadlineMs,
+    );
+    if (rawArchiveViolation && typeof rawArchiveViolation !== "string") {
+      rmSync(backupPath, { recursive: true, force: true });
+      return nativeStateFailure(
+        agentName === "langchain-deepagents-code"
+          ? formatDcodeScanDiagnostic(rawArchiveViolation.entry, { kind: "deadline-expiry" })
+          : `Native archive credential scan exceeded the backup deadline at '${rawArchiveViolation.entry}'`,
+      );
+    }
+    if (rawArchiveViolation === "native state sparse archive entry") {
+      rmSync(backupPath, { recursive: true, force: true });
+      return nativeStateFailure(`Native state archive validation failed: ${rawArchiveViolation}`);
+    }
+    let nameFormat: TarListingNameFormat | null = null;
+    const validation = validateTarEntries(
+      { filePath: archivePath },
+      rootResult.root,
+      options.deadlineMs,
+      undefined,
+      (format) => {
+        nameFormat = format;
+      },
+    );
+    const rawInventoryViolation = validation.safe
+      ? nativeTarInventoryViolation(archivePath, validation.entries, nameFormat, options.deadlineMs)
+      : null;
+    if (!validation.safe || rawInventoryViolation) {
+      rmSync(backupPath, { recursive: true, force: true });
+      return nativeStateFailure(
+        `Native state archive validation failed: ${rawInventoryViolation ?? validation.violations.join("; ")}`,
+      );
+    }
+    const nativeArchiveCounts = { directories: 0, files: 0 };
+    const symlinkTraversalViolations = rejectSymlinkExtractionTraversal(
+      { filePath: archivePath },
+      validation.entries,
+      nativeArchiveCounts,
+      options.deadlineMs,
+    );
+    if (symlinkTraversalViolations.length > 0) {
+      rmSync(backupPath, { recursive: true, force: true });
+      return nativeStateFailure(
+        `Native state archive validation failed: ${symlinkTraversalViolations.join("; ")}`,
+      );
+    }
+    const hardLinkViolations = rejectHardLinks({ filePath: archivePath }, options.deadlineMs);
+    if (hardLinkViolations.length > 0) {
+      rmSync(backupPath, { recursive: true, force: true });
+      return nativeStateFailure(
+        `Native state archive validation failed: ${hardLinkViolations.join("; ")}`,
+      );
+    }
+    const sanitationFailure = sanitizeMachineLocalArchiveConfig(
+      archivePath,
+      maxBytes,
+      options.deadlineMs,
+    );
+    if (sanitationFailure) {
+      rmSync(backupPath, { recursive: true, force: true });
+      return nativeStateFailure(`Native state archive sanitation failed: ${sanitationFailure}`);
+    }
+    let scanDiagnostic: NativeScanDiagnostic = { kind: "archive-inspection" };
+    const credentialViolation = nativeArchiveCredentialViolation(
+      archivePath,
+      validation.entries,
+      options.deadlineMs,
+      (diagnostic) => {
+        scanDiagnostic = diagnostic;
+      },
+    );
+    if (credentialViolation) {
+      rmSync(backupPath, { recursive: true, force: true });
+      if (typeof credentialViolation !== "string") {
+        return nativeStateFailure(
+          agentName === "langchain-deepagents-code"
+            ? formatDcodeScanDiagnostic(credentialViolation.entry, { kind: "deadline-expiry" })
+            : `Native archive credential scan exceeded the backup deadline at '${credentialViolation.entry}'`,
+        );
+      }
+      return nativeStateFailure(
+        agentName === "langchain-deepagents-code"
+          ? formatDcodeScanDiagnostic(credentialViolation, scanDiagnostic)
+          : formatNativeArchiveRefusal(credentialViolation, scanDiagnostic),
+      );
+    }
+    if (backupDeadlineExpired(options.deadlineMs)) {
+      const deadlineFailure =
+        agentName === "langchain-deepagents-code"
+          ? formatDcodeScanDiagnostic("native state archive", { kind: "deadline-expiry" })
+          : "Native archive validation exceeded the backup deadline";
+      if (!options.deferSanitizationDeadlineCleanup) {
+        rmSync(backupPath, { recursive: true, force: true });
+        return nativeStateFailure(deadlineFailure);
+      }
+      const incompleteManifest: RebuildManifest = {
+        version: MANIFEST_VERSION,
+        sandboxName,
+        timestamp,
+        agentType: agentName,
+        agentVersion: sandbox?.agentVersion || null,
+        expectedVersion: agent.expectedVersion,
+        nativeState: {
+          root: rootResult.root,
+          archive: NATIVE_STATE_ARCHIVE,
+          sha256: sha256File(archivePath),
+        },
+        backupPath,
+        blueprintDigest: computeBlueprintDigest(),
+        backupComplete: false,
+        ...authority,
+      };
+      writeManifest(backupPath, incompleteManifest);
+      return {
+        ...nativeStateFailure(deadlineFailure),
+        manifest: incompleteManifest,
+      };
+    }
+
+    const manifest: RebuildManifest = {
+      version: MANIFEST_VERSION,
+      sandboxName,
+      timestamp,
+      agentType: agentName,
+      agentVersion: sandbox?.agentVersion || null,
+      expectedVersion: agent.expectedVersion,
+      nativeState: {
+        root: rootResult.root,
+        archive: NATIVE_STATE_ARCHIVE,
+        sha256: sha256File(archivePath),
+      },
+      backupPath,
+      blueprintDigest: computeBlueprintDigest(),
+      backupComplete: options.deferCompletionPublication !== true,
+      ...authority,
+    };
+    const publicationError = validateSnapshotPublication(backupPath, () => {
+      if (backupDeadlineExpired(options.deadlineMs)) {
+        throw new Error("sandbox backup deadline expired");
+      }
+      options.nativeStateSource?.assertCurrent();
+      options.validateBeforePublish?.();
+      if (backupDeadlineExpired(options.deadlineMs)) {
+        throw new Error("sandbox backup deadline expired");
+      }
+    });
+    if (publicationError) return nativeStateFailure(publicationError);
+    try {
+      writeManifest(backupPath, manifest);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      try {
+        rmSync(backupPath, { recursive: true, force: true });
+      } catch (cleanupError) {
+        return nativeStateFailure(
+          `Could not publish the native home/workspace backup manifest: ${detail}. The incomplete backup remains at '${backupPath}' because cleanup failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+        );
+      }
+      return nativeStateFailure(
+        `Could not publish the native home/workspace backup manifest: ${detail}. The incomplete backup was removed.`,
+      );
+    }
+    return {
+      success: true,
+      manifest,
+      nativeArchiveCounts,
+      backedUpDirs: ["."],
+      failedDirs: [],
+      backedUpFiles: [],
+      failedFiles: [],
+    };
+  };
+  return withSshCleanupResult(runWithTempSshConfigCleanup(() => temporary, capture));
 }
 
 export function backupSandboxState(sandboxName: string, options: BackupOptions = {}): BackupResult {
-  const sb = registry.getSandbox(sandboxName);
-  const agentName = sb?.agent || "openclaw";
-  const agent = loadAgent(agentName);
-  const dir = agent.configPaths.dir;
-  const stateDirs = agent.backupStateDirs;
-  const stateDirPrefixes = agent.backupStateDirPrefixes;
-  const hasBackupDirectories = hasStateDirectorySources(stateDirs, stateDirPrefixes);
-  const stateFiles = normalizeStateFileSpecs(agent.stateFiles);
-  _log(
-    `backupSandboxState: agent=${agentName}, dir=${dir}, stateDirs=[${stateDirs.join(",")}], stateDirPrefixes=[${stateDirPrefixes.join(",")}], stateFiles=[${stateFiles.map((f) => f.path).join(",")}]`,
-  );
-
-  const snapshotAuthority = normalizeSnapshotBackupAuthority(options);
-  if (snapshotAuthority.error) {
-    return {
-      success: false,
-      backedUpDirs: [],
-      failedDirs: [],
-      backedUpFiles: [],
-      failedFiles: [],
-      error: snapshotAuthority.error,
-    };
-  }
-
-  const openClawMetadata = resolveOpenClawBackupMetadata(agentName, sb, dir);
-  if (openClawMetadata.error) {
-    return {
-      success: false,
-      backedUpDirs: [],
-      failedDirs: [],
-      backedUpFiles: [],
-      failedFiles: [],
-      error: openClawMetadata.error,
-    };
-  }
-
-  // Validate user-supplied name and check for conflicts BEFORE creating any
-  // files on disk.
-  const existingBackups = listBackups(sandboxName);
-  // Preserve empty strings so `--name ""` hits validateSnapshotName and fails
-  // with a clear error instead of silently creating an unnamed snapshot.
-  const providedName = options.name ?? null;
-  if (providedName !== null) {
-    const validationError = validateSnapshotName(providedName);
-    if (validationError) {
-      return {
-        success: false,
-        backedUpDirs: [],
-        failedDirs: [],
-        backedUpFiles: [],
-        failedFiles: [],
-        error: validationError,
-      };
-    }
-    const conflict = existingBackups.find((b) => b.name === providedName);
-    if (conflict) {
-      return {
-        success: false,
-        backedUpDirs: [],
-        failedDirs: [],
-        backedUpFiles: [],
-        failedFiles: [],
-        error:
-          `Snapshot name '${providedName}' already exists for '${sandboxName}' ` +
-          `(at ${conflict.timestamp}). Pick a different name or delete the existing snapshot.`,
-      };
-    }
-  }
-  const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const backupPath = path.join(REBUILD_BACKUPS_DIR, sandboxName, timestamp);
-  if (existsSync(backupPath)) {
-    return {
-      success: false,
-      backedUpDirs: [],
-      failedDirs: [],
-      backedUpFiles: [],
-      failedFiles: [],
-      error: `Snapshot path '${backupPath}' already exists; retry the backup.`,
-    };
-  }
-
-  // SECURITY: Verify backup destination ancestors are not symlinks.
-  // Without this check, an attacker who plants ~/.nemoclaw/rebuild-backups
-  // as a symlink could redirect snapshot content to an arbitrary directory.
-  rejectSymlinksOnPath(backupPath);
-
-  mkdirSync(backupPath, { recursive: true, mode: 0o700 });
-  // Re-check after creation to narrow the TOCTOU race window —
-  // a symlink swapped in between the first check and mkdirSync is caught here.
-  rejectSymlinksOnPath(backupPath);
-
-  // Capture applied policy presets from the registry so they can be
-  // re-applied after rebuild. Presets live in the gateway policy engine,
-  // not on the sandbox filesystem, so they are lost on destroy/recreate.
-  const policyPresets: string[] = sb?.policies && sb.policies.length > 0 ? [...sb.policies] : [];
-  _log(`policyPresets from registry: [${policyPresets.join(",")}]`);
-  // Custom presets (--from-file/--from-dir) also live only in the gateway policy
-  // engine, so capture their full content for replay. Always record the field
-  // (even empty) so restore can tell a zero-custom snapshot (reconcile, remove
-  // any stale custom presets on the target) from a legacy snapshot (skip).
-  const customPolicies: CustomPolicyEntry[] = sb?.customPolicies ? [...sb.customPolicies] : [];
-  _log(`customPolicies from registry: [${customPolicies.map((c) => c.name).join(",")}]`);
-
-  const manifest: RebuildManifest = {
-    version: MANIFEST_VERSION,
-    sandboxName,
-    timestamp,
-    agentType: agentName,
-    agentVersion: sb?.agentVersion || null,
-    expectedVersion: agent.expectedVersion,
-    ...(openClawMetadata.pluginInstalls !== undefined
-      ? { openclawImagePluginInstalls: openClawMetadata.pluginInstalls }
-      : {}),
-    ...(openClawMetadata.reconcileImagePluginProvenance
-      ? { reconcileOpenClawImagePluginProvenance: true }
-      : {}),
-    stateDirs,
-    failedBackupDirs: [],
-    stateFiles,
-    dir,
-    backupPath,
-    blueprintDigest: computeBlueprintDigest(),
-    policyPresets,
-    customPolicies,
-    ...(agentName === "hermes" ? { preservedEnv: [] } : {}),
-    ...snapshotAuthority,
-    ...(providedName !== null ? { name: providedName } : {}),
-  };
-
-  const backedUpDirs: string[] = [];
-  const failedDirs: string[] = [];
-  const failedDirReasons: Record<string, string> = {};
-  const backedUpFiles: string[] = [];
-  const failedFiles: string[] = [];
-  let unreachable = false;
-
-  if (!hasBackupDirectories && stateFiles.length === 0) {
-    _log("WARNING: Agent manifest declares no state_dirs or state_files — nothing to back up");
-    const publicationError = validateSnapshotPublication(backupPath, options.validateBeforePublish);
-    if (publicationError) {
-      return {
-        success: false,
-        backedUpDirs: [],
-        failedDirs: [],
-        backedUpFiles: [],
-        failedFiles: [],
-        error: publicationError,
-      };
-    }
-    writeManifest(backupPath, manifest);
-    return { success: true, manifest, backedUpDirs, failedDirs, backedUpFiles, failedFiles };
-  }
-
-  // SSH+tar single-roundtrip download
-  _log("Getting SSH config via openshell sandbox ssh-config");
-  const sshConfig = getSshConfig(sandboxName);
-  if (!sshConfig) {
-    _log("FAILED: Could not get SSH config");
-    // For a sandbox the registry reported as running, an unreachable
-    // `openshell sandbox ssh-config` lookup is a transport-level failure —
-    // treat it the same as the initial dir probe and propagate `unreachable`
-    // so NEMOCLAW_SKIP_UNREACHABLE_SANDBOX_BACKUP=1 can activate. (#6188)
-    return {
-      success: false,
-      manifest,
-      backedUpDirs,
-      failedDirs: [...stateDirs],
-      backedUpFiles,
-      failedFiles: stateFiles.map((f) => f.path),
-      unreachable: true,
-    };
-  }
-  _log(`SSH config obtained (${sshConfig.length} bytes)`);
-
-  const tempSshConfig = createTempSshConfig(sshConfig, "nemoclaw-state-");
-  const configFile = tempSshConfig.file;
+  let createdBackupPath: string | undefined;
   try {
-    if (hasBackupDirectories) {
-      // Build tar command that only includes existing directories.
-      // First, check which declared state dirs actually exist in the sandbox,
-      // then discover directories matching prefixes declared by the same agent
-      // contract. Quote each literal prefix and leave only the appended `*`
-      // unquoted for expansion. Reject non-canonical basenames in the sandbox
-      // before emitting newline-delimited output, then independently validate
-      // every result on the host.
-      const discoveryCommands = [
-        ...stateDirs.map(
-          (d) => `[ -d ${shellQuote(`${dir}/${d}`)} ] && printf '%s\\n' ${shellQuote(d)}`,
-        ),
-        ...stateDirPrefixes.map(
-          (prefix) =>
-            `for d in ${shellQuote(`${dir}/${prefix}`)}*/; do [ -d "$d" ] || continue; d=\${d%/}; candidate=\${d##*/}; case "$candidate" in *[!A-Za-z0-9._-]*|'') exit 65 ;; esac; printf '%s\\n' "$candidate"; done`,
-        ),
-      ];
-      // Exact directory probes are optional and return 1 when absent. End the
-      // group with a successful no-op so an absent final declaration does not
-      // turn ordinary discovery into a transport failure. An unsafe dynamic
-      // basename still uses `exit 65`, which terminates the remote shell before
-      // this no-op can run.
-      const fullCheckCmd = `{ ${discoveryCommands.join("; ")}; :; } 2>/dev/null`;
-      _log(`Checking existing dirs via SSH: ${fullCheckCmd.substring(0, 100)}...`);
-      const existResult = spawnSync("ssh", [...sshArgs(configFile, sandboxName), fullCheckCmd], {
-        encoding: "utf-8",
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: 30000,
-      });
-      _log(
-        `Dir check: exit=${existResult.status}, stdout=${(existResult.stdout || "").trim().substring(0, 200)}, stderr=${(existResult.stderr || "").trim().substring(0, 200)}`,
+    return backupNativeSandboxState(sandboxName, options, (backupPath) => {
+      createdBackupPath = backupPath;
+    });
+  } catch (error) {
+    if (
+      createdBackupPath &&
+      !removeSandboxStateBackup(sandboxName, createdBackupPath, options.deadlineMs)
+    ) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `${detail}. Incomplete backup at '${createdBackupPath}' could not be removed`,
+        { cause: error },
       );
-      const existingDirs = [
-        ...new Set(
-          (existResult.stdout || "")
-            .trim()
-            .split("\n")
-            .filter((d) => d.length > 0),
-        ),
-      ];
-      const invalidExistingDirs = existingDirs.filter(
-        (candidate) => !isAllowedDiscoveredStateDir(candidate, stateDirs, stateDirPrefixes),
-      );
-      const discoveryFailure = describeStateDirDiscoveryFailure(existResult, invalidExistingDirs);
-      if (discoveryFailure) {
-        _log(discoveryFailure.log);
-        return {
-          success: false,
-          unreachable: discoveryFailure.unreachable,
-          manifest,
-          backedUpDirs,
-          failedDirs: [...stateDirs],
-          backedUpFiles,
-          failedFiles: stateFiles.map((f) => f.path),
-          error: discoveryFailure.error,
-        };
-      }
-      _log(
-        `Existing dirs in sandbox: [${existingDirs.join(",")}] (${existingDirs.length}/${stateDirs.length})`,
-      );
-
-      if (existingDirs.length === 0) {
-        _log("No state dirs found in sandbox (all empty)");
-      } else {
-        // NC-2227-04: Pre-backup audit — reject symlinks, hardlinks, and special
-        // files inside state dirs. A compromised agent could plant a symlink like
-        // workspace/copy -> ../openclaw.json to exfiltrate config via backup.
-        //
-        // The printf format emits "<type>\t<absPath>\t<linkTarget>" — %l is
-        // empty for non-symlinks but always present, so the field count is
-        // stable. Tab separator assumes state-dir paths don't contain tabs,
-        // matching the wider convention in this file.
-        // Per-dir `find` invocations are joined with `;` (not `&&`) and each
-        // is tolerant of its own exit code via `|| true`. The base image bakes
-        // a few state subdirs as root-owned (e.g. `extensions/<plugin>`,
-        // `agents/<id>`) and `find` walking those from the sandbox-user SSH
-        // session exits 1 on permission denied. The audit's real signal is
-        // stdout (the printf-emitted symlink/hardlink/special-file rows);
-        // letting one perm-denied subdir abort the whole chain blocks legitimate
-        // rebuilds.
-        const auditCmd = existingDirs
-          .map(
-            (d) =>
-              `{ find ${shellQuote(`${dir}/${d}`)} \\( -type l -o \\( -type f -a -links +1 \\) -o \\( ! -type f -a ! -type d \\) \\) -printf "%y\\t%p\\t%l\\n" 2>/dev/null || true; }`,
-          )
-          .join("; ");
-        _log(`Pre-backup audit: checking for symlinks, hard links, and special files`);
-        const auditResult = spawnSync("ssh", [...sshArgs(configFile, sandboxName), auditCmd], {
-          encoding: "utf-8",
-          stdio: ["ignore", "pipe", "pipe"],
-          timeout: 30000,
-        });
-        if (auditResult.status !== 0) {
-          const stderr = (auditResult.stderr || "").trim();
-          const detail =
-            stderr || auditResult.error?.message || `exit ${String(auditResult.status)}`;
-          _log(`FAILED: Pre-backup audit command failed — ${detail}`);
-          return {
-            success: false,
-            unreachable: isSshTransportFailure(auditResult),
-            manifest,
-            backedUpDirs,
-            failedDirs: [...existingDirs],
-            backedUpFiles,
-            failedFiles: stateFiles.map((f) => f.path),
-            error: `Pre-backup audit failed: ${detail}`,
-          };
-        }
-        const auditOutput = (auditResult.stdout || "").trim();
-        if (auditOutput.length > 0) {
-          const allEntries = auditOutput.split("\n").filter((l) => l.length > 0);
-          const whitelisted: string[] = [];
-          const violations: string[] = [];
-          const dirPrefix = `${dir}/`;
-          for (const entry of allEntries) {
-            // find -printf "%y\t%p\t%l\n" → "<type>\t<absPath>\t<linkTarget>"
-            // (linkTarget is empty for non-symlinks).
-            const parts = entry.split("\t");
-            const type = parts[0] || "";
-            const absPath = parts[1] || entry;
-            const linkTarget = parts[2] || "";
-            const relPath = absPath.startsWith(dirPrefix)
-              ? absPath.slice(dirPrefix.length)
-              : absPath;
-            if (type === "l" && isAllowedStateSymlink(relPath, linkTarget)) {
-              whitelisted.push(entry);
-            } else {
-              violations.push(entry);
-            }
-          }
-          if (whitelisted.length > 0) {
-            _log(
-              `Pre-backup audit whitelisted ${whitelisted.length} entries (image npm symlinks): ${whitelisted.slice(0, 5).join("; ")}`,
-            );
-          }
-          if (violations.length > 0) {
-            // Non-whitelisted symlinks / hard links / special files — reject
-            _log(
-              `SECURITY: Pre-backup audit found ${violations.length} unsafe entries: ${violations.slice(0, 5).join("; ")}`,
-            );
-            return {
-              success: false,
-              manifest,
-              backedUpDirs,
-              failedDirs: [...existingDirs],
-              backedUpFiles,
-              failedFiles: stateFiles.map((f) => f.path),
-              error: `Pre-backup audit rejected: symlinks, hard links, or special files found in state dirs: ${violations.slice(0, 3).join("; ")}`,
-            };
-          }
-        }
-        _log("Pre-backup audit passed — no unsafe symlinks, hard links, or special files found");
-
-        // Download via SSH+tar
-        // NC-2227-04: Removed -h flag (was following symlinks). State dirs are
-        // now agent-writable and co-located with config — a compromised agent
-        // could create symlinks to exfiltrate config contents via backup.
-        const tarCmd = `tar -cf - -C ${shellQuote(dir)} -- ${existingDirs.map(shellQuote).join(" ")}`;
-        _log(`Downloading via SSH+tar: ${tarCmd}`);
-        let downloadedTarDir: string | undefined;
-        let downloadedTarPath: string;
-        let downloadedTarFd: number;
-        try {
-          downloadedTarDir = mkdtempSync(path.join(os.tmpdir(), "nemoclaw-state-download-"));
-          downloadedTarPath = path.join(downloadedTarDir, "archive.tar");
-          downloadedTarFd = openSync(downloadedTarPath, "wx", 0o600);
-        } catch (error) {
-          if (downloadedTarDir) {
-            rmSync(downloadedTarDir, { recursive: true, force: true });
-          }
-          const detail = error instanceof Error ? error.message : String(error);
-          _log(`FAILED: Could not create local backup archive staging file — ${detail}`);
-          return {
-            success: false,
-            manifest,
-            backedUpDirs,
-            failedDirs: [...existingDirs],
-            backedUpFiles,
-            failedFiles: stateFiles.map((f) => f.path),
-            error: `Failed to create backup archive file: ${detail}`,
-          };
-        }
-        let result: ReturnType<typeof spawnSync>;
-        try {
-          result = spawnSync("ssh", [...sshArgs(configFile, sandboxName), tarCmd], {
-            stdio: ["ignore", downloadedTarFd, "pipe"],
-            timeout: 120000,
-            maxBuffer: 256 * 1024 * 1024,
-          });
-        } finally {
-          closeSync(downloadedTarFd);
-        }
-        const downloadedBytes = statSync(downloadedTarPath).size;
-        _log(
-          `SSH+tar download: exit=${result.status}, stdout=${downloadedBytes} bytes, stderr=${(result.stderr?.toString() || "").substring(0, 200)}`,
-        );
-        if (isSshTransportFailure(result)) unreachable = true;
-
-        // GNU tar exit codes: 0 = success, 1 = files changed during archive,
-        // 2 = errors (e.g. permission denied) but archive still written to stdout.
-        // Accept exit 0, 1, or 2 when stdout has data — extract what tar produced
-        // and determine per-dir success from tar's reported read errors.
-        const tarExitedWithData =
-          downloadedBytes > 0 &&
-          (result.status === 0 || result.status === 1 || result.status === 2);
-
-        if (result.status !== 0 && downloadedBytes > 0) {
-          _log(
-            `tar exited ${result.status} but produced ${downloadedBytes} bytes — attempting partial extraction`,
-          );
-        }
-
-        let extractResult: SafeExtractResult | null = null;
-        try {
-          if (tarExitedWithData) {
-            // SECURITY: Validate tar entries, extract safely, audit symlinks.
-            extractResult = safeTarExtract({ filePath: downloadedTarPath }, backupPath);
-          }
-        } finally {
-          rmSync(downloadedTarDir, { recursive: true, force: true });
-        }
-
-        if (tarExitedWithData) {
-          if (extractResult?.success) {
-            const extractedDirs = new Set(existingBackupDirs(backupPath, existingDirs));
-            if (result.status === 0) {
-              for (const d of existingDirs) {
-                if (extractedDirs.has(d)) {
-                  backedUpDirs.push(d);
-                } else {
-                  _log(`Dir ${d} missing from clean tar extraction — marking failed`);
-                  failedDirs.push(d);
-                  failedDirReasons[d] = BACKUP_FAILURE_ABSENT_AFTER_EXTRACTION;
-                }
-              }
-            } else {
-              const tarFailedDirs = classifyFailedDirsFromTarStderr(
-                result.stderr?.toString() || "",
-                existingDirs,
-              );
-              if (tarFailedDirs.size === 0) {
-                _log(
-                  `tar exited ${result.status} without attributable failed dirs — marking all dirs failed`,
-                );
-                failedDirs.push(...existingDirs);
-              } else {
-                for (const d of existingDirs) {
-                  const tarFailureReason = tarFailedDirs.get(d);
-                  if (tarFailureReason !== undefined) {
-                    _log(`Dir ${d} had tar read errors (${tarFailureReason}) — marking failed`);
-                    failedDirs.push(d);
-                    failedDirReasons[d] = tarFailureReason;
-                  } else if (!extractedDirs.has(d)) {
-                    _log(`Dir ${d} missing from partial tar extraction — marking failed`);
-                    failedDirs.push(d);
-                    failedDirReasons[d] = BACKUP_FAILURE_ABSENT_AFTER_EXTRACTION;
-                  } else {
-                    backedUpDirs.push(d);
-                  }
-                }
-              }
-            }
-          } else if (extractResult) {
-            _log(`SECURITY: tar extraction blocked: ${extractResult.error}`);
-            failedDirs.push(...existingDirs);
-          }
-        } else {
-          failedDirs.push(...existingDirs);
-        }
-      }
     }
-
-    for (const spec of stateFiles) {
-      const result = backupStateFile(configFile, sandboxName, dir, spec, backupPath);
-      if (result.outcome === "backed_up") {
-        backedUpFiles.push(spec.path);
-      } else if (result.outcome === "failed") {
-        failedFiles.push(spec.path);
-        // Any transport-level failure at the state-file phase must promote to
-        // the sandbox-level unreachable flag so the skip flag can activate
-        // for state-file failures — not only the initial dir probe. (#6188)
-        if (result.unreachable) unreachable = true;
-      }
-    }
-
-    unreachable =
-      captureAgentPreservedEnvFiles(
-        agentName,
-        configFile,
-        sandboxName,
-        dir,
-        manifest,
-        failedFiles,
-      ) || unreachable;
-  } finally {
-    try {
-      tempSshConfig.cleanup();
-    } catch {
-      /* ignore */
-    }
+    throw error;
   }
-
-  // SECURITY: Strip credentials from the local backup. State files that opted
-  // into machine-authority sanitization are scrubbed in the same fail-closed
-  // pass so the published backup can never authenticate with the source
-  // sandbox's identity.
-  sanitizeBackupDirectory(backupPath, {
-    sanitizeDirectory: (dirPath) => {
-      sanitizeSnapshotDirectory(dirPath);
-      sanitizeMachineAuthorityStateFiles(dirPath, stateFiles);
-    },
-  });
-
-  // Record dynamically discovered directories in the manifest alongside the
-  // exact declarations so restoreSandboxState() can find them in backupPath.
-  // Preserve exact declaration order, followed by prefix-discovery order.
-  const discoveredStateDirs = backedUpDirs.filter(
-    (dirName) =>
-      !stateDirs.includes(dirName) && stateDirPrefixes.some((prefix) => dirName.startsWith(prefix)),
-  );
-  if (discoveredStateDirs.length > 0) {
-    manifest.stateDirs = [...stateDirs, ...discoveredStateDirs];
-    _log(`Manifest stateDirs extended with prefix matches: [${discoveredStateDirs.join(",")}]`);
-  }
-  manifest.backedUpDirs = backedUpDirs;
-  manifest.failedBackupDirs = failedDirs.filter((failedDir) =>
-    manifest.stateDirs.includes(failedDir),
-  );
-
-  const publicationError = validateSnapshotPublication(backupPath, options.validateBeforePublish);
-  if (publicationError) {
-    return {
-      success: false,
-      backedUpDirs: [],
-      failedDirs: [],
-      backedUpFiles: [],
-      failedFiles: [],
-      error: publicationError,
-    };
-  }
-  writeManifest(backupPath, manifest);
-  manifest.backupPath = backupPath;
-
-  return {
-    success: failedDirs.length === 0 && failedFiles.length === 0,
-    unreachable,
-    manifest,
-    backedUpDirs,
-    failedDirs,
-    ...(Object.keys(failedDirReasons).length > 0 ? { failedDirReasons } : {}),
-    backedUpFiles,
-    failedFiles,
-  };
 }
-
 // ── Restore ────────────────────────────────────────────────────────
 
 function snapshotManifestAuthority(manifest: RebuildManifest): RebuildManifest {
-  const normalized = {
+  return {
     ...manifest,
     backupPath: path.resolve(manifest.backupPath),
-  } as RebuildManifest & { snapshotVersion?: unknown };
-  // snapshotVersion is a list-time cursor, not persisted restore authority.
-  // Every other normalized manifest field can affect restore behavior and
-  // therefore remains bound to the operator's selected snapshot.
-  delete normalized.snapshotVersion;
-  return normalized;
+  };
 }
 
 function hashSnapshotTree(backupPath: string): string {
@@ -1835,7 +3495,12 @@ export function captureSnapshotRestoreAuthority(
     rejectSymlinksOnPath(candidate);
     if (!lstatSync(path.join(candidate, "rebuild-manifest.json")).isFile()) return null;
     const manifest = readManifest(candidate);
-    if (!manifest || path.resolve(manifest.backupPath) !== candidate) return null;
+    if (
+      !manifest ||
+      manifest.backupComplete === false ||
+      path.resolve(manifest.backupPath) !== candidate
+    )
+      return null;
     if (
       expectedManifest &&
       !isDeepStrictEqual(
@@ -1855,23 +3520,28 @@ export function captureSnapshotRestoreAuthority(
   }
 }
 
-function validateSnapshotRestoreMutation(
+export async function validateSnapshotRestoreMutation(
   backupPath: string,
-  options: Pick<InternalRestoreOptions, "authority" | "validateBeforeMutation">,
-): string | null {
-  if (options.authority) {
-    const current = captureSnapshotRestoreAuthority(backupPath);
-    if (
-      !current ||
-      current.backupPath !== options.authority.backupPath ||
-      current.contentSha256 !== options.authority.contentSha256
-    ) {
-      return "Selected snapshot content changed before filesystem mutation";
+  options: Pick<SnapshotRestoreOptions, "authority" | "validateBeforeMutation">,
+): Promise<string | null> {
+  const validateContent = (): string | null => {
+    if (options.authority) {
+      const current = captureSnapshotRestoreAuthority(backupPath);
+      if (
+        !current ||
+        current.backupPath !== options.authority.backupPath ||
+        current.contentSha256 !== options.authority.contentSha256
+      ) {
+        return "Selected snapshot content changed before filesystem mutation";
+      }
     }
-  }
-  try {
-    options.validateBeforeMutation?.();
     return null;
+  };
+  const contentError = validateContent();
+  if (contentError) return contentError;
+  try {
+    await options.validateBeforeMutation?.();
+    return validateContent();
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     return `Runtime authority changed before filesystem mutation: ${detail}`;
@@ -1881,11 +3551,11 @@ function validateSnapshotRestoreMutation(
 /**
  * Restore state directories into a sandbox from a prior backup.
  */
-export function restoreSandboxState(
+export async function restoreSandboxState(
   sandboxName: string,
   backupPath: string,
   options: SnapshotRestoreOptions = {},
-): RestoreResult {
+): Promise<RestoreResult> {
   const target = registry.getSandbox(sandboxName);
   if (!target) {
     return {
@@ -1899,7 +3569,6 @@ export function restoreSandboxState(
   }
   return restoreSandboxStateInternal(sandboxName, backupPath, {
     targetAgentType: String(target.agent || "openclaw"),
-    ...(target.fromDockerfile ? { allowCustomImageWholeStateFileRestore: true } : {}),
     ...(options.authority ? { authority: options.authority } : {}),
     ...(options.validateBeforeMutation
       ? { validateBeforeMutation: options.validateBeforeMutation }
@@ -1907,21 +3576,17 @@ export function restoreSandboxState(
   });
 }
 
-export function restoreRecreatedSandboxState(
+export async function restoreRecreatedSandboxState(
   sandboxName: string,
   backupPath: string,
   options: RecreatedSandboxRestoreOptions,
-): RestoreResult {
+): Promise<RestoreResult> {
   return restoreSandboxStateInternal(sandboxName, backupPath, {
     targetAgentType: options.targetAgentType,
-    ...(options.allowCustomImageWholeStateFileRestore
-      ? { allowCustomImageWholeStateFileRestore: true }
+    ...(options.runtimeSelection ? { runtimeSelection: options.runtimeSelection } : {}),
+    ...(options.keepReplacementDeepAgentsConfig
+      ? { keepReplacementDeepAgentsConfig: true as const }
       : {}),
-    ...(options.targetAgentType === "openclaw" &&
-    options.freshOpenClawImagePluginInstalls === undefined
-      ? { discoverFreshOpenClawImagePluginInstalls: true }
-      : {}),
-    freshOpenClawImagePluginInstalls: options.freshOpenClawImagePluginInstalls,
     ...(options.authority ? { authority: options.authority } : {}),
     ...(options.validateBeforeMutation
       ? { validateBeforeMutation: options.validateBeforeMutation }
@@ -1929,433 +3594,205 @@ export function restoreRecreatedSandboxState(
   });
 }
 
-function restoreSandboxStateInternal(
+async function restoreNativeSandboxState(
   sandboxName: string,
   backupPath: string,
   options: InternalRestoreOptions,
-): RestoreResult {
-  _log(`restoreSandboxState: sandbox=${sandboxName}, backupPath=${backupPath}`);
+): Promise<RestoreResult> {
+  const failure = (error: string): RestoreResult => ({
+    success: false,
+    restoredDirs: [],
+    failedDirs: ["."],
+    restoredFiles: [],
+    failedFiles: [],
+    error,
+  });
   const manifest = readManifest(backupPath);
-  if (!manifest) {
-    _log("FAILED: Could not read rebuild-manifest.json");
-    const provenanceError = hasInvalidMarkedOpenClawPluginProvenance(backupPath)
-      ? OPENCLAW_IMAGE_PLUGIN_PROVENANCE_RESTORE_ERROR
-      : undefined;
-    return {
-      success: false,
-      restoredDirs: [],
-      failedDirs: ["manifest"],
-      restoredFiles: [],
-      failedFiles: [],
-      ...(provenanceError ? { error: provenanceError } : {}),
-    };
-  }
-
-  const dir = manifest.dir || manifest.writableDir;
-  if (!dir) {
-    _log("FAILED: manifest has no dir or writableDir");
-    return {
-      success: false,
-      restoredDirs: [],
-      failedDirs: ["manifest"],
-      restoredFiles: [],
-      failedFiles: [],
-    };
-  }
-  const restoredDirs: string[] = [];
-  const failedDirs: string[] = [];
-  const restoredFiles: string[] = [];
-  const failedFiles: string[] = [];
-
-  // Find which verified backed-up directories actually exist locally.
-  // Older manifests do not have backedUpDirs, so keep restoring stateDirs for
-  // backward compatibility.
-  const restorableStateDirs = manifest.backedUpDirs ?? manifest.stateDirs;
-  const localDirs = existingBackupDirs(backupPath, restorableStateDirs);
-  const stateFiles = normalizeStateFileSpecsPreservingDuplicates(manifest.stateFiles ?? []);
-  const localFiles = stateFiles.filter((f) => existsSync(path.join(backupPath, f.path)));
-  _log(
-    `Local backup dirs: [${localDirs.join(",")}] (${localDirs.length}/${manifest.stateDirs.length})`,
-  );
-  _log(
-    `Local backup files: [${localFiles.map((f) => f.path).join(",")}] (${localFiles.length}/${stateFiles.length})`,
-  );
-
-  const failRestoreContract = (error: string): RestoreResult => {
-    _log(`FAILED: ${error}`);
-    return {
-      success: false,
-      restoredDirs,
-      failedDirs: [...localDirs],
-      restoredFiles,
-      failedFiles: localFiles.map((file) => file.path),
-      error,
-    };
-  };
   if (
-    manifest.workload?.kind === "managed-image" &&
-    (!options.authority || !options.validateBeforeMutation)
+    !manifest?.nativeState ||
+    manifest.version !== MANIFEST_VERSION ||
+    manifest.backupComplete === false
   ) {
-    return failRestoreContract(MANAGED_SNAPSHOT_RESTORE_AUTHORITY_ERROR);
+    return failure(
+      "Backup does not contain a supported complete native home/workspace archive. Legacy selective backups require manual file recovery.",
+    );
   }
-  if (options.targetAgentType !== manifest.agentType) {
-    return failRestoreContract(
+  if (manifest.agentType !== options.targetAgentType) {
+    return failure(
       `Backup agent '${manifest.agentType}' does not match target agent '${options.targetAgentType}'`,
     );
   }
-  let targetAgent: ReturnType<typeof loadAgent>;
-  try {
-    targetAgent = loadAgent(options.targetAgentType);
-  } catch {
-    return failRestoreContract(
-      `Could not load target agent manifest '${options.targetAgentType}' for state restore`,
-    );
+  if (!options.authority || !options.validateBeforeMutation) {
+    if (manifest.workload?.kind === "managed-image") {
+      return failure(MANAGED_REBUILD_RESTORE_AUTHORITY_ERROR);
+    }
+    if (typeof manifest.hostLocalInferenceReceipt === "string") {
+      return failure(HOST_LOCAL_INFERENCE_REBUILD_RESTORE_AUTHORITY_ERROR);
+    }
   }
-  const normalizedBackupDir = dir.replace(/\/+$/, "");
-  const normalizedTargetDir = targetAgent.configPaths.dir.replace(/\/+$/, "");
-  if (normalizedBackupDir !== normalizedTargetDir) {
-    return failRestoreContract(
-      `Backup state directory '${normalizedBackupDir}' does not match target directory '${normalizedTargetDir}'`,
-    );
-  }
-  // The current target manifest remains authoritative for non-backup state,
-  // including legacy snapshots whose embedded manifests still list it.
-  const targetNonBackupDirs = targetAgent.nonBackupStateDirs;
-  const targetNonBackupPrefixes = targetAgent.nonBackupStateDirPrefixes;
-  const isTargetNonBackupDir = (dirName: string): boolean =>
-    isAllowedDiscoveredStateDir(dirName, targetNonBackupDirs, targetNonBackupPrefixes);
-  const targetBackupDirs = targetAgent.backupStateDirs;
-  const targetBackupPrefixes = targetAgent.backupStateDirPrefixes;
-  const isTargetBackupDir = (dirName: string): boolean =>
-    !isTargetNonBackupDir(dirName) &&
-    isAllowedDiscoveredStateDir(dirName, targetBackupDirs, targetBackupPrefixes);
-  const undeclaredSnapshotDirs = manifest.stateDirs.filter(
-    (dirName) => !isTargetBackupDir(dirName) && !isTargetNonBackupDir(dirName),
+  const archivePath = path.join(backupPath, manifest.nativeState.archive);
+  const openedArchive = openValidatedNativeArchive(
+    archivePath,
+    manifest.nativeState.sha256,
+    manifest.nativeState.root,
   );
-  if (undeclaredSnapshotDirs.length > 0) {
-    return failRestoreContract(
-      `Backup state directories are not declared by target agent '${options.targetAgentType}': ${undeclaredSnapshotDirs.join(", ")}`,
-    );
-  }
-  const skippedNonBackupDirs = localDirs.filter(isTargetNonBackupDir);
-  if (skippedNonBackupDirs.length > 0) {
-    _log(`Skipping non-backup state dirs from restore: [${skippedNonBackupDirs.join(",")}]`);
-    for (const d of skippedNonBackupDirs) {
-      localDirs.splice(localDirs.indexOf(d), 1);
-    }
-  }
-  // Only manifests that distinguish failed backups from absent directories can
-  // authorize cleanup without deleting data that a failed backup did not capture.
-  // Older manifests leave this field absent, so preserve their historical restore behavior.
-  const failedBackupDirs = new Set(manifest.failedBackupDirs ?? []);
-  const localDirSet = new Set(localDirs);
-  const staleContentDirs =
-    manifest.failedBackupDirs === undefined
-      ? []
-      : manifest.stateDirs.filter(
-          (stateDir) =>
-            isTargetBackupDir(stateDir) &&
-            !isTargetNonBackupDir(stateDir) &&
-            !localDirSet.has(stateDir) &&
-            !failedBackupDirs.has(stateDir),
-        );
-  const cleanupStateDirs = [...new Set([...localDirs, ...staleContentDirs])];
-  const targetStateFiles = new Map<string, AgentStateFile>();
-  for (const targetFile of targetAgent.stateFiles) {
-    const normalized = normalizeStateFilePath(targetFile.path);
-    if (!normalized || targetStateFiles.has(normalized)) {
-      return failRestoreContract(
-        `Target agent manifest '${options.targetAgentType}' has an invalid or duplicate state file declaration`,
-      );
-    }
-    targetStateFiles.set(normalized, targetFile);
-  }
-  const seenBackupPaths = new Set<string>();
-  for (const backupFile of stateFiles) {
-    if (seenBackupPaths.has(backupFile.path)) {
-      return failRestoreContract(`Backup manifest repeats state file '${backupFile.path}'`);
-    }
-    seenBackupPaths.add(backupFile.path);
-    const targetFile = targetStateFiles.get(backupFile.path);
-    if (!targetFile) {
-      return failRestoreContract(
-        `Backup state file '${backupFile.path}' is not declared by target agent '${options.targetAgentType}'`,
-      );
-    }
-    if (targetFile.strategy !== backupFile.strategy) {
-      return failRestoreContract(
-        `Backup state file '${backupFile.path}' strategy '${backupFile.strategy}' does not match target strategy '${targetFile.strategy}'`,
-      );
-    }
-  }
+  if ("error" in openedArchive) return failure(openedArchive.error);
+  const archiveFd = openedArchive.descriptor;
 
-  let freshOpenClawImagePluginInstalls: readonly OpenClawImagePluginInstall[] | undefined;
-  if (options.freshOpenClawImagePluginInstalls !== undefined) {
-    const parsed = parseOpenClawImagePluginInstalls(
-      options.freshOpenClawImagePluginInstalls,
-      targetAgent.configPaths.dir,
-    );
-    if (!parsed.ok) {
-      return {
-        ...failRestoreContract(parsed.error),
-        failedDirs: ["extensions"],
-        failedFiles: [],
-      };
-    }
-    freshOpenClawImagePluginInstalls = parsed.pluginInstalls;
-  } else if (options.discoverFreshOpenClawImagePluginInstalls === true) {
-    const discovery = discoverFreshOpenClawImagePluginInstalls(
-      sandboxName,
-      { getSshConfig, sshArgs },
-      targetAgent.configPaths.dir,
-    );
-    if (!discovery.ok) {
-      return {
-        ...failRestoreContract(discovery.error),
-        failedDirs: ["extensions"],
-        failedFiles: [],
-      };
-    }
-    freshOpenClawImagePluginInstalls = discovery.pluginInstalls;
-  }
-
-  if (cleanupStateDirs.length === 0 && localFiles.length === 0) {
-    const mutationAuthorityError = validateSnapshotRestoreMutation(backupPath, options);
-    if (mutationAuthorityError) {
-      return failRestoreContract(mutationAuthorityError);
-    }
-    _log("No dirs or files to restore");
-    return { success: true, restoredDirs, failedDirs, restoredFiles, failedFiles };
-  }
-
-  _log("Getting SSH config for restore");
-  const sshConfig = getSshConfig(sandboxName);
-  if (!sshConfig) {
-    _log("FAILED: Could not get SSH config for restore");
-    return {
-      success: false,
-      restoredDirs,
-      failedDirs: [...cleanupStateDirs],
-      restoredFiles,
-      failedFiles: localFiles.map((f) => f.path),
-    };
-  }
-
-  const tempSshConfig = createTempSshConfig(sshConfig, "nemoclaw-state-");
-  const configFile = tempSshConfig.file;
-  const previousOpenClawImagePluginInstalls =
-    freshOpenClawImagePluginInstalls !== undefined
-      ? manifest.openclawImagePluginInstalls
-      : undefined;
-  // Fresh provenance is still authoritative for preserving image-managed
-  // extension directories during recreation. Config reconciliation, however,
-  // needs a complete before/after pair. Legacy and stock-image backups do not
-  // carry the previous baseline, so preserve their historical config-merge
-  // behavior by passing neither side of the pair to openclaw.json restore.
-  const configFreshOpenClawImagePluginInstalls =
-    previousOpenClawImagePluginInstalls !== undefined
-      ? freshOpenClawImagePluginInstalls
-      : undefined;
   try {
-    const pluginRestorePlan = planOpenClawPluginRestore({
-      agentType: manifest.agentType,
-      dir,
-      localDirs: cleanupStateDirs,
-      freshImagePluginInstalls: freshOpenClawImagePluginInstalls,
-      previousImagePluginInstalls: previousOpenClawImagePluginInstalls,
-    });
-    if (!pluginRestorePlan.ok) {
-      return {
-        success: false,
-        restoredDirs,
-        failedDirs: [...cleanupStateDirs],
-        restoredFiles,
-        failedFiles: localFiles.map((f) => f.path),
-        error:
-          manifest.reconcileOpenClawImagePluginProvenance === true
-            ? OPENCLAW_IMAGE_PLUGIN_PROVENANCE_RESTORE_ERROR
-            : pluginRestorePlan.error,
-      };
-    }
-    if (
-      freshOpenClawImagePluginInstalls !== undefined &&
-      pluginRestorePlan.preservedExtensionDirs.length > 0
-    ) {
-      _log(
-        `Fresh image-managed OpenClaw extensions: [${pluginRestorePlan.freshExtensionDirs.join(",")}]`,
-      );
-      _log(
-        `Previous image-managed OpenClaw extensions: [${pluginRestorePlan.previousExtensionDirs.join(",")}]`,
-      );
-    }
-
-    let restoreTar: Buffer | undefined;
-    if (localDirs.length > 0) {
-      // Upload via tar pipe
-      // NC-2227-04: Removed -h flag from restore as well — no symlink following.
-      const tarResult = spawnSync(
-        "tar",
-        buildRestoreTarArgs(backupPath, localDirs, pluginRestorePlan.archiveExcludedExtensionDirs),
-        {
-          stdio: ["ignore", "pipe", "pipe"],
-          timeout: 60000,
-          maxBuffer: 256 * 1024 * 1024,
-        },
-      );
-
-      if (tarResult.status !== 0 || !tarResult.stdout) {
-        return {
-          success: false,
-          restoredDirs,
-          failedDirs: [...cleanupStateDirs],
-          restoredFiles,
-          failedFiles: localFiles.map((f) => f.path),
-        };
-      }
-      restoreTar = tarResult.stdout;
-    }
-
-    const mutationAuthorityError = validateSnapshotRestoreMutation(backupPath, options);
-    if (mutationAuthorityError) {
-      return failRestoreContract(mutationAuthorityError);
-    }
-
-    // Remove existing state dirs before extracting so stale files from later
-    // snapshots don't persist after restoring an earlier one. OpenClaw's
-    // image-managed extensions are preserved from the freshly built image and
-    // excluded from the restore tar; only user/non-managed extension entries
-    // are cleared and restored from the backup.
-    if (cleanupStateDirs.length > 0) {
-      const rmCmd = buildRestoreCleanupCommand(
-        dir,
-        localDirs,
-        pluginRestorePlan.preservedExtensionDirs,
-        new Set(pluginRestorePlan.requiredFreshExtensionDirs),
-        staleContentDirs,
-      );
-      _log(`Cleaning target dirs before restore: ${rmCmd}`);
-      const rmResult = spawnSync("ssh", [...sshArgs(configFile, sandboxName), rmCmd], {
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: 30000,
-      });
-      if (rmResult.status !== 0 || rmResult.error || rmResult.signal) {
-        const stderr = (rmResult.stderr?.toString() || "").trim();
-        const detail =
-          stderr ||
-          rmResult.error?.message ||
-          (rmResult.signal ? `signal ${rmResult.signal}` : `exit ${String(rmResult.status)}`);
-        _log(`FAILED: pre-restore cleanup failed: ${detail.substring(0, 200)}`);
-        return {
-          success: false,
-          restoredDirs,
-          failedDirs: [...cleanupStateDirs],
-          restoredFiles,
-          failedFiles: localFiles.map((f) => f.path),
-        };
-      }
-    }
-
-    if (restoreTar !== undefined) {
-      const extractCmd = `tar --no-same-owner -xf - -C ${shellQuote(dir)}`;
-      const sshResult = spawnSync("ssh", [...sshArgs(configFile, sandboxName), extractCmd], {
-        input: restoreTar,
-        stdio: ["pipe", "pipe", "pipe"],
-        timeout: 120000,
-      });
-
-      if (sshResult.status === 0) {
-        const restoredPaths = localDirs.map((d) => `${dir}/${d}`);
-
-        // Best-effort only: OpenShell exec/SSH normally runs as the sandbox user,
-        // which cannot chown even files it owns. The tar restore above runs as the
-        // same user, so the real restore gate is whether the restored state dirs
-        // are usable by that user.
-        const chownCmd = `chown -R sandbox:sandbox -- ${restoredPaths.map(shellQuote).join(" ")} 2>/dev/null || true`;
-        _log(`Best-effort ownership repair: ${chownCmd}`);
-        const chownResult = spawnSync("ssh", [...sshArgs(configFile, sandboxName), chownCmd], {
-          stdio: ["ignore", "pipe", "pipe"],
-          timeout: 30000,
-        });
-        if (chownResult.error || chownResult.signal) {
-          const detail =
-            chownResult.error?.message ||
-            (chownResult.signal ? `signal ${chownResult.signal}` : "unknown error");
-          _log(
-            `WARNING: post-restore ownership repair did not complete: ${detail.substring(0, 200)}`,
-          );
-        }
-
-        const usabilityCmd = restoredPaths
-          .map(
-            (p) =>
-              `[ -d ${shellQuote(p)} ] && [ ! -L ${shellQuote(p)} ] && [ -r ${shellQuote(p)} ] && [ -w ${shellQuote(p)} ]`,
-          )
-          .join(" && ");
-        _log(`Verifying restored state usability: ${usabilityCmd}`);
-        const usabilityResult = spawnSync(
-          "ssh",
-          [...sshArgs(configFile, sandboxName), usabilityCmd],
-          {
-            stdio: ["ignore", "pipe", "pipe"],
-            timeout: 30000,
-          },
+    const selectedEnv = options.runtimeSelection
+      ? buildSelectedOpenShellSubprocessEnv(options.runtimeSelection)
+      : undefined;
+    const sshConfig = getSshConfig(sandboxName, selectedSshConfigOptions(options.runtimeSelection));
+    if (!sshConfig) return failure(`Could not get SSH configuration for target '${sandboxName}'`);
+    const temporary = createTempSshConfig(sshConfig, "nemoclaw-native-restore-");
+    const expectedRoot = manifest.nativeState.root;
+    const restore = async (): Promise<RestoreResult> => {
+      const rootResult = resolveNativeStateRoot(temporary.file, sandboxName, selectedEnv);
+      if ("error" in rootResult) return failure(rootResult.error);
+      if (rootResult.root !== expectedRoot) {
+        return failure(
+          `Backup native root '${expectedRoot}' does not match target root '${rootResult.root}'`,
         );
-        if (usabilityResult.status === 0 && !usabilityResult.error && !usabilityResult.signal) {
-          restoredDirs.push(...localDirs);
-        } else {
-          const stderr = (usabilityResult.stderr?.toString() || "").trim();
-          const detail =
-            stderr ||
-            usabilityResult.error?.message ||
-            (usabilityResult.signal
-              ? `signal ${usabilityResult.signal}`
-              : `exit ${String(usabilityResult.status)}`);
-          _log(`FAILED: restored state usability check failed: ${detail.substring(0, 200)}`);
-          failedDirs.push(...localDirs);
-        }
-      } else {
-        failedDirs.push(...localDirs);
       }
-    }
+      const mutationError = await validateSnapshotRestoreMutation(backupPath, options);
+      if (mutationError) return failure(mutationError);
 
-    for (const spec of localFiles) {
-      const targetStateFile = targetStateFiles.get(spec.path);
-      if (!targetStateFile) throw new Error(`Validated target state file missing: ${spec.path}`);
-      if (
-        restoreStateFile(
-          sshArgs(configFile, sandboxName),
-          dir,
-          spec,
-          backupPath,
-          targetStateFile.restore,
-          options.allowCustomImageWholeStateFileRestore === true,
-          _log,
-          configFreshOpenClawImagePluginInstalls,
-          previousOpenClawImagePluginInstalls,
-        )
-      ) {
-        restoredFiles.push(spec.path);
-      } else {
-        failedFiles.push(spec.path);
+      const restoreScript = [
+        "root=$1",
+        "keep_dcode_config=${2:-}",
+        "preserve_openclaw_plugin_deps=${3:-}",
+        "preserve_hermes_cache=${4:-}",
+        '{ [ -d "$root" ] && [ ! -L "$root" ]; } || exit 20',
+        'stage="$(mktemp -d "$root/.nemoclaw-native-restore.XXXXXX")"',
+        "trap '" +
+          'find -P "$stage" -type d -exec chmod -- u+rwx {} \\; 2>/dev/null || :; rm -rf -- "$stage"' +
+          "' EXIT HUP INT TERM",
+        'tar --no-same-owner -xf - -C "$stage"',
+        'if find "$stage" -type f -links +1 -print -quit | grep -q .; then echo "native restore archive contains a hard link" >&2; exit 21; fi',
+        'if [ "$preserve_openclaw_plugin_deps" = 1 ] && { [ -L "$stage/.openclaw" ] || [ -L "$root/.openclaw" ] || [ -L "$stage/.openclaw-data" ] || [ -L "$root/.openclaw-data" ]; }; then echo "cannot preserve OpenClaw plugin-runtime-deps through a symbolic link" >&2; exit 23; fi',
+        'if [ "$preserve_openclaw_plugin_deps" = 1 ] && { { [ -e "$stage/.openclaw" ] && [ ! -d "$stage/.openclaw" ]; } || { [ -e "$stage/.openclaw-data" ] && [ ! -d "$stage/.openclaw-data" ] && { [ -e "$root/.openclaw-data/plugin-runtime-deps" ] || [ -L "$root/.openclaw-data/plugin-runtime-deps" ]; }; }; }; then echo "cannot preserve OpenClaw plugin-runtime-deps beneath a non-directory archive entry" >&2; exit 23; fi',
+        'mkdir -p -- "$stage/.nemoclaw" "$stage/.openclaw/agents/main/sessions" "$stage/.hermes/runtime"',
+        'if [ "$keep_dcode_config" = 1 ]; then',
+        // The archive may contain standalone symlinks. Never remove a file through one.
+        '  if [ -L "$stage/.deepagents" ] || [ -L "$root/.deepagents" ]; then echo "cannot preserve Deep Agents config through a symbolic link" >&2; exit 23; fi',
+        '  mkdir -p -- "$stage/.deepagents"',
+        '  rm -f -- "$stage/.deepagents/config.toml"',
+        "fi",
+        // Older archives created before plugin-runtime-deps was excluded may
+        // still contain retired caches; discard them from staging without
+        // traversing symlinks so replacement copies remain authoritative.
+        PRUNE_STAGED_CACHE_SHELL_FN,
+        'if [ "$preserve_openclaw_plugin_deps" = 1 ]; then',
+        '  keep_openclaw_write=0; [ -d "$root/.openclaw" ] && [ ! -L "$root/.openclaw" ] && keep_openclaw_write=1',
+        '  keep_legacy_write=0; [ -d "$root/.openclaw-data" ] && [ ! -L "$root/.openclaw-data" ] && keep_legacy_write=1',
+        '  prune_staged_cache "$stage/.openclaw" plugin-runtime-deps "$keep_openclaw_write"',
+        '  prune_staged_cache "$stage/.openclaw-data" plugin-runtime-deps "$keep_legacy_write"',
+        '  if [ ! -e "$stage/.openclaw-data" ] && { [ -e "$root/.openclaw-data/plugin-runtime-deps" ] || [ -L "$root/.openclaw-data/plugin-runtime-deps" ]; }; then mkdir -p -- "$stage/.openclaw-data"; fi',
+        "fi",
+        'if [ "$preserve_hermes_cache" = 1 ]; then',
+        '  prune_staged_cache "$stage" .cache 1',
+        "fi",
+        'uid="$(id -u)"',
+        "preserve_replacement_path() {",
+        '  case "$1" in',
+        "    .nemoclaw/config.json|.nemoclaw/blueprints|.openclaw/.nemoclaw-post-upgrade-doctor|.openclaw/agents/main/sessions/nemoclaw-onboard-warmup-*|.hermes/gateway.pid|.hermes/runtime/gateway.pid|.hermes/runtime/gateway.lock) return 0 ;;",
+        "  esac",
+        '  [ "$keep_dcode_config" = 1 ] && [ "$1" = .deepagents/config.toml ] && return 0',
+        '  [ "$preserve_openclaw_plugin_deps" = 1 ] && { [ "$1" = .openclaw/plugin-runtime-deps ] || [ "$1" = .openclaw-data/plugin-runtime-deps ]; } && return 0',
+        '  [ "$preserve_hermes_cache" = 1 ] && [ "$1" = .cache ] && return 0',
+        "  return 1",
+        "}",
+        "restore_dir() {",
+        '  local source_dir="$1" target_dir="$2" target_item source_item name owner relative',
+        '  for target_item in "$target_dir"/* "$target_dir"/.[!.]* "$target_dir"/..?*; do',
+        '    { [ -e "$target_item" ] || [ -L "$target_item" ]; } || continue',
+        '    [ "$target_item" = "$stage" ] && continue',
+        '    name="${target_item##*/}"',
+        '    source_item="$source_dir/$name"',
+        '    relative="${target_item#"$root"/}"',
+        '    if { [ ! -e "$source_item" ] && [ ! -L "$source_item" ]; }; then',
+        '      preserve_replacement_path "$relative" && continue',
+        '      owner="$(stat -c %u -- "$target_item")"',
+        '      if [ "$owner" = "$uid" ] && [ -w "$target_dir" ]; then rm -rf -- "$target_item"; continue; fi',
+        '      echo "native restore could not remove replacement-only state at: $target_item" >&2',
+        "      exit 22",
+        "    fi",
+        '    owner="$(stat -c %u -- "$target_item")"',
+        '    if [ -d "$target_item" ] && [ ! -L "$target_item" ] && [ -d "$source_item" ] && [ ! -L "$source_item" ]; then',
+        '      restore_dir "$source_item" "$target_item"',
+        '      rmdir -- "$source_item"',
+        '    elif [ "$owner" = "$uid" ] && [ -w "$target_dir" ]; then',
+        '      rm -rf -- "$target_item"',
+        '    elif [ -f "$target_item" ] && [ ! -L "$target_item" ] && [ -f "$source_item" ] && [ ! -L "$source_item" ] && cmp -s -- "$source_item" "$target_item"; then',
+        '      rm -f -- "$source_item"',
+        '    elif [ -L "$target_item" ] && [ -L "$source_item" ] && [ "$(readlink -- "$source_item")" = "$(readlink -- "$target_item")" ]; then',
+        '      rm -f -- "$source_item"',
+        "    else",
+        '      echo "native restore could not preserve archived state at: $target_item" >&2',
+        "      exit 22",
+        "    fi",
+        "  done",
+        '  for source_item in "$source_dir"/* "$source_dir"/.[!.]* "$source_dir"/..?*; do',
+        '    { [ -e "$source_item" ] || [ -L "$source_item" ]; } || continue',
+        '    if [ -w "$target_dir" ]; then',
+        '      mv -- "$source_item" "$target_dir"/',
+        "    else",
+        '      echo "native restore could not preserve archived state below: $target_dir" >&2',
+        "      exit 22",
+        "    fi",
+        "  done",
+        "}",
+        'restore_dir "$stage" "$root"',
+      ].join("\n");
+      // Restore the archive as the single agent-state source of truth. Keep
+      // only the control-plane and generation-local paths excluded at capture;
+      // replacement-only agent state is removed, while unsafe ownership or
+      // writability conflicts fail instead of producing a mixed state tree.
+      const keepDcodeConfig =
+        options.keepReplacementDeepAgentsConfig &&
+        options.targetAgentType === "langchain-deepagents-code"
+          ? "1"
+          : "0";
+      const preserveOpenClawPluginDeps = options.targetAgentType === "openclaw" ? "1" : "0";
+      const preserveHermesCache = options.targetAgentType === "hermes" ? "1" : "0";
+      const command = `bash -ceu ${shellQuote(restoreScript)} -- ${shellQuote(rootResult.root)} ${keepDcodeConfig} ${preserveOpenClawPluginDeps} ${preserveHermesCache}`;
+      const result = spawnSync("ssh", [...sshArgs(temporary.file, sandboxName), command], {
+        ...(selectedEnv ? { env: selectedEnv } : {}),
+        stdio: [archiveFd, "pipe", "pipe"],
+        timeout: NATIVE_STATE_CAPTURE_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+      });
+      if (result.status !== 0 || result.error || result.signal) {
+        const detail =
+          result.error?.message ??
+          (result.signal
+            ? `signal ${result.signal}`
+            : result.stderr?.toString().trim() || `exit ${String(result.status)}`);
+        return failure(`Native home/workspace restore failed: ${detail.substring(0, 240)}`);
       }
-    }
+      return {
+        success: true,
+        restoredDirs: ["."],
+        failedDirs: [],
+        restoredFiles: [],
+        failedFiles: [],
+      };
+    };
+    return withSshCleanupResult(await runWithTempSshConfigCleanupAsync(temporary, restore));
   } finally {
-    try {
-      tempSshConfig.cleanup();
-    } catch {
-      /* ignore */
-    }
+    closeSync(archiveFd);
   }
-
-  return {
-    success: failedDirs.length === 0 && failedFiles.length === 0,
-    restoredDirs,
-    failedDirs,
-    restoredFiles,
-    failedFiles,
-  };
 }
 
+async function restoreSandboxStateInternal(
+  sandboxName: string,
+  backupPath: string,
+  options: InternalRestoreOptions,
+): Promise<RestoreResult> {
+  _log(`restoreSandboxState: sandbox=${sandboxName}, backupPath=${backupPath}`);
+  return restoreNativeSandboxState(sandboxName, backupPath, options);
+}
 // ── Manifest ───────────────────────────────────────────────────────
 
 type ManifestPublishOps = {
@@ -2381,7 +3818,10 @@ function writeManifest(
   try {
     // A snapshot becomes recoverable only after its complete, private manifest
     // is atomically renamed into place.
-    ops.write(tempPath, JSON.stringify(manifest, null, 2), { mode: 0o600, flag: "wx" });
+    ops.write(tempPath, JSON.stringify(manifest, null, 2), {
+      mode: 0o600,
+      flag: "wx",
+    });
     ops.rename(tempPath, manifestPath);
     published = true;
   } finally {
@@ -2395,7 +3835,247 @@ function writeManifest(
   }
 }
 
-export const __test = { writeManifest };
+export const __test = { writeManifest, readManifest };
+
+/** Persist a failed rebuild backup as nonselectable before bounded cleanup. */
+export function markRebuildBackupIncomplete(manifest: RebuildManifest): RebuildManifest {
+  const incomplete = { ...manifest, backupComplete: false };
+  writeManifest(manifest.backupPath, incomplete);
+  Object.assign(manifest, incomplete);
+  return incomplete;
+}
+
+/** Publish a fully retained strict-recovery backup for restore selection. */
+export function markRebuildBackupComplete(manifest: RebuildManifest): RebuildManifest {
+  const complete = { ...manifest, backupComplete: true };
+  writeManifest(manifest.backupPath, complete);
+  Object.assign(manifest, complete);
+  return complete;
+}
+
+function readBoundRebuildHandoff(filePath: string): string | null {
+  let descriptor: number | null = null;
+  try {
+    descriptor = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const before = fstatSync(descriptor, { bigint: true });
+    const uid = process.getuid?.();
+    if (
+      !before.isFile() ||
+      before.nlink !== 1n ||
+      (uid !== undefined && before.uid !== BigInt(uid)) ||
+      (before.mode & 0o777n) !== 0o600n ||
+      before.size > 8n * 1024n * 1024n
+    ) {
+      return null;
+    }
+    const content = readFileSync(descriptor, "utf8");
+    const after = fstatSync(descriptor, { bigint: true });
+    if (
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      before.uid !== after.uid ||
+      before.mode !== after.mode ||
+      before.nlink !== after.nlink ||
+      before.size !== after.size ||
+      before.mtimeNs !== after.mtimeNs ||
+      before.ctimeNs !== after.ctimeNs
+    ) {
+      return null;
+    }
+    return content;
+  } catch {
+    return null;
+  } finally {
+    if (descriptor !== null) closeSync(descriptor);
+  }
+}
+
+/** Publish or replace the transaction-bound policy handoff beside its rebuild backup. */
+export function writeRebuildPolicyHandoff(
+  manifest: RebuildManifest,
+  policyDocument: string,
+  options: { retainPreviousFile?: boolean } = {},
+): RebuildManifest {
+  if (!policyDocument.trim()) throw new Error("Cannot persist an empty rebuild policy handoff");
+  if (!isOpenShellSandboxPolicyCredentialFree(policyDocument)) {
+    throw new Error("Cannot persist a credential-bearing rebuild policy handoff");
+  }
+  const sha256 = createHash("sha256").update(policyDocument).digest("hex");
+  const file = `rebuild-policy-handoff.${sha256}.yaml`;
+  const filePath = path.join(manifest.backupPath, file);
+  const tempPath = path.join(manifest.backupPath, `.${file}.tmp.${randomUUID()}`);
+  let created = false;
+  let published = false;
+  try {
+    writeFileSync(tempPath, policyDocument, {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx",
+    });
+    if (!existsSync(filePath)) {
+      renameSync(tempPath, filePath);
+      created = true;
+    } else {
+      const existing = readBoundRebuildHandoff(filePath);
+      if (existing !== policyDocument) {
+        throw new Error("Existing rebuild policy handoff does not match its content identity");
+      }
+    }
+    const next = {
+      ...manifest,
+      rebuildPolicyHandoff: { file, sha256 },
+    };
+    writeManifest(manifest.backupPath, next);
+    const previousFile = manifest.rebuildPolicyHandoff?.file;
+    Object.assign(manifest, next);
+    published = true;
+    if (previousFile && previousFile !== file && !options.retainPreviousFile) {
+      rmSync(path.join(manifest.backupPath, previousFile), { force: true });
+    }
+    return next;
+  } catch (error) {
+    // Roll back only a file that never became authoritative. Once the manifest
+    // is published, removing the new file would strand recovery on a dangling
+    // content identity if cleanup of the superseded handoff fails.
+    if (created && !published) rmSync(filePath, { force: true });
+    throw error;
+  } finally {
+    try {
+      rmSync(tempPath, { force: true });
+    } catch {
+      // A same-directory temporary file is never recovery authority.
+    }
+  }
+}
+
+/** Read a transaction-bound policy only when its exact published digest still matches. */
+export function readRebuildPolicyHandoff(manifest: RebuildManifest): string | null {
+  const handoff = manifest.rebuildPolicyHandoff;
+  if (!handoff || handoff.retired === true) return null;
+  const content = readBoundRebuildHandoff(path.join(manifest.backupPath, handoff.file));
+  if (content === null) return null;
+  return createHash("sha256").update(content).digest("hex") === handoff.sha256 ? content : null;
+}
+
+function cloneRebuildMcpHandoff(
+  handoff: NonNullable<RebuildManifest["rebuildMcpHandoff"]>,
+): NonNullable<RebuildManifest["rebuildMcpHandoff"]> {
+  return {
+    entries: handoff.entries.map((entry) => ({
+      ...entry,
+      env: [...entry.env],
+      ...(entry.denyTools ? { denyTools: [...entry.denyTools] } : {}),
+      ...(entry.allowedIps ? { allowedIps: [...entry.allowedIps] } : {}),
+    })),
+    runtimeSelection: { ...handoff.runtimeSelection },
+    ...(handoff.retired === true ? { retired: true as const } : {}),
+  };
+}
+
+/** Publish source-derived MCP state only for a bounded rebuild recovery transaction. */
+export function writeRebuildMcpHandoff(
+  manifest: RebuildManifest,
+  entries: readonly RebuildMcpHandoffEntry[],
+  runtimeSelection: OpenShellRuntimeSelection,
+): RebuildManifest {
+  const handoff = { entries: [...entries], runtimeSelection };
+  if (!isRebuildMcpHandoff(handoff)) {
+    throw new Error("Cannot persist an invalid rebuild MCP recovery handoff");
+  }
+  const next = {
+    ...manifest,
+    rebuildMcpHandoff: cloneRebuildMcpHandoff(handoff),
+  };
+  writeManifest(manifest.backupPath, next);
+  Object.assign(manifest, next);
+  return next;
+}
+
+/** Read source-derived MCP recovery state only while its rebuild transaction is active. */
+export function readRebuildMcpHandoff(
+  manifest: RebuildManifest,
+): NonNullable<RebuildManifest["rebuildMcpHandoff"]> | null {
+  const handoff = manifest.rebuildMcpHandoff;
+  return handoff && handoff.retired !== true && isRebuildMcpHandoff(handoff)
+    ? cloneRebuildMcpHandoff(handoff)
+    : null;
+}
+
+/** Retire and remove the bounded MCP recovery handoff from a completed rebuild. */
+export function clearRebuildMcpHandoff(
+  manifest: RebuildManifest,
+  options: { retainRetirement?: boolean } = {},
+): boolean {
+  const handoff = manifest.rebuildMcpHandoff;
+  if (!handoff) return true;
+  if (handoff.retired !== true) {
+    const retired = {
+      ...manifest,
+      rebuildMcpHandoff: {
+        ...cloneRebuildMcpHandoff(handoff),
+        retired: true as const,
+      },
+    };
+    try {
+      writeManifest(manifest.backupPath, retired);
+    } catch {
+      return false;
+    }
+    Object.assign(manifest, retired);
+  }
+  if (options.retainRetirement === true) return true;
+  const cleared = { ...manifest };
+  delete cleared.rebuildMcpHandoff;
+  try {
+    writeManifest(manifest.backupPath, cleared);
+  } catch {
+    return false;
+  }
+  delete manifest.rebuildMcpHandoff;
+  return true;
+}
+
+/** Retire recovery authority, retain cleanup identity, then delete the handoff artifact. */
+export function clearRebuildPolicyHandoff(
+  manifest: RebuildManifest,
+  ops: {
+    write?: typeof writeManifest;
+    remove?: typeof rmSync;
+    retainRetirement?: boolean;
+  } = {},
+): boolean {
+  const handoff = manifest.rebuildPolicyHandoff;
+  if (!handoff) return true;
+  const write = ops.write ?? writeManifest;
+  const remove = ops.remove ?? rmSync;
+  if (handoff.retired !== true) {
+    const retired = {
+      ...manifest,
+      rebuildPolicyHandoff: { ...handoff, retired: true as const },
+    };
+    try {
+      write(manifest.backupPath, retired);
+    } catch {
+      return false;
+    }
+    Object.assign(manifest, retired);
+  }
+  try {
+    remove(path.join(manifest.backupPath, handoff.file), { force: true });
+  } catch {
+    return false;
+  }
+  if (ops.retainRetirement === true) return true;
+  const cleared = { ...manifest };
+  delete cleared.rebuildPolicyHandoff;
+  try {
+    write(manifest.backupPath, cleared);
+  } catch {
+    return false;
+  }
+  delete manifest.rebuildPolicyHandoff;
+  return true;
+}
 
 function readManifestPayload(backupPath: string): unknown | null {
   const manifestPath = path.join(backupPath, "rebuild-manifest.json");
@@ -2407,37 +4087,30 @@ function readManifestPayload(backupPath: string): unknown | null {
   }
 }
 
-function hasInvalidMarkedOpenClawPluginProvenance(backupPath: string): boolean {
-  const parsed = readManifestPayload(backupPath);
-  return (
-    isObjectRecord(parsed) &&
-    parsed.reconcileOpenClawImagePluginProvenance === true &&
-    !hasAuthoritativeOpenClawImagePluginProvenance(parsed)
-  );
-}
-
 function readManifest(backupPath: string): RebuildManifest | null {
   try {
     const parsed = readManifestPayload(backupPath);
     if (!isRebuildManifest(parsed)) return null;
-    const manifest = parsed as RebuildManifest & { dir?: string; writableDir?: string };
-    const dir = manifest.dir ?? manifest.writableDir;
-    if (!dir) return null;
+    const manifest = parsed;
     const runtimeSnapshot =
       manifest.runtimeSnapshot === undefined
         ? undefined
         : cloneSandboxRuntimeSnapshot(manifest.runtimeSnapshot);
     const workload =
       manifest.workload === undefined ? undefined : cloneSandboxWorkloadReceipt(manifest.workload);
+    const hostLocalInferenceReceipt = registry.cloneSandboxHostLocalInferenceReceipt(
+      manifest.hostLocalInferenceReceipt,
+    );
+    const hostLocalInferenceProvenance = registry.cloneSandboxHostLocalInferenceProvenance(
+      manifest.hostLocalInferenceProvenance,
+    );
     return {
       ...manifest,
-      dir,
-      // Preserve repeated normalized paths from this untrusted payload so the
-      // restore contract can reject them instead of silently de-duplicating.
-      stateFiles: normalizeStateFileSpecsPreservingDuplicates(manifest.stateFiles ?? []),
       blueprintDigest: manifest.blueprintDigest ?? null,
       ...(runtimeSnapshot === undefined ? {} : { runtimeSnapshot }),
       ...(workload === undefined ? {} : { workload }),
+      ...(typeof hostLocalInferenceReceipt === "string" ? { hostLocalInferenceReceipt } : {}),
+      ...(hostLocalInferenceProvenance ? { hostLocalInferenceProvenance } : {}),
     };
   } catch {
     return null;
@@ -2451,10 +4124,36 @@ export type RebuildRecoveryManifestValidation =
   | { ok: false; reason: string };
 
 /**
- * Remove one completed rebuild backup without allowing a caller-controlled
+ * Remove one rebuild backup without allowing a caller-controlled
  * path to escape the sandbox's timestamped backup directory.
  */
-export function removeSandboxStateBackup(sandboxName: string, backupPath: string): boolean {
+function removePathWithinDeadline(targetPath: string, deadlineMs?: number): boolean {
+  if (deadlineMs === undefined) {
+    rmSync(targetPath, { recursive: true, force: true });
+  } else {
+    const timeout = remainingBackupTimeoutMs(deadlineMs, 60_000);
+    if (timeout === null) return false;
+    const removal = spawnSync(
+      process.execPath,
+      ["-e", "require('node:fs').rmSync(process.argv[1],{recursive:true,force:true})", targetPath],
+      {
+        timeout,
+        killSignal: "SIGKILL",
+        stdio: "ignore",
+        windowsHide: true,
+        env: { ...process.env, NODE_OPTIONS: undefined, NODE_PATH: undefined },
+      },
+    );
+    if (removal.status !== 0 || removal.error) return false;
+  }
+  return !existsSync(targetPath);
+}
+
+export function removeSandboxStateBackup(
+  sandboxName: string,
+  backupPath: string,
+  deadlineMs?: number,
+): boolean {
   const rebuildBackupsRoot = path.resolve(REBUILD_BACKUPS_DIR);
   const sandboxBackupRoot = path.resolve(rebuildBackupsRoot, sandboxName);
   const candidateBackupPath = path.resolve(backupPath);
@@ -2469,8 +4168,7 @@ export function removeSandboxStateBackup(sandboxName: string, backupPath: string
 
   try {
     rejectSymlinksOnPath(candidateBackupPath);
-    rmSync(candidateBackupPath, { recursive: true, force: true });
-    return !existsSync(candidateBackupPath);
+    return removePathWithinDeadline(candidateBackupPath, deadlineMs);
   } catch {
     return false;
   }
@@ -2508,13 +4206,19 @@ export function validateRebuildRecoveryManifest(
 
   const persisted = readManifest(candidateBackupPath);
   if (!persisted || persisted.version !== MANIFEST_VERSION) {
-    return { ok: false, reason: "latest backup manifest is missing, malformed, or unsupported" };
+    return {
+      ok: false,
+      reason: "latest backup manifest is missing, malformed, or unsupported",
+    };
   }
   if (persisted.sandboxName !== sandboxName) {
     return {
       ok: false,
       reason: `manifest sandbox '${persisted.sandboxName}' does not match '${sandboxName}'`,
     };
+  }
+  if (persisted.backupComplete === false) {
+    return { ok: false, reason: "latest backup is incomplete" };
   }
   if (persisted.agentType !== expectedAgent) {
     return {
@@ -2526,7 +4230,10 @@ export function validateRebuildRecoveryManifest(
     persisted.timestamp !== candidate.timestamp ||
     path.resolve(persisted.backupPath) !== candidateBackupPath
   ) {
-    return { ok: false, reason: "persisted backup identity changed during validation" };
+    return {
+      ok: false,
+      reason: "persisted backup identity changed during validation",
+    };
   }
 
   return { ok: true, manifest: persisted };
@@ -2566,114 +4273,48 @@ export function isManagedImageRecoveryAllowed(
   );
 }
 
-/**
- * List available backups for a sandbox, newest first, each enriched with a
- * virtual `snapshotVersion` number.
- *
- * Version numbers are position-based (v1 = oldest by timestamp, vN = newest)
- * and computed fresh on every call — they are NOT persisted, so deleting a
- * snapshot will re-number everything newer than it.
- */
-export function listBackups(sandboxName: string): SnapshotEntry[] {
-  const dir = path.join(REBUILD_BACKUPS_DIR, sandboxName);
+/** Locate a sandbox's backup directory without trusting manifest-recorded paths. */
+export function getSandboxBackupDirectory(
+  sandboxName: string,
+  gatewayPort: number = GATEWAY_PORT,
+): string {
+  return path.join(nemoclawStateRoot(HOME_DIR, gatewayPort), "rebuild-backups", sandboxName);
+}
+
+/** List complete recovery backups for a sandbox, newest first. */
+export function listBackups(
+  sandboxName: string,
+  gatewayPort: number = GATEWAY_PORT,
+): SnapshotEntry[] {
+  const dir = getSandboxBackupDirectory(sandboxName, gatewayPort);
   if (!existsSync(dir)) return [];
 
   const rawEntries = readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory());
 
   const manifests: RebuildManifest[] = [];
   for (const entry of rawEntries) {
-    const m = readManifest(path.join(dir, entry.name));
-    if (m) manifests.push(m);
+    const backupPath = path.join(dir, entry.name);
+    const m = readManifest(backupPath);
+    if (
+      m &&
+      m.version === MANIFEST_VERSION &&
+      m.nativeState !== undefined &&
+      m.backupComplete !== false
+    ) {
+      manifests.push(m);
+    }
   }
 
-  // Assign version numbers by timestamp-ascending position (v1 = oldest).
-  const asc = [...manifests].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-  const numbered: SnapshotEntry[] = asc.map((m, i) => ({
-    ...m,
-    snapshotVersion: i + 1,
-  }));
-
-  // Return newest-first for display.
-  return numbered.reverse();
+  return manifests.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
 }
 
 /**
  * Get the most recent backup for a sandbox, or null.
  */
-export function getLatestBackup(sandboxName: string): SnapshotEntry | null {
-  const backups = listBackups(sandboxName);
-  return backups[0] || null;
-}
-
-export interface SnapshotMatchResult {
-  match: SnapshotEntry | null;
-}
-
-/**
- * Resolve a user-supplied snapshot selector to a single backup.
- *
- * Selector precedence:
- *   1. `v<N>` — exact (virtual) snapshotVersion match (case-insensitive)
- *   2. exact user-assigned name match
- *   3. exact timestamp match
- */
-export function findBackup(sandboxName: string, selector: string): SnapshotMatchResult {
-  const backups = listBackups(sandboxName);
-
-  const versionMatch = VERSION_SELECTOR_RE.exec(selector);
-  if (versionMatch) {
-    const wanted = Number.parseInt(versionMatch[1], 10);
-    const hit = backups.find((b) => b.snapshotVersion === wanted);
-    return { match: hit ?? null };
-  }
-
-  const byName = backups.find((b) => b.name === selector);
-  if (byName) return { match: byName };
-
-  const byExactTimestamp = backups.find((b) => b.timestamp === selector);
-  if (byExactTimestamp) return { match: byExactTimestamp };
-
-  return { match: null };
-}
-
-// ── CLI argv parser ────────────────────────────────────────────────
-//
-// Argument parser for `nemoclaw <name> snapshot restore [selector] [--to <dst>]`.
-export interface RestoreArgs {
-  ok: true;
-  targetSandbox: string;
-  selector: string | null;
-}
-
-export interface RestoreArgsError {
-  ok: false;
-  error: string;
-}
-
-export type RestoreArgsResult = RestoreArgs | RestoreArgsError;
-
-export function parseRestoreArgs(
+export function getLatestBackup(
   sandboxName: string,
-  subArgs: readonly string[],
-): RestoreArgsResult {
-  const positional: string[] = [];
-  let targetSandbox = sandboxName;
-  for (let i = 1; i < subArgs.length; i++) {
-    const token = subArgs[i];
-    if (token === "--to") {
-      const value = subArgs[i + 1];
-      if (!value || value.startsWith("--")) {
-        return { ok: false, error: "--to requires a target sandbox name." };
-      }
-      targetSandbox = value;
-      i++;
-    } else {
-      positional.push(token);
-    }
-  }
-  return {
-    ok: true,
-    targetSandbox,
-    selector: positional[0] ?? null,
-  };
+  gatewayPort: number = GATEWAY_PORT,
+): SnapshotEntry | null {
+  const backups = listBackups(sandboxName, gatewayPort);
+  return backups[0] || null;
 }

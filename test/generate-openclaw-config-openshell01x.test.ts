@@ -65,7 +65,7 @@ describe("OpenClaw config for OpenShell 0.1.x provider attachment (#33)", () => 
   it("ships no provider, API key, or default model on the 0.1.x line", () => {
     const config = buildConfig(imageDefaultEnv({ NEMOCLAW_OPENSHELL_LINE: "0.1" }));
 
-    expect(config.models.providers).toEqual({});
+    expect(config.models).toBeUndefined();
     expect(config.agents.defaults.model).toBeUndefined();
     expect(JSON.stringify(config)).not.toContain("inference.local");
     expect(JSON.stringify(config)).not.toContain('"unused"');
@@ -113,7 +113,7 @@ describe("OpenClaw config for OpenShell 0.1.x provider attachment (#33)", () => 
 
     expect(config.agents.entries.research).toBeDefined();
     expect(config.agents.entries.research).not.toHaveProperty("model");
-    expect(config.models.providers).toEqual({});
+    expect(config.models).toBeUndefined();
   });
 
   it("rejects explicit extra agent and subagent models on the 0.1.x line", () => {

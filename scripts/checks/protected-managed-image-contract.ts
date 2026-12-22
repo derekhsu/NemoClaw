@@ -1,13 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import type { ManagedStartupAgent } from "../../src/lib/onboard/managed-startup/profile.ts";
+import type { ShippedManagedImageAgent } from "../../src/lib/onboard/managed-image/contract.ts";
 
-export const PROTECTED_MANAGED_IMAGE_AGENTS = [
-  "openclaw",
-  "hermes",
-  "langchain-deepagents-code",
-] as const satisfies readonly ManagedStartupAgent[];
+const BASE_REPOSITORIES: Readonly<Record<ShippedManagedImageAgent, string>> = Object.freeze({
+  openclaw: "ghcr.io/nvidia/nemoclaw/sandbox-base",
+  hermes: "ghcr.io/nvidia/nemoclaw/hermes-sandbox-base",
+  "langchain-deepagents-code": "ghcr.io/nvidia/nemoclaw/langchain-deepagents-code-sandbox-base",
+});
+
+export const PROTECTED_MANAGED_IMAGE_AGENTS = Object.freeze(
+  Object.keys(BASE_REPOSITORIES),
+) as readonly ShippedManagedImageAgent[];
 
 export const PROTECTED_MANAGED_IMAGE_PLATFORMS = ["linux/amd64", "linux/arm64"] as const;
 export const PROTECTED_MANAGED_IMAGE_MULTIARCH_JOB_ID = "managed-image-multiarch-startup" as const;
@@ -17,7 +21,7 @@ export const PROTECTED_MANAGED_IMAGE_ACTIVATION_PATH =
 export type ProtectedManagedImagePlatform = (typeof PROTECTED_MANAGED_IMAGE_PLATFORMS)[number];
 
 export type ProtectedManagedImageContract = {
-  readonly agent: ManagedStartupAgent;
+  readonly agent: ShippedManagedImageAgent;
   readonly baseReference: string;
   readonly digest: string;
   readonly localContentId: string;
@@ -26,8 +30,9 @@ export type ProtectedManagedImageContract = {
 };
 
 export type ProtectedManagedImageActivation = {
-  readonly agents: readonly ManagedStartupAgent[];
-  readonly contractVersion: 1;
+  readonly agents: readonly ShippedManagedImageAgent[];
+  readonly contractVersion: 1 | 2;
+  readonly dcodeBaseSource?: "candidate";
   readonly jobId: typeof PROTECTED_MANAGED_IMAGE_MULTIARCH_JOB_ID;
   readonly platforms: readonly ProtectedManagedImagePlatform[];
 };
@@ -35,7 +40,7 @@ export type ProtectedManagedImageActivation = {
 export type ProtectedManagedImageDirectRun = Pick<
   ProtectedManagedImageContract,
   "agent" | "digest" | "platform" | "reference"
->;
+> & { readonly hermesDiscordStatus?: "passed" };
 
 export type ProtectedManagedImageEvidence = {
   readonly baseSha: string;
@@ -65,11 +70,6 @@ const DIGEST_PATTERN = /^sha256:[a-f0-9]{64}$/u;
 export const PROTECTED_MANAGED_IMAGE_SHA_PATTERN = /^[a-f0-9]{40}$/u;
 export const PROTECTED_MANAGED_IMAGE_COHORT_PATTERN =
   /^protected-[1-9][0-9]{0,19}-[1-9][0-9]{0,9}$/u;
-const BASE_REPOSITORIES: Readonly<Record<ManagedStartupAgent, string>> = Object.freeze({
-  openclaw: "ghcr.io/nvidia/nemoclaw/sandbox-base",
-  hermes: "ghcr.io/nvidia/nemoclaw/hermes-sandbox-base",
-  "langchain-deepagents-code": "ghcr.io/nvidia/nemoclaw/langchain-deepagents-code-sandbox-base",
-});
 
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -116,7 +116,7 @@ function parseEntry(
   exactKeys(entry);
   if (
     typeof entry.agent !== "string" ||
-    !PROTECTED_MANAGED_IMAGE_AGENTS.includes(entry.agent as ManagedStartupAgent)
+    !PROTECTED_MANAGED_IMAGE_AGENTS.includes(entry.agent as ShippedManagedImageAgent)
   ) {
     throw new Error("protected managed-image contract entry has an invalid agent");
   }
@@ -135,16 +135,23 @@ function parseEntry(
   if (entry.reference !== `${expectedRepository}@${entry.digest}`) {
     throw new Error("protected managed-image contract entry is not the exact agent digest");
   }
-  const basePrefix = `${BASE_REPOSITORIES[entry.agent as ManagedStartupAgent]}@`;
+  const basePrefix = `${BASE_REPOSITORIES[entry.agent as ShippedManagedImageAgent]}@`;
+  const candidateBasePrefix = `localhost:5000/nemoclaw-managed-protected-base/${entry.agent}@`;
   if (
     typeof entry.baseReference !== "string" ||
-    !entry.baseReference.startsWith(basePrefix) ||
-    !DIGEST_PATTERN.test(entry.baseReference.slice(basePrefix.length))
+    (!(
+      entry.baseReference.startsWith(basePrefix) &&
+      DIGEST_PATTERN.test(entry.baseReference.slice(basePrefix.length))
+    ) &&
+      !(
+        entry.baseReference.startsWith(candidateBasePrefix) &&
+        DIGEST_PATTERN.test(entry.baseReference.slice(candidateBasePrefix.length))
+      ))
   ) {
     throw new Error("protected managed-image contract entry has an invalid base reference");
   }
   return {
-    agent: entry.agent as ManagedStartupAgent,
+    agent: entry.agent as ShippedManagedImageAgent,
     baseReference: entry.baseReference,
     digest: entry.digest,
     localContentId: entry.localContentId,
@@ -181,11 +188,14 @@ export function parseProtectedManagedImageActivation(
   const activation = record(value);
   requireExactKeys(
     activation,
-    ["agents", "contractVersion", "jobId", "platforms"],
+    activation.contractVersion === 2
+      ? ["agents", "contractVersion", "dcodeBaseSource", "jobId", "platforms"]
+      : ["agents", "contractVersion", "jobId", "platforms"],
     "protected managed-image activation",
   );
   if (
-    activation.contractVersion !== 1 ||
+    (activation.contractVersion !== 1 && activation.contractVersion !== 2) ||
+    (activation.contractVersion === 2 && activation.dcodeBaseSource !== "candidate") ||
     activation.jobId !== PROTECTED_MANAGED_IMAGE_MULTIARCH_JOB_ID ||
     JSON.stringify(activation.agents) !== JSON.stringify(PROTECTED_MANAGED_IMAGE_AGENTS) ||
     JSON.stringify(activation.platforms) !== JSON.stringify(PROTECTED_MANAGED_IMAGE_PLATFORMS)
@@ -194,7 +204,8 @@ export function parseProtectedManagedImageActivation(
   }
   return {
     agents: PROTECTED_MANAGED_IMAGE_AGENTS,
-    contractVersion: 1,
+    contractVersion: activation.contractVersion as 1 | 2,
+    ...(activation.contractVersion === 2 ? { dcodeBaseSource: "candidate" as const } : {}),
     jobId: PROTECTED_MANAGED_IMAGE_MULTIARCH_JOB_ID,
     platforms: PROTECTED_MANAGED_IMAGE_PLATFORMS,
   };
@@ -260,24 +271,31 @@ export function parseProtectedManagedImageEvidence(
     throw new Error("protected managed-image evidence must directly run every contract");
   }
   const contractByAgent = new Map(contracts.map((contract) => [contract.agent, contract]));
-  const seenAgents = new Set<ManagedStartupAgent>();
+  const seenAgents = new Set<ShippedManagedImageAgent>();
   const directRuns = evidence.directRuns.map((value): ProtectedManagedImageDirectRun => {
     const directRun = record(value);
     requireExactKeys(
       directRun,
-      ["agent", "digest", "platform", "reference"],
+      [
+        "agent",
+        "digest",
+        "platform",
+        "reference",
+        ...(directRun.agent === "hermes" ? ["hermesDiscordStatus"] : []),
+      ],
       "protected managed-image direct run",
     );
     const contract =
       typeof directRun.agent === "string"
-        ? contractByAgent.get(directRun.agent as ManagedStartupAgent)
+        ? contractByAgent.get(directRun.agent as ShippedManagedImageAgent)
         : undefined;
     if (
       !contract ||
       seenAgents.has(contract.agent) ||
       directRun.digest !== contract.digest ||
       directRun.platform !== contract.platform ||
-      directRun.reference !== contract.reference
+      directRun.reference !== contract.reference ||
+      (contract.agent === "hermes" && directRun.hermesDiscordStatus !== "passed")
     ) {
       throw new Error("protected managed-image direct run does not match its exact contract");
     }
@@ -287,6 +305,7 @@ export function parseProtectedManagedImageEvidence(
       digest: contract.digest,
       platform: contract.platform,
       reference: contract.reference,
+      ...(contract.agent === "hermes" ? { hermesDiscordStatus: "passed" as const } : {}),
     };
   });
   if (seenAgents.size !== PROTECTED_MANAGED_IMAGE_AGENTS.length) {

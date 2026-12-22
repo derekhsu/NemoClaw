@@ -73,29 +73,32 @@ describe("OpenClaw sandbox restart patch", () => {
     [{ OPENSHELL_SANDBOX: "1", NEMOCLAW_OPENCLAW_HOST_RESTART: "1" }, true],
     [{ OPENSHELL_SANDBOX: "1" }, false],
     [{ NEMOCLAW_OPENCLAW_HOST_RESTART: "1" }, false],
-  ] as const)("limits backend authentication to an explicit sandbox host restart: %j", async (env, hostRestart) => {
-    const restart = vm.runInNewContext(
-      `${patchHostSafeRestart(nativeSafeRestart)}; runSafeGatewayRestart`,
-      {
-        process: { env },
-        callGatewayCli: async (opts: unknown) => opts,
-      },
-    );
-    const target = { pid: 123, ownerId: "native-owner", port: 18791 };
-    expect(await restart({ skipDeferral: true }, target)).toEqual({
-      method: "gateway.restart.request",
-      params: { target, skipDeferral: true },
-      timeoutMs: 10000,
-      ...(hostRestart
-        ? {
-            clientName: "gateway-client",
-            mode: "backend",
-            requireLocalBackendSharedAuth: true,
-            sharedStateMode: "read-only",
-          }
-        : {}),
-    });
-  });
+  ] as const)(
+    "limits backend authentication to an explicit sandbox host restart: %j",
+    async (env, hostRestart) => {
+      const restart = vm.runInNewContext(
+        `${patchHostSafeRestart(nativeSafeRestart)}; runSafeGatewayRestart`,
+        {
+          process: { env },
+          callGatewayCli: async (opts: unknown) => opts,
+        },
+      );
+      const target = { pid: 123, ownerId: "native-owner", port: 18791 };
+      expect(await restart({ skipDeferral: true }, target)).toEqual({
+        method: "gateway.restart.request",
+        params: { target, skipDeferral: true },
+        timeoutMs: 10000,
+        ...(hostRestart
+          ? {
+              clientName: "gateway-client",
+              mode: "backend",
+              requireLocalBackendSharedAuth: true,
+              sharedStateMode: "read-only",
+            }
+          : {}),
+      });
+    },
+  );
   it("audits the host restart adaptation and rejects native drift", () => {
     const patched = patchHostSafeRestart(nativeSafeRestart);
     expect(patchHostSafeRestart(patched)).toBe(patched);
@@ -116,17 +119,17 @@ describe("OpenClaw sandbox restart patch", () => {
       "Expected one",
     );
   });
-  it.each([
-    true,
-    false,
-  ])("replaces the OpenShell process when generic container detection is %s", (container) => {
-    const { restart, execve, processStub } = restartHarness({ container });
-    expect(() => restart({ env: { RESTART_TRACE: "trace-id" } })).toThrow("replaced");
-    expect(execve).toHaveBeenCalledExactlyOnceWith(processStub.execPath, processStub.argv, {
-      ...processStub.env,
-      RESTART_TRACE: "trace-id",
-    });
-  });
+  it.each([true, false])(
+    "replaces the OpenShell process when generic container detection is %s",
+    (container) => {
+      const { restart, execve, processStub } = restartHarness({ container });
+      expect(() => restart({ env: { RESTART_TRACE: "trace-id" } })).toThrow("replaced");
+      expect(execve).toHaveBeenCalledExactlyOnceWith(processStub.execPath, processStub.argv, {
+        ...processStub.env,
+        RESTART_TRACE: "trace-id",
+      });
+    },
+  );
 
   it.each([
     { sandbox: false },
@@ -180,18 +183,23 @@ describe("OpenClaw sandbox restart patch", () => {
     expect(() => patchContainerRestart(nativeRestart + nativeRestart)).toThrow("Expected one");
   });
 
-  it.each(["2026.3.11", "2026.4.24"])("leaves legacy fixture %s unchanged", (version) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-restart-legacy-"));
-    try {
-      fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version }));
-      const dist = path.join(root, "dist");
-      expect(() => patchOpenClawContainerRestart(dist)).not.toThrow();
-      expect(() => patchOpenClawContainerRestart(dist, true)).not.toThrow();
-      expect(fs.readdirSync(root)).toEqual(["package.json"]);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
+  it.each(["2026.3.11", "2026.4.24"])(
+    "rejects unsupported version %s without writing to the image",
+    (version) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-restart-unsupported-"));
+      try {
+        fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version }));
+        const dist = path.join(root, "dist");
+        expect(() => patchOpenClawContainerRestart(dist)).toThrow("Unsupported OpenClaw version");
+        expect(() => patchOpenClawContainerRestart(dist, true)).toThrow(
+          "Unsupported OpenClaw version",
+        );
+        expect(fs.readdirSync(root)).toEqual(["package.json"]);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("audits the pinned installed package and rejects version drift before writing", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-restart-patch-"));

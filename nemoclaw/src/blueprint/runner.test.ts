@@ -14,10 +14,13 @@ import {
 } from "./runner-mock-fixtures.js";
 import {
   blueprintWithPolicyAdditions,
-  failureResult,
+  createMutableSandboxPolicyResult,
   minimalBlueprint,
   resultForCommandFailure,
+  resultWithBlueprintPolicy,
   routedBlueprint,
+  TEST_SANDBOX_POLICY,
+  TEST_SANDBOX_POLICY_PATH,
 } from "./runner-test-fixtures.js";
 
 // ── In-memory filesystem ────────────────────────────────────────
@@ -28,7 +31,8 @@ vi.mock("node:os", () => ({
   homedir: () => FAKE_HOME,
 }));
 
-vi.mock("node:crypto", () => ({
+vi.mock("node:crypto", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:crypto")>()),
   randomUUID: () => FIXED_RUN_UUID,
 }));
 
@@ -38,8 +42,13 @@ vi.mock("node:fs", async (importOriginal) => {
   return {
     ...original,
     existsSync: memory.existsSync,
+    closeSync: memory.closeSync,
+    fsyncSync: memory.fsyncSync,
     mkdirSync: memory.mkdirSync,
-    readFileSync: memory.readFileSync,
+    openSync: memory.openSync,
+    readFileSync: vi.fn(memory.readFileSync),
+    renameSync: memory.renameSync,
+    unlinkSync: memory.unlinkSync,
     writeFileSync: memory.writeFileSync,
     readdirSync: memory.readdirSync,
   };
@@ -57,12 +66,18 @@ vi.mock("./ssrf.js", async (importOriginal) => {
     validateEndpointUrl: vi.fn(async (url: string) => resolvedEndpointFor(url)),
   };
 });
+vi.mock("./private-networks.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./private-networks.js")>()),
+  isPrivateHostname: () => false,
+}));
 
 const { validateEndpointUrl } = await import("./ssrf.js");
 const mockedValidateEndpoint = vi.mocked(validateEndpointUrl);
 
 const { emitRunId, loadBlueprint, actionPlan, actionApply, actionStatus, actionRollback, main } =
   await import("./runner.js");
+const { readFileSync } = await import("node:fs");
+const mockedReadFileSync = vi.mocked(readFileSync);
 
 // ── Helpers ─────────────────────────────────────────────────────
 
@@ -80,15 +95,14 @@ function seedBlueprintFile(bp?: Record<string, unknown>): void {
 
 function mockCurrentPolicy(stdout: string): void {
   mockExeca.mockImplementation(async (_cmd: string, args: string[]) => {
-    if (
-      args[0] === "policy" &&
-      args[1] === "get" &&
-      args[2] === "--base" &&
-      args[3] === "test-sandbox"
-    ) {
+    if (args.join(" ") === "policy get -g test-gateway --base test-sandbox") {
       return { exitCode: 0, stdout, stderr: "" };
     }
-    return { exitCode: 0, stdout: "", stderr: "" };
+    return resultWithBlueprintPolicy(args, {
+      exitCode: 0,
+      stdout: "",
+      stderr: "",
+    });
   });
 }
 
@@ -97,6 +111,8 @@ function mockCurrentPolicy(stdout: string): void {
 describe("runner", () => {
   beforeEach(() => {
     store.clear();
+    addFile(TEST_SANDBOX_POLICY_PATH, TEST_SANDBOX_POLICY);
+    vi.stubEnv("OPENSHELL_SANDBOX_POLICY", TEST_SANDBOX_POLICY_PATH);
     stdoutCapture.reset();
     vi.clearAllMocks();
     delete process.env.NEMOCLAW_BLUEPRINT_PATH;
@@ -104,6 +120,7 @@ describe("runner", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   describe("emitRunId", () => {
@@ -379,6 +396,25 @@ describe("runner", () => {
     });
   });
 
+  it.each(["GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "PATH"])(
+    "rejects unrelated host variable %s during apply",
+    async (credential_env) => {
+      captureStdout();
+      mockExeca.mockResolvedValue({ exitCode: 0 });
+      const bp = minimalBlueprint();
+      const components = bp.components as {
+        inference: { profiles: { default: { credential_env: string } } };
+      };
+      components.inference.profiles.default.credential_env = credential_env;
+      await expect(actionApply("default", bp)).rejects.toThrow(/supported inference credential/);
+      expect(
+        mockExeca.mock.calls.some(
+          ([command, args]) => command === "openshell" && args?.includes("create"),
+        ),
+      ).toBe(false);
+    },
+  );
+
   describe("actionPlan", () => {
     it("throws when profile is not found", async () => {
       captureStdout();
@@ -409,58 +445,60 @@ describe("runner", () => {
       expect(plan.dry_run).toBe(false);
     });
 
-    it("does not expose credential field names or secret values in public plan output", async () => {
-      captureStdout();
-      mockExeca.mockResolvedValue({ exitCode: 0 });
-      const bp = {
-        components: {
-          inference: {
-            profiles: {
-              secrets: {
-                provider_type: "openai",
-                provider_name: "secret-provider",
-                endpoint: "https://api.example.com/v1",
-                model: "gpt-4",
-                credential_env: "SECRET_KEY",
-                credential_default: "default-secret-value",
-                token: "future-token-value",
-                authorization: "Bearer future-authorization",
+    it.each([
+      "credential_env",
+      "credential_default",
+      "NVIDIA_INFERENCE_API_KEY",
+      "default-secret-value",
+      "real-secret-value",
+      "future-token-value",
+      "future-authorization",
+    ])(
+      "does not expose credential field names or secret values in public plan output [%s]",
+      async (leaked) => {
+        captureStdout();
+        mockExeca.mockResolvedValue({ exitCode: 0 });
+        const bp = {
+          components: {
+            inference: {
+              profiles: {
+                secrets: {
+                  provider_type: "openai",
+                  provider_name: "secret-provider",
+                  endpoint: "https://api.example.com/v1",
+                  model: "gpt-4",
+                  credential_env: "NVIDIA_INFERENCE_API_KEY",
+                  credential_default: "default-secret-value",
+                  token: "future-token-value",
+                  authorization: "Bearer future-authorization",
+                },
               },
             },
+            sandbox: { image: "openclaw", name: "sb", forward_ports: [18789] },
           },
-          sandbox: { image: "openclaw", name: "sb", forward_ports: [18789] },
-        },
-      };
-      process.env.SECRET_KEY = "real-secret-value";
-      try {
-        const plan = await actionPlan("secrets", bp);
-        const rendered = capturedJsonOutput<{
-          inference: Record<string, unknown>;
-        }>();
-        const out = stdoutText();
+        };
+        process.env.NVIDIA_INFERENCE_API_KEY = "real-secret-value";
+        try {
+          const plan = await actionPlan("secrets", bp);
+          const rendered = capturedJsonOutput<{
+            inference: Record<string, unknown>;
+          }>();
+          const out = stdoutText();
 
-        expect(plan.inference).not.toHaveProperty("credential_env");
-        expect(rendered.inference).toEqual({
-          provider_type: "openai",
-          provider_name: "secret-provider",
-          endpoint: "https://api.example.com/v1",
-          model: "gpt-4",
-        });
-        for (const leaked of [
-          "credential_env",
-          "credential_default",
-          "SECRET_KEY",
-          "default-secret-value",
-          "real-secret-value",
-          "future-token-value",
-          "future-authorization",
-        ]) {
+          expect(plan.inference).not.toHaveProperty("credential_env");
+          expect(rendered.inference).toEqual({
+            provider_type: "openai",
+            provider_name: "secret-provider",
+            endpoint: "https://api.example.com/v1",
+            model: "gpt-4",
+          });
+
           expect(out).not.toContain(leaked);
+        } finally {
+          delete process.env.NVIDIA_INFERENCE_API_KEY;
         }
-      } finally {
-        delete process.env.SECRET_KEY;
-      }
-    });
+      },
+    );
 
     it("passes dryRun through to the plan", async () => {
       captureStdout();
@@ -483,7 +521,7 @@ describe("runner", () => {
                 provider_type: "openai",
                 endpoint: "http://169.254.169.254/latest/meta-data",
                 model: "gpt-4",
-                credential_env: "KEY",
+                credential_env: "NIM_API_KEY",
               },
             },
           },
@@ -508,31 +546,30 @@ describe("runner", () => {
       expect(out).toContain("PROGRESS:100:Plan complete");
     });
 
-    it("includes router info when router is enabled", async () => {
-      captureStdout();
-      mockExeca.mockResolvedValue({ exitCode: 0 });
-
-      const plan = await actionPlan("routed", routedBlueprint());
-      expect(plan.router.enabled).toBe(true);
-      expect(plan.router.port).toBe(4000);
-      expect(plan.router.pool_config_path).toBe("router/pool-config.yaml");
+    it("rejects the retired router profile without running external commands", async () => {
+      await expect(actionPlan("routed", routedBlueprint())).rejects.toThrow(
+        "Model Router has been removed",
+      );
+      expect(mockExeca).not.toHaveBeenCalled();
     });
 
-    it("defaults router to disabled when not in blueprint", async () => {
+    it("omits retired router metadata from a normal plan", async () => {
       captureStdout();
-      mockExeca.mockResolvedValue({ exitCode: 0 });
-
       const plan = await actionPlan("default", minimalBlueprint());
-      expect(plan.router.enabled).toBe(false);
-      expect(plan.router.port).toBe(4000);
+      expect(plan).not.toHaveProperty("router");
     });
   });
 
   describe("actionApply", () => {
     beforeEach(() => {
       captureStdout();
-      // Default: all subprocess calls succeed
-      mockExeca.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+      mockExeca.mockImplementation(async (_cmd: string, args: string[]) =>
+        resultWithBlueprintPolicy(args, {
+          exitCode: 0,
+          stdout: "",
+          stderr: "",
+        }),
+      );
     });
 
     it("creates sandbox with correct arguments", async () => {
@@ -540,8 +577,72 @@ describe("runner", () => {
 
       expect(mockExeca).toHaveBeenCalledWith(
         "openshell",
-        ["sandbox", "create", "--from", "openclaw", "--name", "test-sandbox", "--forward", "18789"],
+        [
+          "sandbox",
+          "create",
+          "-g",
+          "test-gateway",
+          "--from",
+          "openclaw",
+          "--name",
+          "test-sandbox",
+          "--policy",
+          TEST_SANDBOX_POLICY_PATH,
+          "--forward",
+          "18789",
+        ],
         expect.objectContaining({ reject: false }),
+      );
+    });
+
+    it("binds policy-authorized OpenShell operations to the selected gateway configuration", async () => {
+      vi.stubEnv("OPENSHELL_GATEWAY_ENDPOINT", "https://ambient-gateway.invalid");
+      vi.stubEnv("OPENSHELL_GATEWAY_INSECURE", "true");
+      const commandResult = createMutableSandboxPolicyResult(() => {
+        const merged = [...store.entries()].find(([path]) => path.endsWith("policy-update.yaml"));
+        return YAML.parse(merged?.[1].content ?? TEST_SANDBOX_POLICY);
+      });
+      mockExeca.mockImplementation(async (_cmd: string, args: string[]) => commandResult(args));
+
+      await actionApply(
+        "default",
+        blueprintWithPolicyAdditions({
+          nim_service: {
+            name: "nim_service",
+            endpoints: [{ host: "integrate.api.nvidia.com", port: 443, access: "full" }],
+          },
+        }),
+      );
+
+      const boundOptions = expect.objectContaining({
+        extendEnv: false,
+        env: expect.objectContaining({
+          OPENSHELL_GATEWAY: "test-gateway",
+        }),
+      });
+      expect(mockExeca).toHaveBeenCalledWith(
+        "openshell",
+        ["policy", "get", "-g", "test-gateway", "--base", "test-sandbox"],
+        boundOptions,
+      );
+      expect(mockExeca).toHaveBeenCalledWith(
+        "openshell",
+        expect.arrayContaining(["policy", "set"]),
+        boundOptions,
+      );
+      expect(mockExeca).not.toHaveBeenCalledWith(
+        "openshell",
+        expect.anything(),
+        expect.objectContaining({
+          env: expect.objectContaining({ OPENSHELL_GATEWAY_ENDPOINT: expect.anything() }),
+        }),
+      );
+      expect(mockExeca).not.toHaveBeenCalledWith(
+        "openshell",
+        expect.anything(),
+        expect.objectContaining({
+          env: expect.objectContaining({ OPENSHELL_GATEWAY_INSECURE: expect.anything() }),
+        }),
       );
     });
 
@@ -549,7 +650,7 @@ describe("runner", () => {
 
     it("rejects provider creation failure with a compensated ownership plan (#6703)", async () => {
       const credential = "provider-secret-value";
-      process.env.MY_API_KEY = credential;
+      process.env.NIM_API_KEY = credential;
       mockExeca.mockImplementation(async (_cmd: string, args: string[]) =>
         resultForCommandFailure(
           args,
@@ -568,7 +669,7 @@ describe("runner", () => {
           /Failed to create inference provider 'my-provider'.*provider setup failed/i,
         );
         expect((error as Error).message).toContain("OPENAI_API_KEY=<REDACTED>");
-        expect((error as Error).message).toContain("Authorization: Bearer <REDACTED>");
+        expect((error as Error).message).toContain("Authorization: <REDACTED>");
         expect((error as Error).message).not.toContain(credential);
         expect((error as Error).message).not.toContain("opaque-bearer");
         expect(hasPlanJson()).toBe(true);
@@ -576,7 +677,7 @@ describe("runner", () => {
         expect(stdoutText()).not.toContain("PROGRESS:70");
         expect(stdoutText()).not.toContain("PROGRESS:100");
       } finally {
-        delete process.env.MY_API_KEY;
+        delete process.env.NIM_API_KEY;
       }
     });
 
@@ -596,113 +697,36 @@ describe("runner", () => {
       expect(stdoutText()).toContain("Apply complete");
     });
 
-    it("compensates an owned inference provider when inference set fails (#6703)", async () => {
-      mockExeca.mockImplementation(async (_cmd: string, args: string[]) =>
-        resultForCommandFailure(args, ["inference", "set"], "inference route rejected"),
-      );
-
-      await expect(actionApply("default", minimalBlueprint())).rejects.toThrow(
-        /Failed to set inference route .*model 'gpt-4'.*inference route rejected/i,
-      );
-
-      expect(hasPlanJson()).toBe(true);
-      expect(mockExeca).toHaveBeenCalledWith(
-        "openshell",
-        ["provider", "delete", "my-provider"],
-        expect.objectContaining({ reject: false }),
-      );
-      expect(stdoutText()).not.toContain("Apply complete");
-      expect(stdoutText()).not.toContain("PROGRESS:100");
-    });
-
-    it("applies blueprint policy additions by merging into the base policy", async () => {
-      const bp = minimalBlueprint({
-        components: {
-          inference: {
-            profiles: {
-              default: {
-                provider_type: "openai",
-                provider_name: "my-provider",
-                endpoint: "https://api.example.com/v1",
-                model: "gpt-4",
-                credential_env: "MY_API_KEY",
-              },
-            },
-          },
-          sandbox: {
-            image: "openclaw",
-            name: "test-sandbox",
-            forward_ports: [18789],
-          },
-          policy: {
-            additions: {
-              nim_service: {
-                name: "nim_service",
-                endpoints: [
-                  {
-                    host: "integrate.api.nvidia.com",
-                    port: 443,
-                    access: "full",
-                  },
-                ],
-              },
-            },
-          },
-        },
-      });
+    it("preserves an owned inference provider when name-only cleanup is unsafe (#9833)", async () => {
       mockExeca.mockImplementation(async (_cmd: string, args: string[]) => {
-        if (
-          args[0] === "policy" &&
-          args[1] === "get" &&
-          args[2] === "--base" &&
-          args[3] === "test-sandbox"
-        ) {
+        if (args.join(" ") === "provider get my-provider") {
           return {
             exitCode: 0,
             stdout: [
-              "Version: 1",
-              "Hash: sha256:test",
-              "---",
-              "version: 1",
-              "network_policies:",
-              "  existing_service:",
-              "    mode: allow",
-              "    endpoints:",
-              "      - https://api.example.com",
+              "Name: my-provider",
+              "Type: openai",
+              "Credential keys: <none>",
+              "Config keys: OPENAI_BASE_URL",
               "",
             ].join("\n"),
             stderr: "",
           };
         }
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return resultForCommandFailure(args, ["inference", "set"], "inference route rejected");
       });
 
-      await actionApply("default", bp);
+      await expect(actionApply("default", minimalBlueprint())).rejects.toThrow(
+        /Failed to set inference route .*inference route rejected.*automatic cleanup was refused/iu,
+      );
 
-      expect(mockExeca).toHaveBeenCalledWith(
+      expect(hasPlanJson()).toBe(true);
+      expect(mockExeca).not.toHaveBeenCalledWith(
         "openshell",
-        [
-          "policy",
-          "set",
-          "--policy",
-          expect.stringContaining("merged-policy.yaml"),
-          "--wait",
-          "test-sandbox",
-        ],
-        expect.objectContaining({ reject: false }),
+        ["provider", "delete", "my-provider"],
+        expect.anything(),
       );
-
-      const mergedPolicyKey = [...store.keys()].find(
-        (k) => k.endsWith("/merged-policy.yaml") || k.endsWith("\\merged-policy.yaml"),
-      );
-      if (!mergedPolicyKey) throw new Error("merged policy file not written");
-      const mergedEntry = store.get(mergedPolicyKey);
-      if (!mergedEntry?.content) throw new Error("merged policy file is empty");
-      const merged = YAML.parse(mergedEntry.content) as {
-        network_policies?: Record<string, unknown>;
-      };
-      expect(merged.network_policies).toHaveProperty("existing_service");
-      expect(merged.network_policies).toHaveProperty("nim_service");
+      expect(stdoutText()).not.toContain("Apply complete");
+      expect(stdoutText()).not.toContain("PROGRESS:100");
     });
 
     it("fails closed when the live policy cannot be parsed", async () => {
@@ -786,25 +810,18 @@ describe("runner", () => {
       expect(policySetCalls).toEqual([]);
     });
 
-    it("skips policy commands when policy additions are empty", async () => {
+    it("skips policy mutation when policy additions are empty", async () => {
       await actionApply("default", minimalBlueprint());
       const policyCalls = mockExeca.mock.calls.filter(
         (c) => Array.isArray(c[1]) && c[1][0] === "policy",
       );
-      expect(policyCalls).toEqual([]);
-    });
-
-    it("reuses sandbox when 'already exists' error", async () => {
-      mockExeca.mockResolvedValueOnce(failureResult("already exists"));
-      // Subsequent calls succeed
-      mockExeca.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
-
-      await actionApply("default", minimalBlueprint());
-      expect(stdoutText()).toContain("already exists, reusing");
+      expect(policyCalls.some((call) => call[1][1] === "set")).toBe(false);
     });
 
     it("throws when sandbox creation fails with other error", async () => {
-      mockExeca.mockResolvedValueOnce(failureResult("disk full"));
+      mockExeca.mockImplementation(async (_cmd: string, args: string[]) =>
+        resultForCommandFailure(args, ["sandbox", "create"], "disk full"),
+      );
 
       await expect(actionApply("default", minimalBlueprint())).rejects.toThrow(
         /Failed to create sandbox.*disk full/,
@@ -812,7 +829,7 @@ describe("runner", () => {
     });
 
     it("passes credential via subprocess env, not global env", async () => {
-      process.env.MY_API_KEY = "secret-key-123";
+      process.env.NIM_API_KEY = "secret-key-123";
       try {
         await actionApply("default", minimalBlueprint());
 
@@ -822,13 +839,13 @@ describe("runner", () => {
         );
         if (!providerCall) throw new Error("provider create call not found");
         expect(providerCall[2].env.OPENAI_API_KEY).toBe("secret-key-123");
-        expect(providerCall[2].env.MY_API_KEY).toBeUndefined();
+        expect(providerCall[2].env.NIM_API_KEY).toBeUndefined();
         // Args pass the env var NAME, not the value
         expect(providerCall[1]).toContain("--credential");
         expect(providerCall[1]).toContain("OPENAI_API_KEY");
         expect(providerCall[1]).not.toContain("secret-key-123");
       } finally {
-        delete process.env.MY_API_KEY;
+        delete process.env.NIM_API_KEY;
       }
     });
 
@@ -848,7 +865,15 @@ describe("runner", () => {
       expect(plan.timestamp).toBeDefined();
     });
 
-    it("persists only the explicit safe plan schema", async () => {
+    it.each([
+      "credential_env",
+      "credential_default",
+      "NVIDIA_INFERENCE_API_KEY",
+      "default-secret-value",
+      "real-secret",
+      "future-token-value",
+      "future-authorization",
+    ])("persists only the explicit safe plan schema [%s]", async (leaked) => {
       const bp = {
         components: {
           inference: {
@@ -858,7 +883,7 @@ describe("runner", () => {
                 provider_name: "secret-provider",
                 endpoint: "https://api.example.com",
                 model: "gpt-4",
-                credential_env: "SECRET_KEY",
+                credential_env: "NVIDIA_INFERENCE_API_KEY",
                 credential_default: "default-secret-value",
                 token: "future-token-value",
                 authorization: "Bearer future-authorization",
@@ -868,11 +893,11 @@ describe("runner", () => {
           sandbox: { name: "sb" },
         },
       };
-      process.env.SECRET_KEY = "real-secret";
+      process.env.NVIDIA_INFERENCE_API_KEY = "real-secret";
       try {
         await actionApply("secrets", bp);
       } finally {
-        delete process.env.SECRET_KEY;
+        delete process.env.NVIDIA_INFERENCE_API_KEY;
       }
 
       const planKey = [...store.keys()].find((k) => k.endsWith("/plan.json"));
@@ -885,7 +910,7 @@ describe("runner", () => {
         [
           "inference",
           "inference_provider_created_by_apply",
-          "policy_additions",
+          "gateway",
           "profile",
           "run_id",
           "sandbox_created_by_apply",
@@ -902,17 +927,8 @@ describe("runner", () => {
         endpoint: "https://api.example.com",
         model: "gpt-4",
       });
-      for (const leaked of [
-        "credential_env",
-        "credential_default",
-        "SECRET_KEY",
-        "default-secret-value",
-        "real-secret",
-        "future-token-value",
-        "future-authorization",
-      ]) {
-        expect(entry.content).not.toContain(leaked);
-      }
+
+      expect(entry.content).not.toContain(leaked);
     });
 
     it("emits all progress milestones", async () => {
@@ -980,13 +996,13 @@ describe("runner", () => {
     });
 
     it("does not leak parent secrets into subprocess env", async () => {
-      const prevMyApiKey = process.env.MY_API_KEY;
+      const prevMyApiKey = process.env.NIM_API_KEY;
       const prevGithubToken = process.env.GITHUB_TOKEN;
       const prevAwsKey = process.env.AWS_ACCESS_KEY_ID;
       const prevNvidiaKey = process.env.NVIDIA_INFERENCE_API_KEY;
       const prevProxy = process.env.HTTPS_PROXY;
       const prevOsDebug = process.env.OPENSHELL_DEBUG;
-      process.env.MY_API_KEY = "secret-key-123";
+      process.env.NIM_API_KEY = "secret-key-123";
       process.env.GITHUB_TOKEN = "ghp_leaked";
       process.env.AWS_ACCESS_KEY_ID = "AKIA_leaked";
       process.env.NVIDIA_INFERENCE_API_KEY = "nvapi-leaked";
@@ -1008,7 +1024,7 @@ describe("runner", () => {
         expect(subEnv).not.toHaveProperty("GITHUB_TOKEN");
         expect(subEnv).not.toHaveProperty("AWS_ACCESS_KEY_ID");
         expect(subEnv).not.toHaveProperty("NVIDIA_INFERENCE_API_KEY");
-        expect(subEnv).not.toHaveProperty("MY_API_KEY");
+        expect(subEnv).not.toHaveProperty("NIM_API_KEY");
 
         // Allowed system vars should still be present
         expect(subEnv).toHaveProperty("PATH");
@@ -1018,8 +1034,8 @@ describe("runner", () => {
         expect(subEnv.HTTPS_PROXY).toBe("http://proxy.corp:8080");
         expect(subEnv.OPENSHELL_DEBUG).toBe("1");
       } finally {
-        if (prevMyApiKey === undefined) delete process.env.MY_API_KEY;
-        else process.env.MY_API_KEY = prevMyApiKey;
+        if (prevMyApiKey === undefined) delete process.env.NIM_API_KEY;
+        else process.env.NIM_API_KEY = prevMyApiKey;
         if (prevGithubToken === undefined) delete process.env.GITHUB_TOKEN;
         else process.env.GITHUB_TOKEN = prevGithubToken;
         if (prevAwsKey === undefined) delete process.env.AWS_ACCESS_KEY_ID;
@@ -1034,12 +1050,13 @@ describe("runner", () => {
     });
 
     it("falls back to credential_default when env var is unset", async () => {
+      vi.stubEnv("NIM_API_KEY", undefined);
       const bp = {
         components: {
           inference: {
             profiles: {
               withdefault: {
-                credential_env: "UNSET_CRED_VAR",
+                credential_env: "NIM_API_KEY",
                 credential_default: "fallback-key",
               },
             },
@@ -1064,7 +1081,7 @@ describe("runner", () => {
       expect(mockedValidateEndpoint).toHaveBeenCalledWith("https://93.184.216.34/v1");
     });
 
-    it("fails closed before provider creation for DNS-backed HTTPS endpoint overrides", async () => {
+    it("fails closed before OpenShell handoff for DNS-backed HTTPS endpoint overrides (#10517)", async () => {
       mockedValidateEndpoint.mockResolvedValueOnce({
         url: "https://override.example.com/v1",
         pinnedUrl: "https://93.184.216.34/v1",
@@ -1078,9 +1095,7 @@ describe("runner", () => {
           endpointUrl: "https://override.example.com/v1",
         }),
       ).rejects.toThrow(/DNS-backed HTTPS endpoint/);
-      expect(
-        mockExeca.mock.calls.some((c) => Array.isArray(c[1]) && c[1].includes("provider")),
-      ).toBe(false);
+      expect(mockExeca).not.toHaveBeenCalled();
     });
 
     it("passes --timeout when timeout_secs is set in profile", async () => {
@@ -1127,22 +1142,11 @@ describe("runner", () => {
       expect(inferenceCall[1]).not.toContain("--timeout");
     });
 
-    it("passes endpoint as-is from blueprint (no rewriting)", async () => {
-      process.env.NVIDIA_INFERENCE_API_KEY = "test-key";
-      try {
-        await actionApply("routed", routedBlueprint());
-
-        const providerCall = mockExeca.mock.calls.find(
-          (c) => Array.isArray(c[1]) && c[1].includes("provider"),
-        );
-        if (!providerCall) throw new Error("provider create call not found");
-        const configArg = (providerCall[1] as string[]).find((a: string) =>
-          a.startsWith("OPENAI_BASE_URL="),
-        );
-        expect(configArg).toBe("OPENAI_BASE_URL=http://localhost:4000/v1");
-      } finally {
-        delete process.env.NVIDIA_INFERENCE_API_KEY;
-      }
+    it("rejects the retired router before provider or sandbox mutation", async () => {
+      await expect(actionApply("routed", routedBlueprint())).rejects.toThrow(
+        "Model Router has been removed",
+      );
+      expect(mockExeca).not.toHaveBeenCalled();
     });
   });
 
@@ -1184,7 +1188,19 @@ describe("runner", () => {
       expect(stdoutText()).toContain('"nc-run-1"');
     });
 
-    it("re-renders only safe allowlisted fields from plan.json", () => {
+    it.each([
+      "credential_env",
+      "credential_default",
+      "NVIDIA_INFERENCE_API_KEY",
+      "default-secret-value",
+      "future-token-value",
+      "future-authorization",
+      "sandbox-token-value",
+      "router-authorization",
+      "top-level-token-value",
+      "top-level-authorization",
+      "future-api-key",
+    ])("re-renders only safe allowlisted fields from plan.json [%s]", (leaked) => {
       const rid = "nc-run-sensitive";
       addDir(`${RUNS_DIR}/${rid}`);
       addFile(
@@ -1206,7 +1222,7 @@ describe("runner", () => {
             provider_name: "secret-provider",
             endpoint: "https://api.example.com/v1",
             model: "gpt-4",
-            credential_env: "SECRET_KEY",
+            credential_env: "NVIDIA_INFERENCE_API_KEY",
             credential_default: "default-secret-value",
             token: "future-token-value",
             authorization: "Bearer future-authorization",
@@ -1237,68 +1253,76 @@ describe("runner", () => {
         },
         sandbox_name: "sb",
         sandbox_created_by_apply: true,
-        policy_additions: {},
         inference: {
           provider_type: "openai",
           provider_name: "secret-provider",
           endpoint: "https://api.example.com/v1",
           model: "gpt-4",
         },
-        router: {
-          enabled: true,
-          port: 4000,
-          pool_config_path: "router/pool-config.yaml",
-        },
         timestamp: "2026-05-17T00:00:00.000Z",
         dry_run: false,
       });
       const out = stdoutText();
-      for (const leaked of [
-        "credential_env",
-        "credential_default",
-        "SECRET_KEY",
-        "default-secret-value",
-        "future-token-value",
-        "future-authorization",
-        "sandbox-token-value",
-        "router-authorization",
-        "top-level-token-value",
-        "top-level-authorization",
-        "future-api-key",
-      ]) {
-        expect(out).not.toContain(leaked);
-      }
+
+      expect(out).not.toContain(leaked);
     });
 
     it("prints unknown status when plan.json is missing", () => {
       addDir(`${RUNS_DIR}/nc-run-1`);
 
       actionStatus("nc-run-1");
-      expect(stdoutText()).toContain('"status":"unknown"');
+      expect(capturedJsonOutput()).toMatchObject({
+        run_id: "nc-run-1",
+        status: "unknown",
+        receipt_error_kind: "missing",
+        recovery: expect.stringContaining("Do not reconstruct plan.json"),
+      });
     });
 
-    it("prints unknown status when plan.json is corrupt", () => {
+    it("reports recovery details when plan.json is corrupt", () => {
       addDir(`${RUNS_DIR}/nc-run-1`);
       addFile(`${RUNS_DIR}/nc-run-1/plan.json`, "{not valid json");
 
       actionStatus("nc-run-1");
 
-      expect(capturedJsonOutput()).toEqual({ run_id: "nc-run-1", status: "unknown" });
+      expect(capturedJsonOutput()).toEqual({
+        run_id: "nc-run-1",
+        status: "unknown",
+        receipt_error_kind: "corrupt",
+        receipt_error: expect.stringContaining("JSON"),
+        run_directory: `${RUNS_DIR}/nc-run-1`,
+        recovery: expect.stringContaining("trusted copy produced by this exact run"),
+      });
+      expect(stdoutText()).not.toContain("Restore a complete plan.json");
+    });
+
+    it("distinguishes an inaccessible plan receipt from a missing receipt", () => {
+      addDir(`${RUNS_DIR}/nc-run-1`);
+      addFile(`${RUNS_DIR}/nc-run-1/plan.json`, JSON.stringify({ run_id: "nc-run-1" }));
+      mockedReadFileSync.mockImplementationOnce(() => {
+        throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      });
+
+      actionStatus("nc-run-1");
+
+      expect(capturedJsonOutput()).toMatchObject({
+        run_id: "nc-run-1",
+        status: "unknown",
+        receipt_error_kind: "inaccessible",
+        recovery: expect.stringContaining("stop and ask a NemoClaw maintainer"),
+      });
     });
 
     // ── Path traversal rejection ──────────────────────────────────
 
-    it.each([
-      "../../etc",
-      "../tmp",
-      "valid.with.dots",
-      "foo\x00bar",
-      "/absolute/path",
-    ])("rejects malicious run ID: %j", (rid) => {
-      expect(() => {
-        actionStatus(rid);
-      }).toThrow(/Invalid run ID/);
-    });
+    it.each(["../../etc", "../tmp", "valid.with.dots", "foo\x00bar", "/absolute/path"])(
+      "rejects malicious run ID: %j",
+      (rid) => {
+        expect(() => {
+          actionStatus(rid);
+        }).toThrow(/Invalid run ID/);
+      },
+    );
 
     it("accepts a legitimate hyphenated run ID", () => {
       const rid = "nc-20260406-abc12345";
@@ -1354,16 +1378,12 @@ describe("runner", () => {
 
     // ── Path traversal rejection ──────────────────────────────────
 
-    it.each([
-      "../../etc",
-      "../tmp",
-      "valid.with.dots",
-      "foo\x00bar",
-      "/absolute/path",
-      "",
-    ])("rejects malicious run ID: %j", async (rid) => {
-      await expect(actionRollback(rid)).rejects.toThrow(/Invalid run ID/);
-    });
+    it.each(["../../etc", "../tmp", "valid.with.dots", "foo\x00bar", "/absolute/path", ""])(
+      "rejects malicious run ID: %j",
+      async (rid) => {
+        await expect(actionRollback(rid)).rejects.toThrow(/Invalid run ID/);
+      },
+    );
 
     it("throws when rollback plan has no sandbox_name", async () => {
       const runDir = `${RUNS_DIR}/nc-run-1`;
@@ -1382,18 +1402,24 @@ describe("runner", () => {
   describe("main (CLI)", () => {
     beforeEach(() => {
       captureStdout();
-      mockExeca.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+      mockExeca.mockImplementation(async (_cmd: string, args: string[]) =>
+        resultWithBlueprintPolicy(args, {
+          exitCode: 0,
+          stdout: "",
+          stderr: "",
+        }),
+      );
       seedBlueprintFile();
     });
 
-    it("throws on unknown action with the raw invalid token", async () => {
+    it("throws a fixed diagnostic on an unknown action", async () => {
       store.clear();
-      await expect(main(["bogus"])).rejects.toThrow(/Unknown action 'bogus'/);
+      await expect(main(["bogus"])).rejects.toThrow(/Unknown action\. Use:/);
     });
 
-    it("throws on missing action with a clear marker", async () => {
+    it("throws on missing action", async () => {
       store.clear();
-      await expect(main([])).rejects.toThrow(/Unknown action '\(missing\)'/);
+      await expect(main([])).rejects.toThrow(/Unknown action\. Use:/);
     });
 
     it("parses plan with --profile and --dry-run", async () => {
@@ -1428,6 +1454,23 @@ describe("runner", () => {
       await main(["apply", "--profile", "default", "--endpoint-url", "https://override.test/v1"]);
       expect(mockedValidateEndpoint).toHaveBeenCalledWith("https://override.test/v1");
       expect(stdoutText()).toContain("PROGRESS:100:Apply complete");
+    });
+
+    it("fails closed before OpenShell handoff for a DNS-backed HTTPS blueprint endpoint (#10517)", async () => {
+      const blueprint = minimalBlueprint();
+      const components = blueprint.components as {
+        inference: { profiles: { default: { endpoint: string } } };
+      };
+      components.inference.profiles.default.endpoint = "https://profile.example.com/v1";
+      seedBlueprintFile(blueprint);
+      mockedValidateEndpoint.mockResolvedValueOnce({
+        ...resolvedEndpointFor("https://profile.example.com/v1"),
+        dnsResolved: true,
+      });
+
+      await expect(main(["apply", "--profile", "default"])).rejects.toThrow(/DNS-backed HTTPS/);
+      expect(mockedValidateEndpoint).toHaveBeenCalledWith("https://profile.example.com/v1");
+      expect(mockExeca).not.toHaveBeenCalled();
     });
 
     it("rejects --plan flag (not yet implemented)", async () => {

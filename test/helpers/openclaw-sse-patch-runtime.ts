@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { patchOpenClawInternalContextSse } from "../../scripts/lib/patch-openclaw-internal-context-sse.mts";
-import fixture from "../fixtures/openclaw-sse-2026.9.2.json";
+import fixture from "../fixtures/openclaw-sse-2026.10.5.json";
 
 const temporary: string[] = [];
 
@@ -18,7 +18,7 @@ export function createRuntime(patch = true) {
   temporary.push(root);
   const dist = path.join(root, "dist");
   fs.mkdirSync(dist);
-  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "2026.9.2" }));
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "2026.10.5" }));
   for (const [name, source] of Object.entries(fixture.files))
     fs.writeFileSync(path.join(dist, name), source);
   if (patch) patchOpenClawInternalContextSse(dist);

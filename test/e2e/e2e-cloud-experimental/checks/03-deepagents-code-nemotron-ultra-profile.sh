@@ -20,7 +20,10 @@
 set -euo pipefail
 
 SANDBOX_NAME="${SANDBOX_NAME:-${NEMOCLAW_SANDBOX_NAME:-}}"
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)}"
 PREFIX="03-deepagents-code-nemotron-ultra-profile"
+HOSTED_ENDPOINT="${NEMOCLAW_ENDPOINT_URL:-https://inference-api.nvidia.com/v1}"
+HOSTED_ENDPOINT="$(node --no-warnings "${REPO}/test/e2e/e2e-cloud-experimental/normalize-hosted-endpoint.ts" "$HOSTED_ENDPOINT")"
 
 fail() {
   printf '%s: FAIL: %s\n' "$PREFIX" "$1" >&2
@@ -40,7 +43,10 @@ profile_contract_source() {
 import asyncio
 import hashlib
 import importlib.metadata
+import os
+import re
 import socket
+import sys
 from pathlib import Path
 import tomllib
 
@@ -50,15 +56,16 @@ from deepagents.profiles.harness.harness_profiles import (
     _HARNESS_PROFILES,
     _harness_profile_for_model,
 )
+from deepagents_code import config as dcode_config
 from deepagents_code.model_config import ModelConfig
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 
 CONFIG_PATH = Path("/sandbox/.deepagents/config.toml")
 EXPECTED_VERSIONS = {
     "nemoclaw-deepagents-profile": "0.1.0",
-    "deepagents-code": "0.1.71",
-    "deepagents": "0.7.15",
+    "deepagents-code": "0.1.87",
+    "deepagents": "0.7.29",
 }
 MANAGED_MODEL_IDS = (
     "nvidia/nemotron-3-ultra-550b-a55b",
@@ -68,7 +75,7 @@ EXPECTED_EXTRA_BODY = {
     "chat_template_kwargs": {"force_nonempty_content": True},
 }
 EXPECTED_NATIVE_PROFILE_SHA256 = (
-    "c8e8dd2b0182334b54be4f46ff0c7b45fbb95dc13bd9a92c249eb47a14fa13d7"
+    "eec0bfdb27522823f80e5f95a00e03071162c2a96aa71fbffc1c112c5184c01f"
 )
 EXPECTED_BOOTSTRAP_SHA256 = (
     "005a91e7fc4ca6b21220673dd9d02d6686bf63e1e4f1102d124b01f96886efcf"
@@ -88,11 +95,14 @@ EXPECTED_NATIVE_MIDDLEWARE = [
     "FinalAnswerGuardMiddleware",
 ]
 MANAGED_GUARD = "NemoClawExecutePlaceholderGuardMiddleware"
+MANAGED_MESSAGE_COMPATIBILITY = "NemotronPolicyNudgeMiddleware"
 EXPECTED_MIDDLEWARE = [*EXPECTED_NATIVE_MIDDLEWARE, MANAGED_GUARD]
 
 for distribution, expected in EXPECTED_VERSIONS.items():
     actual = importlib.metadata.version(distribution)
     assert actual == expected, (distribution, actual)
+
+assert dcode_config.is_openai_prompt_cache_key_enabled() is False
 
 profile_entry_points = [
     entry_point
@@ -121,21 +131,23 @@ assert configured_model_id in MANAGED_MODEL_IDS, default_model
 
 provider = config["models"]["providers"]["openai"]
 assert provider["models"] == [configured_model_id]
-assert provider["api_key_env"] == "DEEPAGENTS_CODE_OPENAI_API_KEY"
-assert provider["base_url"] == "https://inference.local/v1"
+assert provider["api_key_env"] == "COMPATIBLE_API_KEY"
+assert provider["base_url"] == sys.argv[1]
 assert provider["enabled"] is True
-assert provider["params"] == {
-    "use_responses_api": False,
-    configured_model_id: {"extra_body": EXPECTED_EXTRA_BODY},
-}
+# Mirror managedDcodeRequiresNonemptyContent() in src/lib/inference/managed-dcode/identity.ts
+# and patch-managed-deepagents-code.py: integrate.api.nvidia.com omits force_nonempty_content.
+REQUIRES_NONEMPTY_CONTENT = sys.argv[1].rstrip("/") != "https://integrate.api.nvidia.com/v1"
+expected_params = {"use_responses_api": False}
+expected_kwargs = {"use_responses_api": False}
+if REQUIRES_NONEMPTY_CONTENT:
+    expected_params[configured_model_id] = {"extra_body": EXPECTED_EXTRA_BODY}
+    expected_kwargs["extra_body"] = EXPECTED_EXTRA_BODY
+assert provider["params"] == expected_params
 
 model_kwargs = ModelConfig.load(CONFIG_PATH).get_kwargs(
     "openai", model_name=configured_model_id
 )
-assert model_kwargs == {
-    "use_responses_api": False,
-    "extra_body": EXPECTED_EXTRA_BODY,
-}
+assert model_kwargs == expected_kwargs
 
 # Managed resolver contract (#7441). The assertions above cover the sandbox
 # configuration and upstream's config reader; the managed launcher builds its
@@ -158,10 +170,15 @@ assert set(_NEMOCLAW_NEMOTRON_ULTRA_MODEL_IDS) == set(MANAGED_MODEL_IDS)
 
 MANAGED_BASE_URL = managed_inference_base_url()
 assert MANAGED_BASE_URL == provider["base_url"], MANAGED_BASE_URL
-# The resolver supplies only the fixed synthetic credential. The provider
-# credential never reaches the constructor or appears in the returned settings.
+COMPATIBLE_REFERENCE = os.environ.get("COMPATIBLE_API_KEY", "")
+assert re.fullmatch(
+    r"openshell:resolve:env:(?:(?:v[0-9]{1,20}|s[a-f0-9]{64})_)?COMPATIBLE_API_KEY",
+    COMPATIBLE_REFERENCE,
+), "compatible provider reference is missing or invalid"
+# The resolver passes the issued reference to OpenShell. It never receives the
+# host's raw provider credential.
 OPENAI_CONTRACT = {
-    "api_key": "nemoclaw-managed-inference",
+    "api_key": COMPATIBLE_REFERENCE,
     "base_url": MANAGED_BASE_URL,
     "use_responses_api": False,
 }
@@ -174,8 +191,13 @@ MANAGED_ULTRA_EXTRA_BODY = {
     **OPENAI_CONTRACT.get("extra_body", {}),
     **EXPECTED_EXTRA_BODY,
 }
+MANAGED_ULTRA_CONTRACT = (
+    {**OPENAI_CONTRACT, "extra_body": MANAGED_ULTRA_EXTRA_BODY}
+    if REQUIRES_NONEMPTY_CONTENT
+    else dict(OPENAI_CONTRACT)
+)
 OPENROUTER_CONTRACT = {
-    "api_key": "nemoclaw-managed-inference",
+    "api_key": COMPATIBLE_REFERENCE,
     "base_url": MANAGED_BASE_URL,
 }
 # Deliberate near miss: a different Nemotron generation must not be shaped.
@@ -191,10 +213,10 @@ real_socket = socket.socket
 socket.socket = blocked_socket
 try:
     for model_id in MANAGED_MODEL_IDS:
-        assert _get_provider_kwargs("openai", model_name=model_id) == {
-            **OPENAI_CONTRACT,
-            "extra_body": MANAGED_ULTRA_EXTRA_BODY,
-        }, model_id
+        assert (
+            _get_provider_kwargs("openai", model_name=model_id)
+            == MANAGED_ULTRA_CONTRACT
+        ), model_id
         # The reviewed argument belongs to the OpenAI adapter alone; the managed
         # OpenRouter adapter keeps the unshaped contract for the same model.
         assert (
@@ -222,11 +244,14 @@ try:
     # Mutation of one result cannot change a later result.
     tampered = _get_provider_kwargs("openai", model_name=MANAGED_MODEL_IDS[0])
     tampered["api_key"] = "tampered"
-    tampered["extra_body"]["chat_template_kwargs"]["force_nonempty_content"] = False
-    assert _get_provider_kwargs("openai", model_name=MANAGED_MODEL_IDS[0]) == {
-        **OPENAI_CONTRACT,
-        "extra_body": MANAGED_ULTRA_EXTRA_BODY,
-    }
+    if REQUIRES_NONEMPTY_CONTENT:
+        tampered["extra_body"]["chat_template_kwargs"]["force_nonempty_content"] = False
+    elif "extra_body" in tampered:
+        tampered["extra_body"]["reasoning_effort"] = "tampered"
+    assert (
+        _get_provider_kwargs("openai", model_name=MANAGED_MODEL_IDS[0])
+        == MANAGED_ULTRA_CONTRACT
+    )
 finally:
     socket.socket = real_socket
 
@@ -261,7 +286,9 @@ def make_model(model_id):
         base_url=provider["base_url"],
         **model_kwargs,
     )
-    assert model.extra_body == EXPECTED_EXTRA_BODY
+    assert model.extra_body == (
+        EXPECTED_EXTRA_BODY if REQUIRES_NONEMPTY_CONTENT else None
+    )
     return model
 
 
@@ -303,6 +330,57 @@ guard = next(
     for item in middleware_items(managed_profiles[0])
     if type(item).__name__ == MANAGED_GUARD
 )
+compatibility = next(
+    item
+    for item in middleware_items(managed_profiles[0])
+    if type(item).__name__ == MANAGED_MESSAGE_COMPATIBILITY
+)
+assert compatibility._nemoclaw_internal_name_compatibility is True
+
+
+class ModelRequest:
+    def __init__(self, messages):
+        self.messages = messages
+        self.state = {"messages": messages, "checkpoint": "preserved-checkpoint"}
+        self.tools = [{"name": "read_file"}, {"name": "get_goal"}]
+
+    def override(self, *, messages):
+        result = ModelRequest(messages)
+        result.state = self.state
+        return result
+
+
+internal = HumanMessage(
+    content="managed nudge",
+    name="nemotron_domain_tool_preference",
+)
+named_user = HumanMessage(content="named user", name="user_supplied")
+plain_user = HumanMessage(content="plain user")
+model_request = ModelRequest([internal, named_user, plain_user])
+sync_model_result = compatibility.wrap_model_call(
+    model_request,
+    lambda value: value,
+)
+assert sync_model_result.state is model_request.state
+assert sync_model_result is not model_request
+assert sync_model_result.messages[0].content == "managed nudge"
+assert sync_model_result.messages[0].name is None
+assert sync_model_result.messages[1] is named_user
+assert sync_model_result.messages[2] is plain_user
+assert sync_model_result.messages[-1].name is None
+assert internal.name == "nemotron_domain_tool_preference"
+
+
+async def async_model_handler(value):
+    return value
+
+
+async_model_result = asyncio.run(
+    compatibility.awrap_model_call(model_request, async_model_handler)
+)
+assert async_model_result.state is model_request.state
+assert async_model_result.messages[0].name is None
+assert async_model_result.messages[-1].name is None
 
 
 class GuardRequest:
@@ -393,7 +471,7 @@ sandbox_exec "test -x /opt/venv/bin/python3" >/dev/null || fail "/opt/venv/bin/p
 profile_source="$(profile_contract_source)"
 profile_output="$(
   openshell sandbox exec --name "$SANDBOX_NAME" -- \
-    /opt/venv/bin/python3 -I -c "$profile_source" 2>&1
+    /opt/venv/bin/python3 -I -c "$profile_source" "$HOSTED_ENDPOINT" 2>&1
 )" || fail "Nemotron Ultra harness profile contract failed: $profile_output"
 printf '%s\n' "$profile_output" | grep -Fq "NEMOCLAW_NEMOTRON_ULTRA_PROFILE_OK:" || fail "profile verification marker is missing"
 pass "configured ChatOpenAI resolves the complete Nemotron Ultra profile without inference"

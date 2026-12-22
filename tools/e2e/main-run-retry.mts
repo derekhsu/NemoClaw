@@ -10,20 +10,21 @@ import { githubApi } from "../advisors/github.mts";
 
 const TRUSTED_REPOSITORY = "NVIDIA/NemoClaw";
 const WORKFLOW_PATH = ".github/workflows/e2e.yaml";
-const DISPLAY_TITLE = "E2E main";
 const SHA_PATTERN = /^[a-f0-9]{40}$/u;
 const TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u;
-export const E2E_MAX_RETRIES = 2;
-export const E2E_MAX_ATTEMPTS = E2E_MAX_RETRIES + 1;
+// Broad failed-job reruns are not retry evidence: they can replay deterministic
+// product, auth, policy, malformed-input, and cleanup failures. Keep observing
+// manual attempts for history, but authorize no automatic workflow reruns.
+export const E2E_MAX_RETRIES = 0;
+export const E2E_MAX_ATTEMPTS = 3;
 
 export type MainRunRetryAction =
-  | "failed-after-retries"
+  | "failed-no-retry"
   | "ignored"
   | "passed-after-retry"
-  | "passed-first-attempt"
-  | "retry-requested";
+  | "passed-first-attempt";
 
-type ApiRequest = (path: string, options?: { method?: "GET" | "POST" }) => Promise<unknown>;
+type ApiRequest = (path: string, options?: { method?: "GET" }) => Promise<unknown>;
 
 type SourceRun = {
   id: number;
@@ -33,8 +34,8 @@ type SourceRun = {
   conclusion: string;
   event: "push";
   path: typeof WORKFLOW_PATH;
-  displayTitle: typeof DISPLAY_TITLE;
-  headBranch: "main";
+  displayTitle: string;
+  headBranch: "main" | "v0";
   headSha: string;
   repository: typeof TRUSTED_REPOSITORY;
   headRepository: typeof TRUSTED_REPOSITORY;
@@ -86,8 +87,8 @@ function validateSourceRun(value: unknown): SourceRun {
     typeof run.conclusion !== "string" ||
     run.event !== "push" ||
     run.path !== WORKFLOW_PATH ||
-    run.display_title !== DISPLAY_TITLE ||
-    run.head_branch !== "main" ||
+    (run.head_branch !== "main" && run.head_branch !== "v0") ||
+    run.display_title !== `E2E ${run.head_branch}` ||
     typeof run.head_sha !== "string" ||
     !SHA_PATTERN.test(run.head_sha) ||
     repository.full_name !== TRUSTED_REPOSITORY ||
@@ -109,8 +110,8 @@ function validateSourceRun(value: unknown): SourceRun {
     conclusion: run.conclusion,
     event: "push",
     path: WORKFLOW_PATH,
-    displayTitle: DISPLAY_TITLE,
-    headBranch: "main",
+    displayTitle: run.display_title as string,
+    headBranch: run.head_branch,
     headSha: run.head_sha,
     repository: TRUSTED_REPOSITORY,
     headRepository: TRUSTED_REPOSITORY,
@@ -120,7 +121,8 @@ function validateSourceRun(value: unknown): SourceRun {
 
 function validateLatestRun(value: unknown, source: SourceRun): boolean {
   const response = record(value);
-  if (!Array.isArray(response.workflow_runs)) throw new Error("GitHub returned no workflow run list");
+  if (!Array.isArray(response.workflow_runs))
+    throw new Error("GitHub returned no workflow run list");
   const eligible = response.workflow_runs
     .map((item) => record(item))
     .find(
@@ -128,8 +130,8 @@ function validateLatestRun(value: unknown, source: SourceRun): boolean {
         run.workflow_id === source.workflowId &&
         run.event === "push" &&
         run.path === WORKFLOW_PATH &&
-        run.display_title === DISPLAY_TITLE &&
-        run.head_branch === "main" &&
+        run.display_title === source.displayTitle &&
+        run.head_branch === source.headBranch &&
         record(run.repository).full_name === TRUSTED_REPOSITORY &&
         record(run.head_repository).full_name === TRUSTED_REPOSITORY,
     );
@@ -200,7 +202,8 @@ function validateAttemptEvidence(value: unknown, attempt: number): AttemptEviden
   const active = jobs.filter((job) => job.conclusion !== "skipped");
   const runnerMilliseconds = active.reduce((total, job) => {
     const duration = Date.parse(job.completedAt!) - Date.parse(job.startedAt!);
-    if (!Number.isFinite(duration) || duration < 0) throw new Error("GitHub returned invalid job timing");
+    if (!Number.isFinite(duration) || duration < 0)
+      throw new Error("GitHub returned invalid job timing");
     return total + duration;
   }, 0);
   return {
@@ -214,7 +217,10 @@ function validateAttemptEvidence(value: unknown, attempt: number): AttemptEviden
   };
 }
 
-export function decideMainRunRetry(source: SourceRun): { action: MainRunRetryAction; reason: string } {
+export function decideMainRunRetry(source: SourceRun): {
+  action: MainRunRetryAction;
+  reason: string;
+} {
   if (source.conclusion === "success") {
     return source.attempt === 1
       ? { action: "passed-first-attempt", reason: "E2E passed on its first attempt" }
@@ -223,9 +229,10 @@ export function decideMainRunRetry(source: SourceRun): { action: MainRunRetryAct
   if (source.conclusion !== "failure") {
     return { action: "ignored", reason: `E2E concluded with ${source.conclusion}` };
   }
-  return source.attempt < E2E_MAX_ATTEMPTS
-    ? { action: "retry-requested", reason: `E2E failed on attempt ${source.attempt}` }
-    : { action: "failed-after-retries", reason: "E2E failed on its third attempt" };
+  return {
+    action: "failed-no-retry",
+    reason: "E2E failed; retry requires operation-level transient evidence",
+  };
 }
 
 export async function evaluateMainRunRetry(options: {
@@ -252,7 +259,7 @@ export async function evaluateMainRunRetry(options: {
       }));
   const runPath = `repos/${options.repository}/actions/runs/${options.sourceRunId}`;
   const source = validateSourceRun(await request(runPath));
-  const latestPath = `repos/${options.repository}/actions/workflows/${source.workflowId}/runs?branch=main&event=push&per_page=20`;
+  const latestPath = `repos/${options.repository}/actions/workflows/${source.workflowId}/runs?branch=${source.headBranch}&event=push&per_page=20`;
   const isLatest = validateLatestRun(await request(latestPath), source);
   const attempts: AttemptEvidence[] = [];
   if (source.conclusion === "success" || source.conclusion === "failure") {
@@ -267,17 +274,7 @@ export async function evaluateMainRunRetry(options: {
   }
   const decision = isLatest
     ? decideMainRunRetry(source)
-    : { action: "ignored" as const, reason: "a newer E2E main push exists" };
-  if (decision.action === "retry-requested") {
-    const confirmed = validateSourceRun(await request(runPath));
-    if (JSON.stringify(confirmed) !== JSON.stringify(source)) {
-      throw new Error("source run changed before retry request");
-    }
-    if (!validateLatestRun(await request(latestPath), source)) {
-      throw new Error("a newer E2E main push appeared before retry request");
-    }
-    await request(`${runPath}/rerun-failed-jobs`, { method: "POST" });
-  }
+    : { action: "ignored" as const, reason: `a newer E2E ${source.headBranch} push exists` };
   return {
     schemaVersion: 1,
     sourceRunId: source.id,
@@ -330,7 +327,6 @@ function writeRetryEvidence(file: string, evidence: MainRunRetryEvidence): void 
     fs.rmSync(temporaryFile, { force: true });
   }
 }
-
 
 async function main(): Promise<void> {
   const evidence = await evaluateMainRunRetry({

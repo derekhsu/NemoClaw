@@ -9,54 +9,21 @@ import {
   requireDist,
 } from "../../../../test/support/connect-flow-test-harness";
 import { NEMOCLAW_HERMES_LIGHT_SKIN_NAME } from "../../domain/sandbox/connect-env";
+import type { ConfigObject } from "../../security/credential-filter";
 
-const REDACTED_URL_CANARY = "https://user:secret@example.test/hermes";
-
-type ConnectHarness = ReturnType<typeof createConnectHarness>;
-
-function connectCalls(harness: ConnectHarness, sandboxName = "alpha") {
-  return harness.spawnSyncSpy.mock.calls.filter(
-    ([command, args]) =>
-      command === "openshell" &&
-      Array.isArray(args) &&
-      args.join(" ") === `sandbox connect ${sandboxName}`,
+function removalCalls(harness: ReturnType<typeof createConnectHarness>) {
+  return harness.runOpenshellSpy.mock.calls.filter((call) =>
+    String((call[1] as { input?: string } | undefined)?.input ?? "").includes(
+      'rm -f "$skin_dir/nemoclaw-light.yaml"',
+    ),
   );
 }
 
-function execScript(call: unknown[]): string {
-  return String((call[1] as { input?: string } | undefined)?.input ?? "");
-}
-
-function skinRemoveCalls(harness: ConnectHarness, sandboxName = "alpha") {
-  return harness.runOpenshellSpy.mock.calls.filter(
-    (call) =>
-      Array.isArray(call[0]) &&
-      call[0].join(" ") === `sandbox exec --name ${sandboxName} -- sh -s` &&
-      execScript(call).includes('rm -f "$skin_dir/nemoclaw-light.yaml"'),
-  );
-}
-
-function warningText(harness: ConnectHarness): string {
-  return harness.errorSpy.mock.calls.map((call) => call.join(" ")).join("\n");
-}
-
-function expectConnectSucceeded(harness: ConnectHarness, exitSpy: MockInstance): void {
-  expect(connectCalls(harness)).toHaveLength(1);
-  expect(exitSpy).toHaveBeenCalledWith(0);
-}
-
-describe("Hermes sandbox connect light terminal skin", () => {
+describe("Hermes retired light terminal skin cleanup", () => {
   let exitSpy: MockInstance;
-  const originalStdoutIsTty = process.stdout.isTTY;
 
   beforeEach(() => {
     vi.stubEnv("NEMOCLAW_TEST_NO_SLEEP", "1");
-    vi.stubEnv("HERMES_TUI_LIGHT", "");
-    vi.stubEnv("HERMES_TUI_THEME", "");
-    Object.defineProperty(process.stdout, "isTTY", {
-      configurable: true,
-      value: true,
-    });
     exitSpy = vi.spyOn(process, "exit").mockImplementation(((code?: number | string | null) => {
       throw new Error(`process.exit(${code ?? 0})`);
     }) as never);
@@ -65,230 +32,139 @@ describe("Hermes sandbox connect light terminal skin", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
-    Object.defineProperty(process.stdout, "isTTY", {
-      configurable: true,
-      value: originalStdoutIsTty,
-    });
     delete require.cache[requireDist.resolve(connectModulePath)];
   });
 
-  it("never installs or applies a skin on a light terminal; upstream Hermes remaps colors natively (#6380)", async () => {
-    vi.stubEnv("TERM_PROGRAM", "Apple_Terminal");
-    vi.stubEnv("COLORFGBG", "0;15");
-    const harness = createConnectHarness({
+  function hermesHarness(hermesConfig: ConfigObject) {
+    return createConnectHarness({
       agentName: "hermes",
-      hermesConfig: { model: "test" },
+      hermesConfig,
       sessionAgent: {
         name: "hermes",
         runtime: { kind: "terminal", interactive_command: "hermes" },
       },
     });
+  }
+
+  it("removes the retired NemoClaw skin before connecting to Hermes (#6380)", async () => {
+    const harness = hermesHarness({
+      display: { skin: NEMOCLAW_HERMES_LIGHT_SKIN_NAME, width: 100 },
+      model: "test",
+    });
 
     await expect(harness.connectSandbox("alpha")).rejects.toThrow("process.exit(0)");
 
-    expect(harness.readSandboxConfigSpy).toHaveBeenCalledWith(
+    expect(harness.writeSandboxConfigSpy).toHaveBeenCalledWith(
       "alpha",
       expect.objectContaining({ agentName: "hermes" }),
+      { display: { width: 100 }, model: "test" },
     );
-    expect(skinRemoveCalls(harness)).toHaveLength(0);
-    expect(harness.writeSandboxConfigSpy).not.toHaveBeenCalled();
-
-    const connectCall = connectCalls(harness)[0];
-    expect(connectCall?.[2]).toEqual(
-      expect.objectContaining({
-        env: expect.objectContaining({
-          COLORFGBG: "0;15",
-          TERM_PROGRAM: "Apple_Terminal",
-        }),
-      }),
+    const calls = removalCalls(harness);
+    expect(calls).toHaveLength(1);
+    expect((calls[0]?.[1] as { input?: string } | undefined)?.input).toContain(
+      'set -eu\nhermes_home="${HERMES_HOME:-/sandbox/.hermes}"',
     );
-    expect(connectCall?.[2]?.env).not.toEqual(expect.objectContaining({ HERMES_TUI_LIGHT: "1" }));
-    expectConnectSucceeded(harness, exitSpy);
+    expect(exitSpy).toHaveBeenCalledWith(0);
   });
 
-  it("keeps a stale nemoclaw-light reference on a light terminal so older images keep working (#6380)", async () => {
-    vi.stubEnv("TERM_PROGRAM", "Apple_Terminal");
-    vi.stubEnv("COLORFGBG", "0;15");
-    const hermesConfig = {
-      display: { skin: NEMOCLAW_HERMES_LIGHT_SKIN_NAME },
-      model: "test",
-    };
+  it("uses the owning gateway for Hermes cleanup when an ambient gateway has the same sandbox name (#12665)", async () => {
+    vi.stubEnv("OPENSHELL_GATEWAY", "ambient-sibling");
     const harness = createConnectHarness({
       agentName: "hermes",
-      hermesConfig,
+      hermesConfig: { display: { skin: NEMOCLAW_HERMES_LIGHT_SKIN_NAME } },
       sessionAgent: {
         name: "hermes",
         runtime: { kind: "terminal", interactive_command: "hermes" },
       },
+      registryEntry: { gatewayName: "nemoclaw-8091", gatewayPort: 8091 },
     });
 
     await expect(harness.connectSandbox("alpha")).rejects.toThrow("process.exit(0)");
 
-    expect(harness.readSandboxConfigSpy).toHaveBeenCalledOnce();
-    expect(skinRemoveCalls(harness)).toHaveLength(0);
+    expect(harness.startSandboxSessionSpy).toHaveBeenCalledWith({
+      kind: "connect",
+      sandboxName: "alpha",
+      target: { kind: "named", gatewayName: "nemoclaw-8091" },
+    });
+    expect(removalCalls(harness)[0]?.[0]).toEqual([
+      "sandbox",
+      "exec",
+      "--name",
+      "alpha",
+      "-g",
+      "nemoclaw-8091",
+      "--",
+      "sh",
+      "-s",
+    ]);
+  });
+
+  it("leaves an operator-selected Hermes skin unchanged (#6380)", async () => {
+    const harness = hermesHarness({ display: { skin: "solarized-light" } });
+
+    await expect(harness.connectSandbox("alpha")).rejects.toThrow("process.exit(0)");
+
     expect(harness.writeSandboxConfigSpy).not.toHaveBeenCalled();
-    expect(hermesConfig.display.skin).toBe(NEMOCLAW_HERMES_LIGHT_SKIN_NAME);
-    expectConnectSucceeded(harness, exitSpy);
+    expect(removalCalls(harness)).toHaveLength(0);
   });
 
-  it("does not touch the Hermes config when it already sets a user-owned display.skin (#6380)", async () => {
-    vi.stubEnv("TERM_PROGRAM", "Apple_Terminal");
-    vi.stubEnv("COLORFGBG", "0;15");
-    const harness = createConnectHarness({
-      agentName: "hermes",
-      hermesConfig: { display: { skin: "solarized-light" } },
-      sessionAgent: {
-        name: "hermes",
-        runtime: { kind: "terminal", interactive_command: "hermes" },
-      },
+  it("does not inspect non-Hermes sandbox configuration (#6380)", async () => {
+    const harness = createConnectHarness();
+
+    await expect(harness.connectSandbox("alpha")).rejects.toThrow("process.exit(0)");
+
+    expect(harness.readSandboxConfigSpy).not.toHaveBeenCalled();
+    expect(removalCalls(harness)).toHaveLength(0);
+  });
+
+  it("continues connecting when retired-skin cleanup cannot read config (#6380)", async () => {
+    const harness = hermesHarness({});
+    harness.readSandboxConfigSpy.mockImplementation(() => {
+      throw new Error("https://user:secret@example.test/hermes");
     });
 
     await expect(harness.connectSandbox("alpha")).rejects.toThrow("process.exit(0)");
 
-    expect(skinRemoveCalls(harness)).toHaveLength(0);
-    expect(harness.writeSandboxConfigSpy).not.toHaveBeenCalled();
-    expect(harness.readSandboxConfigSpy).toHaveBeenCalledOnce();
-    expect(harness.errorSpy).not.toHaveBeenCalledWith(expect.stringContaining("Hermes light"));
-    expectConnectSucceeded(harness, exitSpy);
+    expect(harness.errorSpy.mock.calls.flat().join(" ")).toContain(
+      "Could not read retired Hermes light terminal skin",
+    );
+    expect(harness.errorSpy.mock.calls.flat().join(" ")).not.toContain("secret");
+    expect(exitSpy).toHaveBeenCalledWith(0);
   });
 
-  it("removes NemoClaw-managed Hermes light skin state when reconnecting from a dark terminal (#6380)", async () => {
-    vi.stubEnv("COLORFGBG", "0;0");
-    const hermesConfig = {
-      display: { skin: NEMOCLAW_HERMES_LIGHT_SKIN_NAME },
-      model: "test",
-    };
-    const harness = createConnectHarness({
-      agentName: "hermes",
-      hermesConfig,
-      sessionAgent: {
-        name: "hermes",
-        runtime: { kind: "terminal", interactive_command: "hermes" },
-      },
-    });
-
-    await expect(harness.connectSandbox("alpha")).rejects.toThrow("process.exit(0)");
-
-    expect(harness.resolveAgentConfigSpy).toHaveBeenCalledOnce();
-    expect(harness.readSandboxConfigSpy).toHaveBeenCalledOnce();
-    expect(skinRemoveCalls(harness)).toHaveLength(1);
-    expect(harness.writeSandboxConfigSpy).toHaveBeenCalledOnce();
-    expect(hermesConfig).toEqual({ model: "test" });
-    expectConnectSucceeded(harness, exitSpy);
-  });
-
-  it("warns but continues when dark-terminal skin file cleanup fails (#6380)", async () => {
-    vi.stubEnv("COLORFGBG", "0;0");
-    const hermesConfig = {
-      display: { skin: NEMOCLAW_HERMES_LIGHT_SKIN_NAME },
-      model: "test",
-    };
-    const harness = createConnectHarness({
-      agentName: "hermes",
-      hermesConfig,
-      sessionAgent: {
-        name: "hermes",
-        runtime: { kind: "terminal", interactive_command: "hermes" },
-      },
-    });
-    harness.runOpenshellSpy.mockImplementation((_args: unknown, opts: unknown) => {
-      const script = String((opts as { input?: string } | undefined)?.input ?? "");
-      return script.includes('rm -f "$skin_dir/nemoclaw-light.yaml"')
-        ? { status: 2, error: new Error(`remove failed ${REDACTED_URL_CANARY}`) }
+  it("warns and continues when the retired skin file cannot be removed (#6380)", async () => {
+    const harness = hermesHarness({ display: { skin: NEMOCLAW_HERMES_LIGHT_SKIN_NAME } });
+    harness.runOpenshellSpy.mockImplementation((_args: unknown, options: unknown) => {
+      const input = String((options as { input?: string } | undefined)?.input ?? "");
+      return input.includes('rm -f "$skin_dir/nemoclaw-light.yaml"')
+        ? { status: 2, error: new Error("https://user:secret@example.test/hermes") }
         : { status: 0 };
     });
 
     await expect(harness.connectSandbox("alpha")).rejects.toThrow("process.exit(0)");
 
-    expect(skinRemoveCalls(harness)).toHaveLength(1);
     expect(harness.writeSandboxConfigSpy).toHaveBeenCalledOnce();
-    expect(warningText(harness)).toContain("Could not remove Hermes light terminal skin");
-    expect(warningText(harness)).not.toContain("user:secret");
-    expectConnectSucceeded(harness, exitSpy);
-  });
-
-  it("does not read or write Hermes config when a Hermes theme override is set (#6380)", async () => {
-    vi.stubEnv("COLORFGBG", "0;15");
-    vi.stubEnv("HERMES_TUI_THEME", "dark");
-    const harness = createConnectHarness({
-      agentName: "hermes",
-      hermesConfig: { model: "test" },
-      sessionAgent: {
-        name: "hermes",
-        runtime: { kind: "terminal", interactive_command: "hermes" },
-      },
-    });
-
-    await expect(harness.connectSandbox("alpha")).rejects.toThrow("process.exit(0)");
-
-    expect(harness.resolveAgentConfigSpy).not.toHaveBeenCalled();
-    expect(harness.readSandboxConfigSpy).not.toHaveBeenCalled();
-    expect(skinRemoveCalls(harness)).toHaveLength(0);
-    expect(harness.writeSandboxConfigSpy).not.toHaveBeenCalled();
-    expect(warningText(harness)).not.toContain("Could not");
-    expectConnectSucceeded(harness, exitSpy);
-  });
-
-  it("targets only the requested Hermes sandbox when sibling sandboxes are registered (#6380)", async () => {
-    vi.stubEnv("TERM_PROGRAM", "Apple_Terminal");
-    vi.stubEnv("COLORFGBG", "0;0");
-    const alphaConfig = { display: { skin: NEMOCLAW_HERMES_LIGHT_SKIN_NAME }, model: "alpha" };
-    const betaConfig = { display: { skin: "beta-owned" }, model: "beta" };
-    const harness = createConnectHarness({
-      agentName: "hermes",
-      registryEntries: [
-        { name: "alpha", agent: "hermes" },
-        { name: "beta", agent: "hermes" },
-      ],
-      sessionAgent: {
-        name: "hermes",
-        runtime: { kind: "terminal", interactive_command: "hermes" },
-      },
-    });
-    harness.readSandboxConfigSpy.mockImplementation((name: unknown) =>
-      String(name) === "alpha" ? alphaConfig : betaConfig,
+    expect(removalCalls(harness)).toHaveLength(1);
+    expect(harness.errorSpy.mock.calls.flat().join(" ")).toContain(
+      "Could not remove retired Hermes light terminal skin",
     );
-
-    await expect(harness.connectSandbox("alpha")).rejects.toThrow("process.exit(0)");
-
-    expect(harness.resolveAgentConfigSpy.mock.calls.map(([name]) => String(name))).toEqual([
-      "alpha",
-    ]);
-    expect(harness.readSandboxConfigSpy.mock.calls.map(([name]) => String(name))).toEqual([
-      "alpha",
-    ]);
-    expect(harness.writeSandboxConfigSpy.mock.calls.map(([name]) => String(name))).toEqual([
-      "alpha",
-    ]);
-    expect(skinRemoveCalls(harness, "alpha")).toHaveLength(1);
-    expect(skinRemoveCalls(harness, "beta")).toHaveLength(0);
-    expect(betaConfig).toEqual({
-      display: { skin: "beta-owned" },
-      model: "beta",
-    });
-    expect(connectCalls(harness, "beta")).toHaveLength(0);
-    expectConnectSucceeded(harness, exitSpy);
+    expect(harness.errorSpy.mock.calls.flat().join(" ")).not.toContain("secret");
+    expect(exitSpy).toHaveBeenCalledWith(0);
   });
 
-  it("continues connecting when Hermes config read fails during light-skin cleanup (#6380)", async () => {
-    vi.stubEnv("COLORFGBG", "0;0");
-    const harness = createConnectHarness({
-      agentName: "hermes",
-      sessionAgent: {
-        name: "hermes",
-        runtime: { kind: "terminal", interactive_command: "hermes" },
-      },
-    });
-    harness.readSandboxConfigSpy.mockImplementationOnce(() => {
-      throw new Error(`read failed ${REDACTED_URL_CANARY}`);
+  it("preserves the retired skin file when its config update fails (#6380)", async () => {
+    const harness = hermesHarness({ display: { skin: NEMOCLAW_HERMES_LIGHT_SKIN_NAME } });
+    harness.writeSandboxConfigSpy.mockImplementation(() => {
+      throw new Error("https://user:secret@example.test/hermes");
     });
 
     await expect(harness.connectSandbox("alpha")).rejects.toThrow("process.exit(0)");
 
-    expect(skinRemoveCalls(harness)).toHaveLength(0);
-    expect(harness.writeSandboxConfigSpy).not.toHaveBeenCalled();
-    expect(warningText(harness)).toContain("Could not read Hermes light terminal skin");
-    expect(warningText(harness)).not.toContain("user:secret");
-    expectConnectSucceeded(harness, exitSpy);
+    expect(removalCalls(harness)).toHaveLength(0);
+    expect(harness.errorSpy.mock.calls.flat().join(" ")).toContain(
+      "Could not update retired Hermes light terminal skin",
+    );
+    expect(harness.errorSpy.mock.calls.flat().join(" ")).not.toContain("secret");
+    expect(exitSpy).toHaveBeenCalledWith(0);
   });
 });

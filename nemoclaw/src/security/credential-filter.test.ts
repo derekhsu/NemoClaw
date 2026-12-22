@@ -90,12 +90,13 @@ describe("plugin credential-filter", () => {
 
   it("preserves safe placeholders and detects secret-shaped values", () => {
     expect(isSafeCredentialPlaceholder("unused")).toBe(true);
+    expect(isSafeCredentialPlaceholder("nemoclaw-managed-inference")).toBe(true);
     expect(isSafeCredentialPlaceholder("Bearer unused")).toBe(true);
     expect(isSafeCredentialPlaceholder("openshell:resolve:env:TOKEN")).toBe(true);
     expect(isSafeCredentialPlaceholder("xoxb-OPENSHELL-RESOLVE-ENV-SLACK_TOKEN")).toBe(true);
     expect(isSafeCredentialPlaceholder(null)).toBe(false);
     expect(valueLooksLikeSecret("sk-abcdefghijklmnopqrstuvwxyz")).toBe(true);
-    expect(valueLooksLikeSecret("glpat-abcdefghijklmnopqrst")).toBe(true);
+    expect(valueLooksLikeSecret("glpat-abcdefghijklmnopqrst")).toBe(true); // gitleaks:allow -- credential-detector fixture
     expect(valueLooksLikeSecret("nvcf-abcdefghij")).toBe(true);
     expect(valueLooksLikeSecret("GITHUB_TOKEN=opaque-secret-value-123")).toBe(true);
     expect(valueLooksLikeSecret("apiKey=opaque-secret-value-123")).toBe(true);

@@ -595,6 +595,11 @@
       "file": "test/image-build-workflow.test.ts",
       "test": "passes workflow inputs through environment variables, not into shell text",
       "category": "security"
+    },
+    {
+      "file": "test/openclaw-child-oom-score-adj.test.ts",
+      "test": "sets the opt-out in the image and before the start script launches the gateway",
+      "category": "compatibility"
     }
   ]
 }

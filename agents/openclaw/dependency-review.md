@@ -338,6 +338,16 @@ Not verified: a live Gateway stream against a provider, and the non-streaming an
 
 Remove the patch when a published OpenClaw handler passes these regressions without it.
 
+## Child process memory score and idle MCP sessions
+
+OpenClaw 2026.10.5 wraps each child process in a shell that raises `oom_score_adj` to 1000 unless `OPENCLAW_CHILD_OOM_SCORE_ADJ` is `0`, `off`, or `false` (`dist/linux-oom-score-*.mjs`).
+The wrapper reads the gateway's own environment, so the image sets the variable with `ENV` and `scripts/nemoclaw-start.sh` exports `0` when it is unset or empty.
+An operator value set before start is kept.
+`mcp.sessionIdleTtlMs` is `600000` in the generated `openclaw.json` for both OpenShell lines.
+The MCP bridge writes `mcp.servers.<name>` by dotpath and removes only that path, so the baked TTL stays.
+Validation: `openclaw config validate --json` from the reviewed 2026.10.5 runtime accepts the generated configs, and a negative value is rejected.
+Not verified: the effect on a live gateway and the memory behavior under pressure, which needs the acceptance run in #142.
+
 ## Bundled schema and request-body repairs
 
 The reviewed runtime graphs pin Zod 4.6.6 and body-parser 2.4.0. The existing

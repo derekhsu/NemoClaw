@@ -767,6 +767,11 @@ RUN rm /tmp/npm-12.0.2.tgz
 # Keep provider markers out of jiti's filesystem cache.
 ENV JITI_FS_CACHE=false
 
+# OpenClaw raises oom_score_adj to 1000 for child processes unless this is 0.
+# The gateway reads it from its own environment (#142). nemoclaw-start also sets
+# it when the platform replaces the image environment.
+ENV OPENCLAW_CHILD_OOM_SCORE_ADJ=0
+
 # Onboard can bake this public corporate CA into the OpenShell trust bundle (#6210).
 # It is empty by default and is not a secret.
 ARG NEMOCLAW_CORPORATE_CA_B64

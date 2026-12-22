@@ -62,6 +62,15 @@ describe("OpenClaw config for OpenShell 0.1.x provider attachment (#33)", () => 
     expect(config.agents.defaults.compaction).toEqual(SAFEGUARD_COMPACTION);
   });
 
+  it.each(["0.0", "0.1"])(
+    "closes idle MCP sessions after ten minutes without baking an MCP server on the %s line (#142)",
+    (line) => {
+      const config = buildConfig(imageDefaultEnv({ NEMOCLAW_OPENSHELL_LINE: line }));
+
+      expect(config.mcp).toEqual({ sessionIdleTtlMs: 600000 });
+    },
+  );
+
   it("ships no provider, API key, or default model on the 0.1.x line", () => {
     const config = buildConfig(imageDefaultEnv({ NEMOCLAW_OPENSHELL_LINE: "0.1" }));
 

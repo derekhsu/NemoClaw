@@ -1129,6 +1129,9 @@ export function buildConfig(env: Env = process.env): JsonObject {
       ? {}
       : { models: { mode: "merge", providers, catalogRefresh: { enabled: false } } }),
     channels,
+    // Close an idle MCP session after ten minutes. Only this key is baked: the
+    // runtime writes mcp.servers by dotpath, which keeps its siblings (#142).
+    mcp: { sessionIdleTtlMs: 600000 },
     tools: openclawTools,
     // NemoClaw bakes a reviewed, image-only configuration: the managed runtime
     // must not reach the npm registry for an update check on start. Upstream v0

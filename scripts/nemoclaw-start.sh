@@ -275,6 +275,12 @@ NEMOCLAW_CMD=("$@")
 # OpenClaw processes probe an impossible credential source.
 export AWS_EC2_METADATA_DISABLED=true
 
+# OpenClaw wraps each child in a shell that sets oom_score_adj to 1000 unless
+# OPENCLAW_CHILD_OOM_SCORE_ADJ is 0, off, or false. The gateway reads this from
+# its own environment, so set it before any launch path, and keep a value that
+# the operator set explicitly (#142).
+export OPENCLAW_CHILD_OOM_SCORE_ADJ="${OPENCLAW_CHILD_OOM_SCORE_ADJ:-0}"
+
 # Marker file the Docker HEALTHCHECK reads to decide whether an in-container
 # gateway liveness check is meaningful. Its presence means this container has
 # entered the OpenClaw gateway launch path (standalone deployments and the #3975

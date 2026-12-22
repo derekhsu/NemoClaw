@@ -162,3 +162,14 @@ Before merge, these checks must pass:
 - The managed MCP E2E test must pass discovery and invocation.
 - The protected Hermes E2E tests must pass messaging, environment-credential rejection, restart, snapshot, rebuild, and rollback paths.
 - Required repository checks must pass with no unresolved actionable finding.
+
+## December 2026 image scan remediation
+
+The OpenClaw image scan found four fixable high-severity findings, and this base shares the same `node:24.22.1-trixie-slim` image digest and npm 12.0.2.
+`Dockerfile.base` now installs `libzstd1` `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851) and `login.defs` and `passwd` `1:4.17.5-0+deb13u1` (CVE-2026-150246) from trixie-security.
+The Hermes 0.1.x security package inventory lists the same versions.
+The base and the final image run `patch-bundled-npm-http-cache-semantics.mts`, which replaces npm's private `http-cache-semantics@4.2.0` with the registry- and SRI-verified `4.3.0` (CVE-2026-93750).
+The patch shares the existing `ip-address` step, so the image gains no layer.
+Remove the three Debian pins when the base image carries these versions or newer. Remove the package patch when the reviewed npm release ships `4.3.0` or later.
+No scan exception was added.
+Not verified: an image build and scan with these changes. The Hermes 0.1.x Verify workflow has no scan step.

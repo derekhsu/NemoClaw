@@ -10,6 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import picomatch from "picomatch";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import YAML from "yaml";
 
@@ -66,9 +67,57 @@ describe("Hermes OpenShell 0.1.x verify workflow (#98)", () => {
       "scripts/checks/resolve-hermes-pr-source-base.sh",
       "scripts/check-production-build-args.sh",
       "scripts/check-image-layer-count.sh",
+      "ci/reviewed-npm-audit.json",
+      "nemoclaw-blueprint/**",
+      "scripts/gateway-control.sh",
+      "scripts/lib/**",
+      "scripts/managed-bootstrap-*",
+      "scripts/managed-gateway-control.py",
+      "scripts/managed-startup-hold.sh",
+      "scripts/state-dir-guard.py",
+      "scripts/patch-bundled-npm-*.mts",
+      "scripts/upgrade-bundled-npm.mts",
+      "src/lib/actions/sandbox/openshell-child-visible-credentials.v0.1.7.json",
+      "src/lib/core/endpoint-url-safety.ts",
+      "src/lib/hermes-managed-route.ts",
+      "src/lib/inference-credential.ts",
+      "src/lib/inference/**",
+      "src/lib/messaging/**",
+      "src/lib/tool-disclosure.ts",
+      "tools/mcp-tool-discovery-runtime/reviewed-runtime-bundle/**",
+      "vendor/clawshell/sandbox-mcp-server/**",
       ".github/workflows/hermes-01x-image-verify.yaml",
     ]);
     expect(verify.if).toBe("github.repository == 'derekhsu/NemoClaw'");
+  });
+
+  // source-shape-contract: compatibility -- A shared file that the 0.1.x Dockerfiles copy must start the verify workflow, so the paths filter is checked against the Dockerfile COPY sources.
+  it("starts for every shared file that the verified Dockerfiles copy into the image", () => {
+    const patterns = workflow.on?.pull_request?.paths ?? [];
+    const matchers = patterns
+      .filter((pattern) => !pattern.startsWith("!"))
+      .map((pattern) => picomatch(pattern, { dot: true }));
+    const missing: string[] = [];
+    for (const dockerfile of ["Dockerfile", "Dockerfile.base"]) {
+      const text = fs
+        .readFileSync(path.join(repoRoot, "agents/hermes-01x", dockerfile), "utf8")
+        .replace(/\\\r?\n/gu, " ");
+      const sources = new Set<string>();
+      for (const match of text.matchAll(/^(?:COPY|ADD)\s+(.*)$/gmu)) {
+        const parts = (match[1] ?? "").split(/\s+/u).filter((part) => !part.startsWith("--"));
+        for (const source of parts.slice(0, -1)) sources.add(source);
+      }
+      for (const match of text.matchAll(/source=([^,\s]+)/gu)) sources.add(match[1] ?? "");
+      for (const source of sources) {
+        if (!source || source.includes("$") || source.startsWith("/") || /^https?:/u.test(source)) {
+          continue;
+        }
+        const candidate = source.endsWith("/") ? `${source}x` : source;
+        if (!matchers.some((matches) => matches(candidate)))
+          missing.push(`${dockerfile}: ${source}`);
+      }
+    }
+    expect(missing).toEqual([]);
   });
 
   it("cannot publish: read-only token, no registry login, no secrets, no push", () => {

@@ -580,6 +580,21 @@
       "file": "test/nemoclaw-start-openshell01x-provider.test.ts",
       "test": "has no startup step that rewrites the model or provider in openclaw.json",
       "category": "security"
+    },
+    {
+      "file": "test/hermes-01x-image-verify-workflow.test.ts",
+      "test": "starts for every shared file that the verified Dockerfiles copy into the image",
+      "category": "compatibility"
+    },
+    {
+      "file": "test/image-build-workflow.test.ts",
+      "test": "runs only in the fork and validates the destination before checkout",
+      "category": "security"
+    },
+    {
+      "file": "test/image-build-workflow.test.ts",
+      "test": "passes workflow inputs through environment variables, not into shell text",
+      "category": "security"
     }
   ]
 }

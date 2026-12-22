@@ -21,8 +21,37 @@ on:
 
 jobs:
   build-image:
+    if: github.repository == 'derekhsu/NemoClaw'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      INPUT_AGENT: ${{ inputs.agent }}
+      INPUT_TAG: ${{ inputs.tag }}
+      INPUT_PUSH: ${{ inputs.push }}
+      INPUT_BASE_IMAGE: ${{ inputs.base_image }}
     steps:
+      # Reject a NVIDIA destination before anything is built or checked out.
+      # A push is accepted only to this fork's own registry namespace.
+      - name: Validate the image destination
+        run: |
+          set -euo pipefail
+          tag_lower="$(printf '%s' "$INPUT_TAG" | tr '[:upper:]' '[:lower:]')"
+          case "$tag_lower" in
+            *nvidia*)
+              echo "::error::The image tag must not name a NVIDIA destination."
+              exit 1
+              ;;
+          esac
+          if [ "$INPUT_PUSH" = "true" ]; then
+            case "$tag_lower" in
+              ghcr.io/derekhsu/*) ;;
+              *)
+                echo "::error::A push is accepted only to ghcr.io/derekhsu/."
+                exit 1
+                ;;
+            esac
+          fi
       - uses: actions/checkout@v4
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -34,13 +63,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Build image metadata
-        run: >
-          node ./bin/nemoclaw.js image build
-          --agent "${{ inputs.agent }}"
-          --tag "${{ inputs.tag }}"
-          ${{ inputs.push && '--push' || '' }}
-          ${{ inputs.base_image != '' && format('--base-image {0}', inputs.base_image) || '' }}
-          --json | tee image-build.json
+        run: |
+          set -euo pipefail
+          args=(image build --agent "$INPUT_AGENT" --tag "$INPUT_TAG")
+          if [ "$INPUT_PUSH" = "true" ]; then args+=(--push); fi
+          if [ -n "$INPUT_BASE_IMAGE" ]; then args+=(--base-image "$INPUT_BASE_IMAGE"); fi
+          node ./bin/nemoclaw.js "${args[@]}" --json | tee image-build.json
+          python3 -c 'import json, sys; data = json.load(open(sys.argv[1])); sys.exit(0 if isinstance(data, dict) and data.get("tag") and data.get("imageRef") else 1)' image-build.json
       - name: Upload metadata artifact
         uses: actions/upload-artifact@v4
         with:

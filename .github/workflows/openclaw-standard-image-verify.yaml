@@ -26,6 +26,7 @@ on:
       - scripts/check-brew-nested-landlock.sh
       - scripts/lib/landlock-no-root-readdir.pl
       - scripts/generate-openclaw-config.mts
+      - scripts/lib/patch-openclaw-internal-context-sse.mts
       - scripts/nemoclaw-start.sh
       - ci/trivy-standard-image-exceptions.json
       - agents/openclaw/openclaw-runtime/package.json
@@ -97,6 +98,16 @@ jobs:
           tags: ${{ env.BASE_IMAGE }}
           load: true
 
+      # Free the base build's cache before the large final build. This does not
+      # remove the loaded base image, so it does not change the build result.
+      - name: Free build cache before the standard build
+        run: |
+          set -euo pipefail
+          df -h /
+          docker builder prune -af >/dev/null
+          docker image prune -f >/dev/null
+          df -h /
+
       - name: Build standard image
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
@@ -111,6 +122,23 @@ jobs:
           tags: ${{ env.STANDARD_IMAGE }}
           load: true
 
+      # The standard build has ended without an error message after "exporting
+      # layers" on both architectures (#141). The cause is not established. Record
+      # disk, memory, and kernel messages after the build, also on failure, so the
+      # next failure carries evidence. These commands only read state.
+      - name: Record runner state after the standard build
+        if: always()
+        run: |
+          mkdir -p "$OUT"
+          {
+            echo "## Runner state after the standard build (${{ matrix.arch }})"
+            echo '--- df -h'; df -h
+            echo '--- docker system df'; docker system df || true
+            echo '--- docker images'; docker images || true
+            echo '--- free -m'; free -m || true
+            echo '--- dmesg (last 80 lines)'; (sudo dmesg 2>&1 | tail -n 80) || true
+          } | tee "$OUT/runner-state-after-standard-build.txt" >>"$GITHUB_STEP_SUMMARY"
+
       # A 0.1.x image ships no inference provider, API key, or default model;
       # the platform writes them after it attaches a provider (#33).
       - name: Check the OpenShell 0.1.x openclaw.json
@@ -123,7 +151,9 @@ jobs:
           config = json.load(open(sys.argv[1]))
           defaults = config["agents"]["defaults"]
           checks = {
-              "models.providers is empty": config["models"]["providers"] == {},
+              # The generator omits `models` for a providerless image; an empty
+              # provider map is also accepted.
+              "no model providers": not config.get("models", {}).get("providers"),
               "no default model": "model" not in defaults,
               "Tool Search is off": config["tools"]["toolSearch"] is False,
               "safeguard compaction": defaults["compaction"]["mode"] == "safeguard"

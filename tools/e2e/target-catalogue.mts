@@ -302,6 +302,7 @@ const PI_IMAGE_SOURCE_OWNING_PATHS = [
   "nemoclaw-blueprint/",
   "scripts/lib/bundled-npm-package.mts",
   "scripts/lib/entrypoint-env-wrapper.sh",
+  "scripts/lib/patch-bundled-npm-http-cache-semantics.mts",
   "scripts/lib/patch-bundled-npm-ip-address.mts",
   "scripts/lib/patch-bundled-npm-undici.mts",
   "scripts/lib/patch-npm-archive-ingress.mts",

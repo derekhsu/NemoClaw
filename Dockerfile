@@ -15,7 +15,7 @@ ADD --chmod=0444 --checksum=sha256:5dbb86c71d07a1957f2e90734092dd6a58bdcd9ebc2d8
 FROM node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea AS npm12
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates=20250419+deb13u1 curl=8.14.1-2+deb13u7 python3=3.13.5-1 && rm -rf /var/lib/apt/lists/*
 COPY scripts/lib/install-openclaw-migration-runtimes.sh scripts/lib/reviewed-npm-archive.mts scripts/lib/bundled-npm-package.mts scripts/lib/reviewed-npm-audit.mts scripts/lib/patch-bundled-npm-ip-address.mts scripts/lib/reviewed-npm-identity.mts /scripts/lib/
-COPY scripts/lib/patch-bundled-npm-undici.mts scripts/lib/remediate-openclaw-runtime-dependencies.mts /scripts/lib/
+COPY scripts/lib/patch-bundled-npm-http-cache-semantics.mts scripts/lib/patch-bundled-npm-undici.mts scripts/lib/remediate-openclaw-runtime-dependencies.mts /scripts/lib/
 COPY scripts/lib/patch-npm-archive-ingress.mts scripts/lib/managed-tar8.mts scripts/lib/npm-tar8-migration.mts scripts/lib/openclaw-tar8-backup-reader.mts scripts/lib/openclaw-tar8-bootstrap.mts scripts/lib/openclaw-tar8-library.mts scripts/lib/openclaw-tar8-migration.mts scripts/lib/openclaw-tar8-worker-reader.mts scripts/lib/managed-archive.mts scripts/lib/validate-managed-archive.py /scripts/lib/
 COPY scripts/lib/openclaw-npm-remediation.mts scripts/lib/patch-openclaw-dependency-overrides.mts /scripts/lib/
 COPY scripts/patch-bundled-npm-brace-expansion.mts scripts/patch-bundled-npm-tar.mts scripts/upgrade-bundled-npm.mts /scripts/
@@ -30,6 +30,8 @@ RUN node /scripts/patch-bundled-npm-tar.mts --npm-root /usr/local/lib/node_modul
 RUN node /scripts/patch-bundled-npm-brace-expansion.mts --npm-root /usr/local/lib/node_modules/npm
 # hadolint ignore=DL3059
 RUN node /scripts/lib/patch-bundled-npm-ip-address.mts --npm-root /usr/local/lib/node_modules/npm
+# hadolint ignore=DL3059
+RUN node /scripts/lib/patch-bundled-npm-http-cache-semantics.mts --npm-root /usr/local/lib/node_modules/npm
 # hadolint ignore=DL3059
 RUN node /scripts/lib/patch-bundled-npm-undici.mts --npm-root /usr/local/lib/node_modules/npm
 # hadolint ignore=DL3059
@@ -670,7 +672,7 @@ COPY agents/openclaw/mcporter-runtime/package.json agents/openclaw/mcporter-runt
 COPY agents/openclaw/wechat-runtime/package.json agents/openclaw/wechat-runtime/package-lock.json /usr/local/lib/nemoclaw/wechat-runtime/
 COPY ci/npm-audit-exceptions.json ci/reviewed-npm-audit.json /scripts/
 COPY scripts/lib/patch-openclaw-dependency-overrides.mts scripts/lib/verify-openclaw-official-plugin.mts scripts/lib/reviewed-npm-archive.mts scripts/lib/bundled-npm-package.mts scripts/lib/reviewed-npm-audit.mts scripts/lib/openclaw-npm-remediation.mts scripts/lib/patch-bundled-npm-ip-address.mts scripts/lib/reviewed-npm-identity.mts /scripts/lib/
-COPY scripts/lib/patch-bundled-npm-undici.mts scripts/lib/remediate-openclaw-runtime-dependencies.mts /scripts/lib/
+COPY scripts/lib/patch-bundled-npm-http-cache-semantics.mts scripts/lib/patch-bundled-npm-undici.mts scripts/lib/remediate-openclaw-runtime-dependencies.mts /scripts/lib/
 COPY scripts/lib/patch-npm-archive-ingress.mts scripts/lib/managed-tar8.mts scripts/lib/npm-tar8-migration.mts scripts/lib/openclaw-tar8-backup-reader.mts scripts/lib/openclaw-tar8-bootstrap.mts scripts/lib/openclaw-tar8-library.mts scripts/lib/openclaw-tar8-migration.mts scripts/lib/openclaw-tar8-worker-reader.mts scripts/lib/managed-archive.mts scripts/lib/validate-managed-archive.py scripts/lib/managed-worker-archive.mts scripts/lib/patch-openclaw-archive-ingress.mts scripts/lib/managed-backup-archive.mts scripts/lib/patch-openclaw-backup-archive.mts /scripts/lib/
 COPY --chmod=0555 scripts/lib/install-openclaw-optional-plugins.sh /scripts/lib/
 COPY scripts/lib/openclaw-legacy-migrations.mts scripts/lib/openclaw-legacy-session-admission.mts scripts/lib/openclaw-gateway-owner.mts /usr/local/lib/nemoclaw/
@@ -805,6 +807,7 @@ RUN if [ -f /usr/local/share/nemoclaw/corporate-ca.pem ]; then \
     node /scripts/patch-bundled-npm-tar.mts --npm-root /usr/local/lib/node_modules/npm --managed \
     && node /scripts/patch-bundled-npm-brace-expansion.mts --npm-root /usr/local/lib/node_modules/npm \
     && node /scripts/lib/patch-bundled-npm-ip-address.mts --npm-root /usr/local/lib/node_modules/npm \
+    && node /scripts/lib/patch-bundled-npm-http-cache-semantics.mts --npm-root /usr/local/lib/node_modules/npm \
     && node /scripts/lib/patch-bundled-npm-undici.mts --npm-root /usr/local/lib/node_modules/npm \
     && node /scripts/lib/patch-npm-archive-ingress.mts /usr/local/lib/node_modules/npm
 
@@ -2248,6 +2251,7 @@ RUN check_metadata() { \
     && check_metadata /scripts/lib/bundled-npm-package.mts 'root:root:644' \
     && check_metadata /scripts/patch-bundled-npm-brace-expansion.mts 'root:root:755' \
     && check_metadata /scripts/lib/patch-bundled-npm-ip-address.mts 'root:root:755' \
+    && check_metadata /scripts/lib/patch-bundled-npm-http-cache-semantics.mts 'root:root:755' \
     && check_metadata /scripts/lib/patch-bundled-npm-undici.mts 'root:root:755' \
     && check_metadata /scripts/lib/remediate-openclaw-runtime-dependencies.mts 'root:root:755' \
     && check_metadata /scripts/patch-bundled-npm-tar.mts 'root:root:755' \

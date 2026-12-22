@@ -292,6 +292,7 @@ export function requireReviewedDockerfileRunCommands(
       "node /scripts/patch-bundled-npm-tar.mts",
       "node /scripts/patch-bundled-npm-brace-expansion.mts",
       "node /scripts/lib/patch-bundled-npm-ip-address.mts",
+      "node /scripts/lib/patch-bundled-npm-http-cache-semantics.mts",
       "node /scripts/lib/patch-bundled-npm-undici.mts",
     ].map(
       (repair) =>

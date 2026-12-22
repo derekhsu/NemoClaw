@@ -158,6 +158,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         gzip=1.13-1+deb13u1 \
         procps=2:4.0.4-9 \
         e2fsprogs=1.47.2-3+b12 \
+        libzstd1=1.5.7+dfsg-1+deb13u1 \
+        login.defs=1:4.17.5-0+deb13u1 \
+        passwd=1:4.17.5-0+deb13u1 \
         lsof=4.99.4+dfsg-2 \
         "dos2unix=7.5.2-1*" \
         libonig5=6.9.9-1+b1 \
@@ -434,6 +437,7 @@ COPY scripts/lib/verify-mcporter-audit.sh /scripts/lib/verify-mcporter-audit.sh
 COPY --chmod=0444 scripts/openclaw-cli-wrapper.sh /usr/local/lib/nemoclaw/openclaw-cli-wrapper.sh
 COPY scripts/patch-bundled-npm-brace-expansion.mts /scripts/patch-bundled-npm-brace-expansion.mts
 COPY scripts/lib/patch-bundled-npm-ip-address.mts /scripts/lib/patch-bundled-npm-ip-address.mts
+COPY scripts/lib/patch-bundled-npm-http-cache-semantics.mts /scripts/lib/patch-bundled-npm-http-cache-semantics.mts
 COPY scripts/lib/patch-bundled-npm-undici.mts /scripts/lib/patch-bundled-npm-undici.mts
 COPY scripts/lib/patch-npm-archive-ingress.mts scripts/lib/npm-tar8-migration.mts scripts/lib/managed-tar8.mts scripts/lib/managed-archive.mts scripts/lib/validate-managed-archive.py scripts/lib/managed-worker-archive.mts scripts/lib/patch-openclaw-archive-ingress.mts scripts/lib/managed-backup-archive.mts scripts/lib/patch-openclaw-backup-archive.mts /scripts/lib/
 COPY scripts/lib/openclaw-tar8-backup-reader.mts scripts/lib/openclaw-tar8-bootstrap.mts scripts/lib/openclaw-tar8-library.mts scripts/lib/openclaw-tar8-migration.mts scripts/lib/openclaw-tar8-worker-reader.mts /scripts/lib/
@@ -470,6 +474,12 @@ RUN node /scripts/patch-bundled-npm-brace-expansion.mts \
 # with the reviewed 10.3.1 archive after the complete npm upgrade.
 # hadolint ignore=DL3059
 RUN node /scripts/lib/patch-bundled-npm-ip-address.mts \
+    --npm-root /usr/local/lib/node_modules/npm
+
+# npm 12.0.2 contains http-cache-semantics 4.2.0 (CVE-2026-93750). Replace only
+# that private package with the reviewed 4.3.0 archive after the npm upgrade.
+# hadolint ignore=DL3059
+RUN node /scripts/lib/patch-bundled-npm-http-cache-semantics.mts \
     --npm-root /usr/local/lib/node_modules/npm
 
 # Bound response decompression in npm's private HTTP client before npm consumers run.

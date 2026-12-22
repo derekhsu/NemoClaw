@@ -63,6 +63,11 @@ const OPENCLAW_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY = [
   "libevent-core-2.1-7t64=2.1.13-stable-1",
   "apt=3.0.4",
   "libapt-pkg7.0=3.0.4",
+  // Debian security updates for CVE-2026-124851 (libzstd1) and CVE-2026-150246
+  // (login.defs, passwd) that the OpenClaw base installs from trixie-security.
+  "libzstd1=1.5.7+dfsg-1+deb13u1",
+  "login.defs=1:4.17.5-0+deb13u1",
+  "passwd=1:4.17.5-0+deb13u1",
 ] as const;
 
 /** Hermes 0.1.x base: the shared inventory with the Debian expat update (#95). */

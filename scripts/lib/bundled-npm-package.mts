@@ -219,7 +219,7 @@ function removeBackup(backupPath: string): void {
 
 type RetainedBackupOptions = {
   npmRoot: string;
-  packageName: "ip-address" | "undici";
+  packageName: "http-cache-semantics" | "ip-address" | "undici";
   verifyBackup: (manifest: JsonObject) => void;
 };
 
@@ -527,7 +527,7 @@ export function reconcileBundledPackageBackup(
 
 export function replaceBundledPackage<State>(options: {
   npmRoot: string;
-  packageName: "ip-address" | "undici";
+  packageName: "http-cache-semantics" | "ip-address" | "undici";
   replacementRoot: string;
   verify: (npmRoot: string) => State;
 }): State {
@@ -634,7 +634,7 @@ export type PreparedBundledReplacement = Readonly<{
 }>;
 
 export function prepareBundledPackageReplacement(options: {
-  packageName: "ip-address" | "undici";
+  packageName: "http-cache-semantics" | "ip-address" | "undici";
   version: string;
   integrity: string;
   tarball: string;

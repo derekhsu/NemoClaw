@@ -424,6 +424,7 @@ describe("controlled setup-node environments", () => {
     "scripts/upgrade-bundled-npm.mts",
     "scripts/patch-bundled-npm-brace-expansion.mts",
     "scripts/lib/patch-bundled-npm-ip-address.mts",
+    "scripts/lib/patch-bundled-npm-http-cache-semantics.mts",
     "scripts/lib/seed-reviewed-npm-cache.mts",
   ])("imports the reviewed npm identity from %s", (source) => {
     expect(fs.readFileSync(path.join(REPO_ROOT, source), "utf8"), source).toContain(

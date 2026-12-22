@@ -317,6 +317,27 @@ Ordinary CLI invocations retain their signal handlers and exit statuses.
 The patch rejects unexpected source shapes; remove it when a reviewed upstream version gives gateway shutdown sole ownership of process exit.
 `test/agents/openclaw/openclaw-container-restart-patch.test.ts` covers both signal paths, cleanup, patch drift, and installed-package auditing.
 
+## Internal context in Chat Completions streams
+
+OpenClaw 2026.10.5 filters internal runtime context from final-answer events only.
+An assistant event without a message phase can still reach the `/v1` Chat Completions stream with that context.
+`scripts/lib/patch-openclaw-internal-context-sse.mts` filters each assistant item before the stream writer sends it.
+The patch holds incomplete delimiter lines and trailing whitespace until it can classify them.
+SHA-256 checks bind the HTTP handler, context stripper, stream state, and regular-expression modules to the reviewed 2026.10.5 bytes.
+The image build stops when a file or the version differs.
+
+Scope: the patch covers Chat Completions streaming only.
+It does not cover `/v1/responses` streaming, which writes `response.output_text.delta` events from the same assistant stream.
+That endpoint is off by default (`gateway.http.endpoints.responses`); do not enable it in a NemoClaw image until the same filter covers it.
+The unpatched `/v1/responses` stream is tracked for follow-up after #141.
+
+Evidence: `test/openclaw-internal-context-sse-patch.test.ts` covers replacement and split-delimiter events, tool calls, lifecycle errors, chunking, CRLF, and integrity.
+The tests use synthetic events and the 2026.10.5 fixture. They do not run a Gateway or a provider.
+
+Not verified: a live Gateway stream against a provider, and the non-streaming and `/v1/responses` paths.
+
+Remove the patch when a published OpenClaw handler passes these regressions without it.
+
 ## Bundled schema and request-body repairs
 
 The reviewed runtime graphs pin Zod 4.6.6 and body-parser 2.4.0. The existing

@@ -9,10 +9,11 @@ This directory builds the Hermes image for OpenShell 0.1.x
 - the API profile runs under a Landlock self-restriction instead of the
   separate `hermesapi` UID.
 
-`agents/hermes/` stays the OpenShell 0.0.x image (f314, 0.0.92) and takes only
-necessary fixes until the migration completes; the 0.0.x directory is then
-removed. Port a 0.0.x fix here as well when it is unrelated to the permission
-model.
+Production sandboxes run OpenShell 0.1.7 and use this image. `agents/hermes/`
+follows upstream NemoClaw `v0`, which targets OpenShell 0.0.116. It no longer
+contains the fork's OpenShell 0.0.92 image, its API profile, its managed
+default, or its uploader. Fix a Hermes problem for the production sandboxes in
+this directory.
 
 - Build and publish: `.github/workflows/hermes-01x-image.yaml`. Input the
   release date (e.g. `2026.11.7`); it publishes
@@ -107,8 +108,8 @@ blob ids and SHA-256 in `generation.upstreamSourceEvidence`.
 OpenShell 0.1.x has no `inference.local`; ClawShell writes the provider
 connection with `write-model-config` and `hermes-api-profile.py write-config`
 after Hermes starts. These parts still describe the 0.0.x route and are not
-used on 0.1.x. They are removed together with `agents/hermes/` after the f314
-migration (#34):
+used on 0.1.x. Remove them in a separate change (#34); `agents/hermes/` no
+longer carries them:
 
 - `Dockerfile` defaults `NEMOCLAW_INFERENCE_BASE_URL` to
   `https://inference.local/v1`, so the build-time `config.yaml` points at it

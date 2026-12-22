@@ -20,6 +20,49 @@ function runPython(source: string, args: string[] = []) {
 }
 
 describe("Hermes scoped default MCP registration", () => {
+  it("persists the ClawShell sandbox scope header in the default MCP entry", () => {
+    // The 0.1.x transaction accepts an Authorization only when this process holds the
+    // matching OpenShell placeholder for the credential.
+    const result = spawnSync(
+      "python3",
+      [
+        "-c",
+        `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("mcp_tx", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+payload = {
+    "server": "clawshell-gateway", "url": "https://mcp.example.com:8443/",
+    "headers": {
+        "Authorization": "Bearer openshell:resolve:env:GATEWAY_API_KEY",
+        "X-ClawShell-Sandbox-Id": "sbx-hermes-1." + "a" * 32,
+    },
+    "replace_existing": True,
+}
+module._validate_payload("add", payload)
+updated, changed = module._mutate({}, "add", payload)
+module._validate_inspection_payload({"present": updated["mcp_servers"], "absent": []})
+print(json.dumps({"changed": changed, "entry": updated["mcp_servers"]["clawshell-gateway"]}))
+`,
+        TRANSACTION,
+        GUARD,
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, GATEWAY_API_KEY: "openshell:resolve:env:GATEWAY_API_KEY" },
+      },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const data = JSON.parse(result.stdout);
+    expect(data.changed).toBe(true);
+    expect(data.entry.headers).toEqual({
+      Authorization: "Bearer openshell:resolve:env:GATEWAY_API_KEY",
+      "X-ClawShell-Sandbox-Id": `sbx-hermes-1.${"a".repeat(32)}`,
+    });
+  });
+
   it.each([
     { server: "other-server", scope: `sbx-1.${"a".repeat(32)}`, extra: {} },
     { server: "clawshell-gateway", scope: "sbx-1", extra: {} },

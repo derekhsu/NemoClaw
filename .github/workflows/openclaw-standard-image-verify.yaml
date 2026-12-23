@@ -6,6 +6,11 @@
 # feat/image-only-cli (#19).
 # Fork-only verification: this workflow never logs in to a registry and never
 # pushes an image. openclaw-sandbox-image.yaml publishes the release.
+#
+# A manual run can export the arm64 image for acceptance testing before a
+# release. With export_image on, the arm64 job uploads the image file it built,
+# loaded, and checked as a workflow artifact that expires after 3 days. Pull
+# requests and the amd64 job never export an image.
 
 name: Images / OpenClaw Standard Verify
 
@@ -36,6 +41,12 @@ on:
       - agents/openclaw/managed-image-messaging-runtime/**
       - nemoclaw/package-lock.json
   workflow_dispatch:
+    inputs:
+      export_image:
+        description: "Upload the checked arm64 image as a 3-day artifact for acceptance testing before a release"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -63,6 +74,8 @@ jobs:
       BASE_IMAGE: nemoclaw-hermes-pr-base
       STANDARD_IMAGE: nemoclaw-openclaw-standard:verify
       OUT: ${{ github.workspace }}/standard-image-evidence
+      # "true" only for the arm64 job of a manual run with export_image on.
+      EXPORT_IMAGE: ${{ github.event_name == 'workflow_dispatch' && inputs.export_image && matrix.arch == 'arm64' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -221,7 +234,9 @@ jobs:
             .
 
       # Loading is its own step so a failure here is not mistaken for a build
-      # failure. The image file is deleted after a successful load.
+      # failure. The image file is deleted after a successful load, unless this
+      # run exports it. For an export, record the file's SHA-256 before the load
+      # and the image ID after it, so the export step can check both.
       - name: Load standard image into Docker
         run: |
           set -euo pipefail
@@ -230,12 +245,21 @@ jobs:
           sampler_pid=$!
           trap 'kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true' EXIT
           ls -l "$RUNNER_TEMP/openclaw-standard.tar"
+          export_dir="$RUNNER_TEMP/openclaw-acceptance-image"
+          if [ "$EXPORT_IMAGE" = "true" ]; then
+            mkdir "$export_dir"
+            (cd "$RUNNER_TEMP" && sha256sum openclaw-standard.tar) >"$export_dir/SHA256SUMS"
+          fi
           start=$SECONDS
           docker load --input "$RUNNER_TEMP/openclaw-standard.tar"
           echo "docker load took $((SECONDS - start)) seconds"
           architecture="$(docker image inspect --format '{{.Architecture}}' "$STANDARD_IMAGE")"
           test "$architecture" = "${{ matrix.arch }}"
-          rm -f "$RUNNER_TEMP/openclaw-standard.tar"
+          if [ "$EXPORT_IMAGE" = "true" ]; then
+            docker image inspect --format '{{.Id}}' "$STANDARD_IMAGE" >"$export_dir/image-id.txt"
+          else
+            rm -f "$RUNNER_TEMP/openclaw-standard.tar"
+          fi
           df -h /
 
       # The standard build has ended without an error message and the runner
@@ -328,3 +352,33 @@ jobs:
           name: standard-image-evidence-${{ matrix.arch }}
           path: standard-image-evidence
           retention-days: 30
+
+      # Acceptance testing before a release uses the image that passed every
+      # check above, not a rebuild. These two steps run only if all earlier steps
+      # succeeded. Fail if the file or the loaded image changed since the load.
+      - name: Prepare the arm64 acceptance image
+        if: env.EXPORT_IMAGE == 'true'
+        run: |
+          set -euo pipefail
+          export_dir="$RUNNER_TEMP/openclaw-acceptance-image"
+          mv "$RUNNER_TEMP/openclaw-standard.tar" "$export_dir/"
+          (cd "$export_dir" && sha256sum --check SHA256SUMS)
+          image_id="$(docker image inspect --format '{{.Id}}' "$STANDARD_IMAGE")"
+          test "$image_id" = "$(cat "$export_dir/image-id.txt")"
+          ls -l "$export_dir"
+          {
+            echo "## arm64 acceptance image"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Image ID: $image_id"
+            echo "- SHA-256: $(cat "$export_dir/SHA256SUMS")"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the arm64 acceptance image
+        if: env.EXPORT_IMAGE == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: openclaw-acceptance-image-arm64
+          path: ${{ runner.temp }}/openclaw-acceptance-image
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

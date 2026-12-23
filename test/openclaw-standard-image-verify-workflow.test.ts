@@ -20,8 +20,19 @@ type Step = {
   env?: Record<string, string>;
 };
 type Workflow = {
-  on?: Record<string, { branches?: string[]; paths?: string[] } | null>;
-  jobs?: Record<string, { env?: Record<string, string>; steps?: Step[] }>;
+  on?: Record<
+    string,
+    {
+      branches?: string[];
+      paths?: string[];
+      inputs?: Record<string, { type?: string; default?: boolean; required?: boolean }>;
+    } | null
+  >;
+  permissions?: Record<string, string>;
+  jobs?: Record<
+    string,
+    { env?: Record<string, string>; permissions?: Record<string, string>; steps?: Step[] }
+  >;
 };
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -206,5 +217,77 @@ describe("OpenClaw standard image verify workflow build step", () => {
     expect(stepIndex("Record runner state after the standard build")).toBeGreaterThan(
       stepIndex("Load standard image into Docker"),
     );
+  });
+});
+
+// Acceptance testing before a release needs the exact arm64 image that passed
+// the checks. Only a manual run may export it, and only as an artifact.
+describe("OpenClaw standard image verify workflow acceptance export", () => {
+  const prepareName = "Prepare the arm64 acceptance image";
+  const uploadName = "Upload the arm64 acceptance image";
+  const prepareStep = steps[stepIndex(prepareName)];
+  const uploadStep = steps[stepIndex(uploadName)];
+  const allRuns = steps.map((step) => step.run ?? "").join("\n");
+
+  it("does not export by default", () => {
+    const input = workflow.on?.workflow_dispatch?.inputs?.export_image;
+    expect(input?.type).toBe("boolean");
+    expect(input?.default).toBe(false);
+  });
+
+  it("exports only from the arm64 job of a manual run with the input on", () => {
+    expect(workflow.jobs?.verify?.env?.EXPORT_IMAGE).toBe(
+      "${{ github.event_name == 'workflow_dispatch' && inputs.export_image && matrix.arch == 'arm64' }}",
+    );
+    expect(prepareStep?.if).toBe("env.EXPORT_IMAGE == 'true'");
+    expect(uploadStep?.if).toBe("env.EXPORT_IMAGE == 'true'");
+    // The input reaches the shell only through the environment.
+    expect(allRuns).not.toMatch(/\$\{\{\s*(inputs|github\.event)\b/);
+  });
+
+  it("deletes the image file unless the run exports it", () => {
+    expect(loadRun).toMatch(
+      /if \[ "\$EXPORT_IMAGE" = "true" \]; then\n[^\n]*image-id\.txt"\nelse\n\s*rm -f "\$RUNNER_TEMP\/openclaw-standard\.tar"\nfi/,
+    );
+    expect(loadRun.indexOf("SHA256SUMS")).toBeLessThan(loadRun.indexOf("docker load --input"));
+  });
+
+  it("uploads after every check and only the file that was loaded and checked", () => {
+    for (const check of [
+      "Load standard image into Docker",
+      "Check the OpenShell 0.1.x openclaw.json",
+      "Validate the final openclaw.json with the image's OpenClaw",
+      "Scan with Trivy",
+      "Reject fixable CRITICAL and HIGH findings",
+      "Check brew install under nested Landlock",
+    ]) {
+      expect(stepIndex(check), check).toBeGreaterThanOrEqual(0);
+      expect(stepIndex(prepareName), check).toBeGreaterThan(stepIndex(check));
+      expect(steps[stepIndex(check)]).not.toHaveProperty("continue-on-error");
+    }
+    expect(stepIndex(uploadName)).toBe(stepIndex(prepareName) + 1);
+    expect(stepIndex(uploadName)).toBe(steps.length - 1);
+    const run = prepareStep?.run ?? "";
+    expect(run).toContain("set -euo pipefail");
+    expect(run).toContain("sha256sum --check SHA256SUMS");
+    expect(run).toContain('test "$image_id" = "$(cat "$export_dir/image-id.txt")"');
+    expect(run).not.toMatch(/docker (buildx|build|save)/);
+  });
+
+  it("keeps the artifact for 3 days with the pinned action", () => {
+    expect(uploadStep?.uses).toMatch(/^actions\/upload-artifact@[0-9a-f]{40}$/);
+    expect(uploadStep?.with).toMatchObject({
+      path: "${{ runner.temp }}/openclaw-acceptance-image",
+      "if-no-files-found": "error",
+      "retention-days": 3,
+    });
+  });
+
+  it("has no registry login, push, secret, or write permission", () => {
+    expect(workflow.permissions).toEqual({ contents: "read" });
+    expect(workflow.jobs?.verify?.permissions).toBeUndefined();
+    expect(allRuns).not.toMatch(/docker (login|push)|--push|imagetools create|push=true/);
+    expect(steps.map((step) => step.uses ?? "").join("\n")).not.toContain("login-action");
+    expect(JSON.stringify(workflow)).not.toMatch(/secrets\.|github\.token/);
   });
 });

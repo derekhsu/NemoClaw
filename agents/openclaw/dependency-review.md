@@ -29,13 +29,13 @@ Update it and `agents/openclaw/mcporter-runtime/package*.json` together whenever
   The replacement remains within the SDK's declared `^4.11.4` range and preserves Hono's Node.js `>=16.9.0` contract.
   Before removing or advancing the override, review the replacement and update the exact-version source-of-truth boundary, lock digests, and regression tests together.
 - Security override: `ip-address@10.3.1` (`sha512-1e9d3kb97NHJTIJDZW9rKqW2h6+dFa50Dy0fpPSMQp2ADje5gvKsXmdiK6dwY5t76TaTt5+P5N1Y/LoToIxP6g==`) replaces `express-rate-limit`'s vulnerable `10.2.0` resolution. `GHSA-mwp4-54f8-5fhr` affects releases through `10.3.0`; the replacement remains within the declared `^10.2.0` range, adds the leading-zero IPv4 rejection and host-only subnet classification required for trust-boundary checks, and preserves Node `>= 12`. Remove the override when the declared graph resolves to a reviewed release outside the affected range.
-- Security override: `es-toolkit@1.53.1` (`sha512-VhMc6IXmexu8iYFfL2aaAww6IvJTdHlqBLruLoEUs33YD4IcP5DdZcLOybMsMmmLsiy1c8PsiLsrM0DdIuuRUA==`) replaces the `1.49.0` resolution for [GHSA-mc5p-3gj7-h877](https://github.com/advisories/GHSA-mc5p-3gj7-h877), a high-severity code injection in `compat.template`. Releases from `1.26.0` before `1.53.1` are affected. The replacement stays within the declared `^1.43.0` range. The advisory was published on 2026-12-22 and made the mcporter audit fail on the previous lock. The lock changes only the `es-toolkit` entry. With the new lock, `npm ci` installs `mcporter` 0.7.3, `npm ls` reports no invalid package, and `npm audit --omit=dev` reports no high or critical finding. No audit exception is added.
+- Security override: `es-toolkit@1.53.1` (`sha512-VhMc6IXmexu8iYFfL2aaAww6IvJTdHlqBLruLoEUs33YD4IcP5DdZcLOybMsMmmLsiy1c8PsiLsrM0DdIuuRUA==`) replaces the `1.49.0` resolution for [GHSA-mc5p-3gj7-h877](https://github.com/advisories/GHSA-mc5p-3gj7-h877), a high-severity code injection in `compat.template`. Releases from `1.26.0` before `1.53.1` are affected. The replacement stays within the declared `^1.43.0` range. See [December 2026 locked graph remediation](#december-2026-locked-graph-remediation) for the install and audit results.
 
 Both image paths install the committed graph with `npm ci --ignore-scripts --omit=dev` because the published package declares no install-time lifecycle script and NemoClaw needs only its already-built CLI.
-The reviewed audit wrapper reports lower-severity production findings and blocks unaccepted high or critical advisories. Each entry in `ci/npm-audit-exceptions.json` must match one advisory, graph, package, installed version and severity. Entries identify an owner and a NemoClaw tracking issue, explain the decision and expire within 30 days. Temporary risk acceptances also record compensating controls. Missing, malformed, expired, overlong, mismatched, or unused exceptions fail closed. The repository-wide audit also rejects exceptions for unknown graph IDs. Registry signature verification remains a separate control.
+The reviewed audit wrapper reports lower-severity production findings and blocks unaccepted high or critical advisories. `ci/npm-audit-exceptions.json` is the default exception file. `ci/npm-audit-exceptions-tar8.json` applies instead to the current locks of `openclaw-runtime`, `openclaw-migration-2026.9.5-runtime`, and `openclaw-migration-2026.9.7-runtime`. Each entry in either file must match one advisory, graph, package, installed version and severity. Entries identify an owner and a NemoClaw tracking issue, explain the decision and expire within 30 days. Temporary risk acceptances also record compensating controls. Missing, malformed, expired, overlong, mismatched, or unused exceptions fail closed. The repository-wide audit also rejects exceptions for unknown graph IDs. Registry signature verification remains a separate control.
 
 Managed installed consumers use exact-pinned upstream tar 8.1.0; their tar 7 exception entries are removed from the candidate policy.
-The trusted audit controller selects the empty replacement policy only after independently admitting each replacement lock digest.
+The trusted audit controller selects the replacement policy, `ci/npm-audit-exceptions-tar8.json`, only after independently admitting each replacement lock digest.
 Other audit inputs retain their independently reviewed policy; a candidate cannot authorize its own locks or exceptions.
 Reassess the extraction paths when the callers or archive recipe change. [Tar advisory follow-up](https://github.com/NVIDIA/NemoClaw/issues/14974)
 
@@ -444,8 +444,7 @@ npm 12.0.2's private `http-cache-semantics@4.2.0` is affected by CVE-2026-93750.
 Remove the package patch when the reviewed npm release ships `4.3.0` or later.
 
 The image scan exception list gains no entry for these findings.
-The amd64 standard image build and scan at `19c84b94c1` reported no fixable CRITICAL or HIGH finding.
-Not verified: the arm64 image.
+The amd64 and arm64 standard image builds and scans at `16d3c02da5` reported no fixable CRITICAL or HIGH finding.
 
 ## December 2026 locked graph remediation
 
@@ -455,16 +454,32 @@ The 3.x line has no fixed release, so the override also replaces `domutils@3.2.2
 `linkedom` output was identical before and after the change, through both its CommonJS and ES module entry points.
 OpenClaw's web content extractor also returned identical output for deeply nested, table, Chinese, mixed-language, and malformed pages.
 `DomUtils` in `htmlparser2@10.1.0` loses `hasChildren`, `isTag`, `isText`, `isCDATA`, `isComment`, `isDocument`, and `findOneChild`; no code in the three runtime graphs calls them through `DomUtils`.
+For a parsed document, `DomUtils.innerText` returned an empty string before the change and now returns the document's text.
+OpenClaw uses only `Parser` and `parseDocument` from `htmlparser2`, so this difference does not affect it.
 Remove each override when the graph resolves only fixed versions without it.
 
 The managed messaging graph pins `axios@1.21.0` for CVE-2026-139876 and `follow-redirects@1.16.2` for CVE-2026-116689.
 `patch-openclaw-dependency-overrides.mts` writes the same two versions into the OpenClaw 2026.10.5 workspace, because plugin installs copy those overrides and resolve them from the offline messaging cache.
 With the earlier overrides, an offline Microsoft Teams plugin install fails because the cache no longer holds `axios@1.20.0`.
 The script also accepts the workspace written by the previous recipe, so an older base image can be updated.
-The 2026.9.x workspaces keep their earlier overrides: state migration runs those runtimes with npm offline, so they cannot download the earlier versions.
+The 2026.9.x workspaces keep their earlier overrides.
+State migration runs those runtimes with npm offline, so npm cannot download the affected Axios and follow-redirects versions.
 The Microsoft Teams client sent identical requests with both Axios versions, directly and through an HTTPS CONNECT proxy, except for the version in Axios's default `User-Agent`.
 The CLI development graph still pins `axios@1.20.0` and `follow-redirects@1.16.1`.
 
+The mcporter graph overrides `es-toolkit` to `1.53.1` for GHSA-mc5p-3gj7-h877.
+The advisory was published on 2026-12-22 and made the mcporter audit fail on the previous lock.
+The lock changes only the `es-toolkit` entry.
+With the new lock, `npm ci` installs `mcporter` 0.7.3, `npm ls` reports no invalid package, and `npm audit --omit=dev` reports no high or critical finding.
+No audit exception is added for `es-toolkit`.
+
 `promzard@4.0.0`, bundled with npm 12.2.1, is affected by CVE-2026-127109 (GHSA-fc4x-77cm-c82f) and has no fixed release.
 The audit exception files accept this risk until 2027-01-20 for `reviewed-archive-graph`, `openclaw-runtime`, and `openclaw-migration-2026.9.7-runtime` only.
+The reviewed audit fails after that date, so renew the exceptions or make a new decision before 2027-01-20.
+At `16d3c02da5`, both npm audit jobs in the fork's CI stop before the audit starts, so they do not warn about the expiry.
+The exceptions do not cover two other copies of `promzard@4.0.0`:
+
+- The managed messaging graph's lock contains npm 12.2.1, but the reviewed audit does not include that graph.
+- The image's global npm 12.0.2 also bundles it. Trivy reports this copy on amd64 and arm64, but the image scan rejects only findings that have a fixed version.
+
 Remove the exceptions when npm ships a fixed `promzard`.

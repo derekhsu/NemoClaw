@@ -29,11 +29,11 @@ this directory.
   `Dockerfile.tools`), the security package inventory, a shared file that
   `Dockerfile` copies, a script that the workflow runs, or the workflow file.
   It also runs manually. The `paths` list in the workflow names the files and
-  directory patterns. It exports the base image to an OCI
-  layout and passes it to the final build as a build context, so the final
-  build does not pull the base image from a registry. It has a read-only token, no registry login, and no
-  secrets, so it cannot push an image. It applies the same 115-layer limit to
-  the final image.
+  directory patterns. The workflow exports the base image to an OCI layout and
+  passes it to the final build as a build context, so the final build does not
+  pull the base image from a registry. The workflow has a read-only token, no
+  registry login, and no secrets, so it cannot push an image. It applies the
+  same 115-layer limit to the final image.
 - Tools image (#74): `Dockerfile.tools` adds the document, PDF/OCR, media,
   browser, and workspace tools of the OpenClaw tools image to a published
   image pinned by `BASE_IMAGE`. It is verified by

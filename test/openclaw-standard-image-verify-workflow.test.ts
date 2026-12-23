@@ -21,7 +21,7 @@ type Step = {
 };
 type Workflow = {
   on?: Record<string, { branches?: string[]; paths?: string[] } | null>;
-  jobs?: Record<string, { steps?: Step[] }>;
+  jobs?: Record<string, { env?: Record<string, string>; steps?: Step[] }>;
 };
 
 const repoRoot = path.resolve(import.meta.dirname, "..");

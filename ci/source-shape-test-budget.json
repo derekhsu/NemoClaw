@@ -625,6 +625,11 @@
       "file": "test/platform/images/bundled-npm-http-cache-semantics-dockerfile-contract.test.ts",
       "test": "pins the three Debian security updates in the base apt install",
       "category": "security"
+    },
+    {
+      "file": "test/install/remediate-openclaw-runtime-dependencies.test.ts",
+      "test": "requests the HTTP client versions held by the offline messaging cache",
+      "category": "compatibility"
     }
   ]
 }

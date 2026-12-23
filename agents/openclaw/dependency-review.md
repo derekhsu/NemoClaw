@@ -411,7 +411,8 @@ package installation, then the existing private-package repairs are applied.
 
 The November 2 review checked the supplied CVEs against the latest upstream main checkout and published CVE records.
 Axios `1.20.0` fixes CVE-2026-101898, CVE-2026-101899, CVE-2026-101900, CVE-2026-101904, CVE-2026-101905, CVE-2026-101907, and CVE-2026-101909.
-The CLI development graph and managed messaging cache pin this version and `follow-redirects@1.16.1`, which fixes CVE-2026-111755.
+The CLI development graph pins this version and `follow-redirects@1.16.1`, which fixes CVE-2026-111755.
+The managed messaging graph now uses the later versions in [December 2026 locked graph remediation](#december-2026-locked-graph-remediation).
 
 OpenClaw copies its workspace overrides into official plugin projects.
 `patch-openclaw-dependency-overrides.mts` verifies the original and replacement workspace digests before changing Axios, follow-redirects, fast-uri, and Undici pins.
@@ -445,3 +446,25 @@ Remove the package patch when the reviewed npm release ships `4.3.0` or later.
 The image scan exception list gains no entry for these findings.
 The amd64 standard image build and scan at `19c84b94c1` reported no fixable CRITICAL or HIGH finding.
 Not verified: the arm64 image.
+
+## December 2026 locked graph remediation
+
+The OpenClaw runtime, both migration runtimes, the managed messaging graph, and the reviewed archive graph override `domutils` to `4.1.2`.
+This fixes CVE-2026-145164 (`getFeed()`) and CVE-2026-145165 (`removeSubsets()`).
+The 3.x line has no fixed release, so the override also replaces `domutils@3.2.2` under `htmlparser2@10.1.0`, which declares `^3.2.2`.
+`linkedom` output was identical before and after the change, through both its CommonJS and ES module entry points.
+OpenClaw's web content extractor also returned identical output for deeply nested, table, Chinese, mixed-language, and malformed pages.
+`DomUtils` in `htmlparser2@10.1.0` loses `hasChildren`, `isTag`, `isText`, `isCDATA`, `isComment`, `isDocument`, and `findOneChild`; no code in the three runtime graphs calls them through `DomUtils`.
+Remove each override when the graph resolves only fixed versions without it.
+
+The managed messaging graph pins `axios@1.21.0` for CVE-2026-139876 and `follow-redirects@1.16.2` for CVE-2026-116689.
+`patch-openclaw-dependency-overrides.mts` writes the same two versions into the OpenClaw 2026.10.5 workspace, because plugin installs copy those overrides and resolve them from the offline messaging cache.
+With the earlier overrides, an offline Microsoft Teams plugin install fails because the cache no longer holds `axios@1.20.0`.
+The script also accepts the workspace written by the previous recipe, so an older base image can be updated.
+The 2026.9.x workspaces keep their earlier overrides: state migration runs those runtimes with npm offline, so they cannot download the earlier versions.
+The Microsoft Teams client sent identical requests with both Axios versions, directly and through an HTTPS CONNECT proxy, except for the version in Axios's default `User-Agent`.
+The CLI development graph still pins `axios@1.20.0` and `follow-redirects@1.16.1`.
+
+`promzard@4.0.0`, bundled with npm 12.2.1, is affected by CVE-2026-127109 (GHSA-fc4x-77cm-c82f) and has no fixed release.
+The audit exception files accept this risk until 2027-01-20 for `reviewed-archive-graph`, `openclaw-runtime`, and `openclaw-migration-2026.9.7-runtime` only.
+Remove the exceptions when npm ships a fixed `promzard`.

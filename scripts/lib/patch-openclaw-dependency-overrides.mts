@@ -24,9 +24,15 @@ const reviewed: Record<string, { source: string; patched: string }> = {
   },
   "2026.10.5": {
     source: "c95a6b7be1fa13956265abbff9bc9895064bf6677123c88314ef4dc20410bda3",
-    patched: "888953ffb621f73f897e34ca0a8fc06b89de8a3bbde3df38ec596238f1445f39",
+    patched: "b903cb4c4b40f2ab0d1d88004b485aff7e0fe871932cd43c9253a7c9441b5006",
   },
 };
+
+// Base images built with an earlier recipe already contain one of these workspaces.
+const prior105Digests = new Set([
+  "c48734878ccb1de613af3307aa42f26cb8d6add6ca1e2dc95a2761ff671e20bb",
+  "888953ffb621f73f897e34ca0a8fc06b89de8a3bbde3df38ec596238f1445f39",
+]);
 
 /** OpenClaw copies these overrides into each official plugin's managed npm project. */
 export function patchOpenClawManagedPluginOverrides(packageDirectory: string): void {
@@ -45,9 +51,7 @@ export function patchOpenClawManagedPluginOverrides(packageDirectory: string): v
     (original) => {
       const digest = (text: string) => createHash("sha256").update(text).digest("hex");
       if (digest(original) === identity.patched) return original;
-      const prior105 =
-        version === "2026.10.5" &&
-        digest(original) === "c48734878ccb1de613af3307aa42f26cb8d6add6ca1e2dc95a2761ff671e20bb";
+      const prior105 = version === "2026.10.5" && prior105Digests.has(digest(original));
       if (digest(original) !== identity.source && !prior105)
         throw new Error("OpenClaw managed override source integrity mismatch");
       let patched = original;
@@ -66,6 +70,12 @@ export function patchOpenClawManagedPluginOverrides(packageDirectory: string): v
         .replace(/  fast-uri: 4\.(?:1\.4|2\.1)\n/u, "  fast-uri: 4.2.3\n")
         .replace("  follow-redirects: 1.16.0\n", "  follow-redirects: 1.16.1\n")
         .replace(/>undici": 8\.10\.2\n/u, '>undici": 8.12.2\n');
+      if (version === "2026.10.5") {
+        // The offline messaging cache holds only these versions for plugin installs.
+        patched = patched
+          .replace("  axios: 1.20.0\n", "  axios: 1.21.0\n")
+          .replace("  follow-redirects: 1.16.1\n", "  follow-redirects: 1.16.2\n");
+      }
       if (digest(patched) !== identity.patched)
         throw new Error("OpenClaw managed override replacement integrity mismatch");
       return patched;

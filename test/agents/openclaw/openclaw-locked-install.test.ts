@@ -19,7 +19,7 @@ const PACKAGE_SPEC = "openclaw@2026.10.5";
 const INTEGRITY =
   "sha512-9rCuXMweqVKZIK3KBtGcLzesz9G6+FmQ30lvwomRhmcNWDcOtlBoqdLbPditoJMuTP55jPqXpt1AA0L8tSzFHg==";
 const TARBALL = "https://registry.npmjs.org/openclaw/-/openclaw-2026.10.5.tgz";
-const LOCK_SHA256 = "bc9df915cace8e19af6c659da59c951d12c6c460c2dec5c9d4d27f7b6086f349";
+const LOCK_SHA256 = "c5d9762d575b6b2287ed603ccb1b2521c22a7dff4981ee861a73f8b681e1e5d3";
 const roots: string[] = [];
 
 function sha256(file: string): string {
@@ -170,7 +170,9 @@ afterEach(() => {
 describe("locked OpenClaw production installation (#5896)", () => {
   it("binds the reviewed root artifact to the complete committed closure", () => {
     const verified = verifyReviewedNpmLock(lockRequest(), reviewedMetadata);
-    expect(verified).toHaveLength(408);
+    expect(verified).toHaveLength(406);
+    expect(verified).toContain("domutils@4.1.2");
+    expect(verified.filter((spec) => spec.startsWith("domutils@"))).toHaveLength(1);
     expect(verified).toContain("body-parser@2.4.0");
     expect(verified).toContain("qs@6.16.1");
     expect(verified).toContain(PACKAGE_SPEC);

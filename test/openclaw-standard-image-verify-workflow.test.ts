@@ -11,7 +11,14 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import YAML from "yaml";
 
-type Step = { name?: string; uses?: string; run?: string; if?: string };
+type Step = {
+  name?: string;
+  uses?: string;
+  run?: string;
+  if?: string;
+  with?: Record<string, string>;
+  env?: Record<string, string>;
+};
 type Workflow = {
   on?: Record<string, { branches?: string[]; paths?: string[] } | null>;
   jobs?: Record<string, { steps?: Step[] }>;
@@ -32,6 +39,16 @@ const stepIndex = (name: string): number => steps.findIndex((step) => step.name 
 const swapStep = steps[stepIndex("Add 8 GiB swap")];
 const buildStep = steps[stepIndex("Build standard image")];
 const buildRun = buildStep?.run ?? "";
+const loadStep = steps[stepIndex("Load standard image into Docker")];
+const loadRun = loadStep?.run ?? "";
+const samplerStep = steps[stepIndex("Write the resource sampler")];
+const samplerRun = samplerStep?.run ?? "";
+const baseBuildStep = steps[stepIndex("Build base image")];
+const resolveStep = steps[stepIndex("Resolve base image")];
+const checkBaseStep = steps[stepIndex("Check the base image is the one just built")];
+const pruneStep = steps[stepIndex("Free build cache before the standard build")];
+const recordStep = steps[stepIndex("Record runner state after the standard build")];
+const buildxStep = steps[stepIndex("Set up Docker Buildx")];
 
 const imageDependencyFiles = [
   "agents/openclaw/openclaw-runtime/package.json",
@@ -73,43 +90,121 @@ describe("OpenClaw standard image verify workflow build step", () => {
     expect(swapStep?.if).toBeUndefined();
   });
 
-  it("builds with docker buildx build and the same inputs as before", () => {
+  it("uses the docker-container driver with the pinned action", () => {
+    expect(buildxStep?.uses).toMatch(/^docker\/setup-buildx-action@[0-9a-f]{40}$/);
+    expect(buildxStep?.with?.driver).toBe("docker-container");
+  });
+
+  it("builds the base image to an OCI layout on disk without pushing", () => {
+    const options = baseBuildStep?.with ?? {};
+    expect(options.outputs).toBe("type=oci,dest=${{ runner.temp }}/openclaw-base,tar=false");
+    expect(String(options.push)).toBe("false");
+    expect(String(options.provenance)).toBe("false");
+    expect(String(options.sbom)).toBe("false");
+    expect(options.load).toBeUndefined();
+    expect(JSON.stringify(options)).not.toContain("cache-");
+  });
+
+  it("passes the base to the standard build as the context just built, not a registry image", () => {
+    expect(stepIndex("Resolve base image")).toBeGreaterThan(stepIndex("Build base image"));
+    expect(stepIndex("Check the base image is the one just built")).toBeGreaterThan(
+      stepIndex("Resolve base image"),
+    );
+    expect(stepIndex("Check the base image is the one just built")).toBeLessThan(
+      stepIndex("Build standard image"),
+    );
+    expect(resolveStep?.run).toContain("scripts/checks/resolve-hermes-pr-source-base.sh");
+    expect(resolveStep?.env?.DIGEST).toBe("${{ steps.base_build.outputs.digest }}");
+    expect(workflow.jobs?.verify?.env?.BASE_IMAGE).toBe("nemoclaw-hermes-pr-base");
+    const check = checkBaseStep?.run ?? "";
+    expect(check).toContain('test "$BASE_IMAGE" = "$BASE_REF"');
+    expect(check).toContain("oci-layout://${RUNNER_TEMP}/openclaw-base@sha256:");
+    expect(check).toContain("exit 1");
+    expect(buildStep?.env?.BASE_CONTEXT).toBe("${{ steps.base.outputs.context }}");
+    expect(buildRun).toContain('--build-context "$BASE_CONTEXT"');
+    expect(buildRun).toContain('--build-arg "BASE_IMAGE=${BASE_IMAGE}"');
+    expect(buildRun).not.toContain("ghcr.io");
+  });
+
+  it("builds the standard image to a file with the same inputs as before", () => {
     expect(buildStep?.uses).toBeUndefined();
     expect(buildRun).toContain("set -euo pipefail");
     for (const arg of [
       "--file Dockerfile",
       '--platform "linux/${{ matrix.arch }}"',
-      '--build-arg "BASE_IMAGE=${BASE_IMAGE}"',
       "--build-arg NEMOCLAW_OPENSHELL_LINE=0.1",
+      "--provenance=false",
+      "--sbom=false",
       '--tag "$STANDARD_IMAGE"',
-      "--load",
+      '--output "type=docker,dest=${RUNNER_TEMP}/openclaw-standard.tar"',
     ]) {
       expect(buildRun, arg).toContain(arg);
     }
     expect(buildRun).toMatch(/docker buildx build[\s\S]*\n\s+\.\s*$/);
+    expect(buildRun).not.toContain("--load");
     expect(buildRun).not.toContain("--push");
+    expect(buildRun).not.toContain("cache-from");
+    expect(buildRun).not.toContain("cache-to");
+    expect(buildRun).not.toMatch(/docker (login|push)/);
   });
 
-  it("samples memory, swap, disk, and process names every 5 seconds while building", () => {
-    expect(buildRun).toContain("sampler &");
-    expect(buildRun).toContain("sleep 5");
-    expect(buildRun).toContain("free -m");
-    expect(buildRun).toContain("df -h /");
-    expect(buildRun).toContain("ps -eo comm=,rss= --sort=-rss | head -n 5");
-    expect(buildRun).toContain("docker system df");
-    expect(buildRun).toContain("tick % 12");
-    expect(buildRun).toContain('trap \'kill "$sampler_pid"');
+  it("loads the image in its own step, checks its architecture, and deletes the file", () => {
+    expect(stepIndex("Load standard image into Docker")).toBe(
+      stepIndex("Build standard image") + 1,
+    );
+    expect(loadStep?.if).toBeUndefined();
+    expect(loadRun).toContain("set -euo pipefail");
+    expect(loadRun).toContain('docker load --input "$RUNNER_TEMP/openclaw-standard.tar"');
+    expect(loadRun).toContain(
+      "docker image inspect --format '{{.Architecture}}' \"$STANDARD_IMAGE\"",
+    );
+    expect(loadRun).toContain('test "$architecture" = "${{ matrix.arch }}"');
+    expect(loadRun.indexOf("docker load")).toBeLessThan(loadRun.indexOf("rm -f"));
+    expect(loadRun.indexOf('test "$architecture"')).toBeLessThan(loadRun.indexOf("rm -f"));
+    expect(loadRun).toContain("took");
+  });
+
+  it("prunes the buildx builder cache and keeps the base layout", () => {
+    const run = pruneStep?.run ?? "";
+    expect(run).toContain("docker buildx prune --all --force");
+    expect(run).not.toContain("docker builder prune");
+    expect(run).toContain('test -f "$RUNNER_TEMP/openclaw-base/index.json"');
+    expect(run).not.toMatch(/rm [^\n]*openclaw-base/);
+  });
+
+  it("samples memory, swap, disk, and process names every 5 seconds in both steps", () => {
+    expect(samplerRun).toContain("sleep 5");
+    expect(samplerRun).toContain("free -m");
+    expect(samplerRun).toContain("df -h /");
+    expect(samplerRun).toContain("ps -eo comm=,rss= --sort=-rss | head -n 5");
+    // The sampler must not call docker: a stalled daemon would stop the output.
+    expect(samplerRun).not.toContain("docker");
     // Names only: no command lines or environments.
-    expect(buildRun).not.toMatch(/ps [^\n]*(args|cmd|command|e\b|eww)/);
-    expect(buildRun).not.toContain("/proc/");
+    expect(samplerRun).not.toMatch(/ps [^\n]*(args|cmd|command|e\b|eww)/);
+    expect(samplerRun).not.toContain("/proc/");
+    for (const run of [buildRun, loadRun]) {
+      expect(run).toContain('. "$RUNNER_TEMP/sampler.sh"');
+      expect(run).toContain("sampler &");
+      expect(run).toContain('trap \'kill "$sampler_pid"');
+      expect(run).not.toContain("docker system df");
+    }
+    expect(stepIndex("Write the resource sampler")).toBeLessThan(stepIndex("Build base image"));
   });
 
-  it("keeps a sampler failure from failing the build and a build failure from passing", () => {
+  it("keeps a sampler failure from failing a step and a step failure from passing", () => {
     // The sampler turns off errexit in its own background shell.
-    expect(buildRun).toMatch(/sampler\(\) \{\s*set \+e/);
-    // The build is the last command, so its exit code is the step's exit code.
+    expect(samplerRun).toMatch(/sampler\(\) \{\s*set \+e/);
+    // The build and the load are the last commands that decide the exit code.
     const afterBuild = buildRun.slice(buildRun.indexOf("docker buildx build"));
     expect(afterBuild).not.toMatch(/\|\||;\s*true|\|\s*tee/);
+    expect(loadRun).not.toMatch(/docker load[^\n]*(\|\||;\s*true|\|\s*tee)/);
     expect(buildStep?.if).toBeUndefined();
+  });
+
+  it("records runner state after the load, also on failure", () => {
+    expect(recordStep?.if).toBe("always()");
+    expect(stepIndex("Record runner state after the standard build")).toBeGreaterThan(
+      stepIndex("Load standard image into Docker"),
+    );
   });
 });

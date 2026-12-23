@@ -59,7 +59,8 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     env:
-      BASE_IMAGE: nemoclaw-openclaw-sandbox-base:verify
+      # The name resolve-hermes-pr-source-base.sh gives the base build context.
+      BASE_IMAGE: nemoclaw-hermes-pr-base
       STANDARD_IMAGE: nemoclaw-openclaw-standard:verify
       OUT: ${{ github.workspace }}/standard-image-evidence
     steps:
@@ -73,12 +74,14 @@ jobs:
           docker system prune -af >/dev/null
           df -h /
 
-      # The docker driver keeps both builds in the runner's image store, so the
-      # "Build standard image" step reads the image that "Build base image" loaded.
+      # The docker-container driver runs BuildKit in its own container, so the
+      # builds do not go through the runner's Docker daemon. The base image goes
+      # to an OCI layout on disk and reaches the standard build as a named build
+      # context. The standard image is written to a file and loaded afterwards.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
         with:
-          driver: docker
+          driver: docker-container
 
       - name: Check production build args
         run: |
@@ -87,31 +90,83 @@ jobs:
           scripts/check-production-build-args.sh --build-arg "BASE_IMAGE=${BASE_IMAGE}"
           mkdir -p "$OUT"
 
-      # Same Dockerfiles and build order as the standard job in
-      # openclaw-sandbox-image.yaml, without a registry push.
+      # One sampler for the build and load steps. It prints only process names.
+      # The sampler never calls docker, so a stalled daemon cannot stop it from
+      # printing. Its own failures do not stop the step that sources it.
+      - name: Write the resource sampler
+        run: |
+          set -euo pipefail
+          cat >"$RUNNER_TEMP/sampler.sh" <<'SAMPLER'
+          sampler() {
+            set +e
+            while true; do
+              {
+                echo "[sampler] $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                free -m
+                df -h /
+                echo '[sampler] top 5 processes by memory (name, RSS KiB)'
+                ps -eo comm=,rss= --sort=-rss | head -n 5
+              } 2>&1
+              sleep 5
+            done
+          }
+          SAMPLER
+
+      # Same Dockerfile.base and build order as the standard job in
+      # openclaw-sandbox-image.yaml, with no registry push and no cache service.
       - name: Build base image
+        id: base_build
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
           file: Dockerfile.base
           platforms: linux/${{ matrix.arch }}
-          tags: ${{ env.BASE_IMAGE }}
-          load: true
+          outputs: type=oci,dest=${{ runner.temp }}/openclaw-base,tar=false
+          push: false
+          provenance: false
+          sbom: false
 
-      # Free the base build's cache before the large final build. This does not
-      # remove the loaded base image, so it does not change the build result.
+      # Checks the layout against the digest BuildKit exported and writes
+      # ref=nemoclaw-hermes-pr-base and the oci-layout build context. The script
+      # name says Hermes, but it checks any single-platform OCI image layout.
+      - name: Resolve base image
+        id: base
+        env:
+          DIGEST: ${{ steps.base_build.outputs.digest }}
+          PLATFORM: linux/${{ matrix.arch }}
+        run: bash scripts/checks/resolve-hermes-pr-source-base.sh "$RUNNER_TEMP/openclaw-base" "$DIGEST" "$PLATFORM"
+
+      # BASE_IMAGE must be the name of the build context made from the layout
+      # above. Any other value would make the build pull the Dockerfile default,
+      # ghcr.io/nvidia/nemoclaw/sandbox-base:latest, from a registry.
+      - name: Check the base image is the one just built
+        env:
+          BASE_REF: ${{ steps.base.outputs.ref }}
+          BASE_CONTEXT: ${{ steps.base.outputs.context }}
+        run: |
+          set -euo pipefail
+          test "$BASE_IMAGE" = "$BASE_REF"
+          case "$BASE_CONTEXT" in
+            "${BASE_REF}=oci-layout://${RUNNER_TEMP}/openclaw-base@sha256:"*) ;;
+            *) echo "::error::The base build context is not the OCI layout built in this job."; exit 1 ;;
+          esac
+
+      # The base build's cache is not needed by the standard build. The
+      # docker-container builder keeps its own cache, which `docker builder
+      # prune` does not reach, so prune the buildx builder. The base OCI layout
+      # is a directory under RUNNER_TEMP and is not part of that cache.
       - name: Free build cache before the standard build
         run: |
           set -euo pipefail
           df -h /
-          docker builder prune -af >/dev/null
-          docker image prune -f >/dev/null
+          docker buildx prune --all --force >/dev/null
           df -h /
+          test -f "$RUNNER_TEMP/openclaw-base/index.json"
 
-      # The standard build stopped without an error message after "exporting
-      # layers" on both architectures (#141). Add 8 GiB of swap before it, in a
-      # file of its own, on the mount with the most free space. The job fails if
-      # there is not enough space or any step fails; it never skips the swap.
+      # An earlier standard build stopped without an error message and the runner
+      # lost communication (#141). Add 8 GiB of swap before it, in a file of its
+      # own, on the mount with the most free space. The job fails if there is not
+      # enough space or any step fails; it never skips the swap.
       - name: Add 8 GiB swap
         run: |
           set -euo pipefail
@@ -137,32 +192,16 @@ jobs:
           echo "swap file: $swapfile"
           echo '--- after'; swapon --show; free -m
 
-      # Same build as docker/build-push-action with the same context, file,
-      # platform, tag, build args, and --load on the docker driver. It is a run
-      # step so a sampler can print to this step's log while the build runs
-      # (a uses step cannot be sampled from a separate step). Differences from
-      # the action: the build is `docker buildx build` with --progress=plain, and
-      # the action's --iidfile and --metadata-file outputs are not written
-      # because no later step reads them. The sampler prints only process names.
+      # Same Dockerfile, platform, tag, and build args as before. The image goes
+      # to a file instead of --load. This is a run step so the sampler can print
+      # to the step log while BuildKit works. The build is the last command, so
+      # its exit code is the step's exit code.
       - name: Build standard image
+        env:
+          BASE_CONTEXT: ${{ steps.base.outputs.context }}
         run: |
           set -euo pipefail
-          sampler() {
-            set +e
-            tick=0
-            while true; do
-              {
-                echo "[sampler] $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-                free -m
-                df -h /
-                echo '[sampler] top 5 processes by memory (name, RSS KiB)'
-                ps -eo comm=,rss= --sort=-rss | head -n 5
-                if [ $((tick % 12)) -eq 0 ]; then docker system df; fi
-              } 2>&1
-              tick=$((tick + 1))
-              sleep 5
-            done
-          }
+          . "$RUNNER_TEMP/sampler.sh"
           sampler &
           sampler_pid=$!
           trap 'kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true' EXIT
@@ -172,16 +211,37 @@ jobs:
             --progress=plain \
             --file Dockerfile \
             --platform "linux/${{ matrix.arch }}" \
+            --build-context "$BASE_CONTEXT" \
             --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
             --build-arg NEMOCLAW_OPENSHELL_LINE=0.1 \
+            --provenance=false \
+            --sbom=false \
             --tag "$STANDARD_IMAGE" \
-            --load \
+            --output "type=docker,dest=${RUNNER_TEMP}/openclaw-standard.tar" \
             .
 
-      # The standard build has ended without an error message after "exporting
-      # layers" on both architectures (#141). The cause is not established. Record
-      # disk, memory, and kernel messages after the build, also on failure, so the
-      # next failure carries evidence. These commands only read state.
+      # Loading is its own step so a failure here is not mistaken for a build
+      # failure. The image file is deleted after a successful load.
+      - name: Load standard image into Docker
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/sampler.sh"
+          sampler &
+          sampler_pid=$!
+          trap 'kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true' EXIT
+          ls -l "$RUNNER_TEMP/openclaw-standard.tar"
+          start=$SECONDS
+          docker load --input "$RUNNER_TEMP/openclaw-standard.tar"
+          echo "docker load took $((SECONDS - start)) seconds"
+          architecture="$(docker image inspect --format '{{.Architecture}}' "$STANDARD_IMAGE")"
+          test "$architecture" = "${{ matrix.arch }}"
+          rm -f "$RUNNER_TEMP/openclaw-standard.tar"
+          df -h /
+
+      # The standard build has ended without an error message and the runner
+      # lost communication (#141). The cause is not established. Record disk,
+      # memory, and kernel messages after the build and load, also on failure,
+      # so the next failure carries evidence. These commands only read state.
       - name: Record runner state after the standard build
         if: always()
         run: |

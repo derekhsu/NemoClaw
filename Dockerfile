@@ -1335,120 +1335,102 @@ RUN set -eu; \
     if grep -REq --include='*.js' --include='*.mjs' --exclude='worker.mjs' 'DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS = (1e4|15e3)' "$OC_DIST"; then echo "ERROR: Patch 5 left a short handshake-timeout constant" >&2; exit 1; fi; \
     if ! grep -REq --include='*.js' --include='*.mjs' --exclude='worker.mjs' 'DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS = 6e4' "$OC_DIST"; then echo "ERROR: Patch 5 did not find patched 6e4 constant" >&2; exit 1; fi
 
+# Patch the installed OpenClaw in one RUN: each RUN adds a layer, and
+# scripts/check-image-layer-count.sh limits the layers of a published image.
+# The steps run in this order, and && stops the build at the first failure.
+# The loop and the case run in subshells. The loop needs its own exit because
+# set -e has no effect on the left side of &&.
+#
 # Native OpenClaw restart must reload; repair stdin input too.
 # hadolint ignore=DL3059
-RUN set -e; for patch in container-restart agent-message-input; do \
-    node "/usr/local/lib/nemoclaw/patch-openclaw-${patch}.mts" /usr/local/lib/node_modules/openclaw/dist; \
-    done
-
-# Keep OpenClaw 2026.9.1 scope-upgrade approvals inside the gateway's
-# canonical locked pairing writer (#4462). The upstream devices CLI otherwise
-# asks for the very scopes it is trying to approve, so the handshake fails
-# before device.pair.approve runs and its operator.admin retry fails likewise.
-# This dist patch allows only a signed, device-token-authenticated CLI to
-# approve its own complete operator-only request while it already holds
-# operator.pairing; the canonical pairing function repeats identity, role, and
-# bounded-scope validation after acquiring its state lock.
-#
-# Removal criteria: drop when upstream OpenClaw supports pairing-only
-# self-upgrade and `devices approve` exits after Approved.
-# hadolint ignore=DL3059
-RUN node /usr/local/lib/nemoclaw/patch-openclaw-device-self-approval.mts \
-    /usr/local/lib/node_modules/openclaw/dist \
+RUN ( for patch in container-restart agent-message-input; do \
+        node "/usr/local/lib/nemoclaw/patch-openclaw-${patch}.mts" /usr/local/lib/node_modules/openclaw/dist || exit 1; \
+    done ) \
+    # Keep OpenClaw 2026.9.1 scope-upgrade approvals inside the gateway's
+    # canonical locked pairing writer (#4462). The upstream devices CLI otherwise
+    # asks for the very scopes it is trying to approve, so the handshake fails
+    # before device.pair.approve runs and its operator.admin retry fails likewise.
+    # This dist patch allows only a signed, device-token-authenticated CLI to
+    # approve its own complete operator-only request while it already holds
+    # operator.pairing; the canonical pairing function repeats identity, role, and
+    # bounded-scope validation after acquiring its state lock.
+    #
+    # Removal criteria: drop when upstream OpenClaw supports pairing-only
+    # self-upgrade and `devices approve` exits after Approved.
+    && node /usr/local/lib/nemoclaw/patch-openclaw-device-self-approval.mts \
+        /usr/local/lib/node_modules/openclaw/dist \
     && node /usr/local/lib/nemoclaw/patch-openclaw-secondary-main-session-delete.mts \
-        /usr/local/lib/node_modules/openclaw/dist
-
-# Patch OpenClaw TUI unreachable-inference diagnostics for #4434.
-#
-# OpenClaw 2026.9.1 formats sandbox inference egress failures as either generic
-# `TypeError: fetch failed` or `LLM request timed out.` messages, which leave the
-# TUI without the required HTTP/cause, gateway/upstream reporting layer, and
-# recovery hint fields. This version-scoped shim enriches only those reviewed
-# formatter paths, and only inside OpenShell sandboxes where
-# OPENSHELL_SANDBOX=1 is supplied at runtime.
-#
-# Removal criteria: drop when upstream OpenClaw emits these structured fields
-# from its assistant error formatter for unreachable inference failures.
-# hadolint ignore=DL3059
-RUN node /usr/local/lib/nemoclaw/patch-openclaw-issue-4434-diagnostics.mts \
-    /usr/local/lib/node_modules/openclaw/dist
-
-# Patch OpenClaw's MCP stdio launcher so npx-backed MCP servers run with -y.
-# Without this, npx can prompt on cold package resolution and consume the MCP
-# JSON-RPC stdin pipe, causing the initialize handshake to time out.
-#
-# Removal criteria: drop when upstream OpenClaw normalizes npx MCP server args
-# and emits actionable MCP startup timeout diagnostics.
-# hadolint ignore=DL3059
-RUN node /usr/local/lib/nemoclaw/patch-openclaw-mcp-npx.mts \
-    /usr/local/lib/node_modules/openclaw/dist
-
-# Retry a transient MCP stream reset once with a fresh connection and invalidate the
-# failed catalog on the next agent run. Never retry authentication, TLS, or policy failures.
-# Remove when upstream retries startup, invalidates stale catalogs, and attributes transport failures.
-# hadolint ignore=DL3059
-RUN node /usr/local/lib/nemoclaw/patch-openclaw-mcp-reliability.mts \
-    /usr/local/lib/node_modules/openclaw/dist
-
-# Keep OpenClaw's 1,500 ms tools/list catalog timeout by default. A validated
-# OpenClaw sandbox runtime setting can override only this discovery budget from
-# 1,500 ms through 10,000 ms. Invalid direct runtime values stop OpenClaw before
-# it connects to an MCP server.
-#
-# Removal criterion: drop when upstream OpenClaw exposes an equivalent bounded
-# tools/list-only runtime setting.
-# hadolint ignore=DL3059
-RUN node /usr/local/lib/nemoclaw/patch-openclaw-mcp-tools-list-timeout.mts \
-    /usr/local/lib/node_modules/openclaw/dist
-
-# Remove internal runtime context before the /v1 Chat Completions SSE writer
-# emits it. OpenClaw 2026.10.5 filters only the final-answer projector, so a
-# provider message without a phase still reaches the append-only stream. Hold
-# partial delimiter lines and trailing whitespace until they can be classified.
-# Removal criterion: the published OpenClaw /v1 SSE handler passes the
-# internal-context replacement and split-delimiter regressions without this patch.
-# hadolint ignore=DL3059
-RUN node /usr/local/lib/nemoclaw/patch-openclaw-internal-context-sse.mts \
-    /usr/local/lib/node_modules/openclaw/dist
-
-# Record failure-only, redacted MCP transport phase diagnostics inside OpenShell.
-# Successful requests remain unchanged; shadow timing requires explicit opt-in.
-# Remove when upstream provides equivalent diagnostics without exposing credentials.
-# hadolint ignore=DL3059
-RUN node /usr/local/lib/nemoclaw/patch-openclaw-managed-transport-diagnostics.mts \
-    /usr/local/lib/node_modules/openclaw/dist
-
-# Patch legacy catalogs, and keep OpenClaw 2026.9.1's native catalog compact
-# only for managed llama.cpp. Other providers retain upstream behavior.
-# hadolint ignore=DL3059
-RUN node /usr/local/lib/nemoclaw/patch-openclaw-tool-catalog.mts \
-    /usr/local/lib/node_modules/openclaw/dist \
+        /usr/local/lib/node_modules/openclaw/dist \
+    # Patch OpenClaw TUI unreachable-inference diagnostics for #4434.
+    #
+    # OpenClaw 2026.9.1 formats sandbox inference egress failures as either generic
+    # `TypeError: fetch failed` or `LLM request timed out.` messages, which leave the
+    # TUI without the required HTTP/cause, gateway/upstream reporting layer, and
+    # recovery hint fields. This version-scoped shim enriches only those reviewed
+    # formatter paths, and only inside OpenShell sandboxes where
+    # OPENSHELL_SANDBOX=1 is supplied at runtime.
+    #
+    # Removal criteria: drop when upstream OpenClaw emits these structured fields
+    # from its assistant error formatter for unreachable inference failures.
+    && node /usr/local/lib/nemoclaw/patch-openclaw-issue-4434-diagnostics.mts \
+        /usr/local/lib/node_modules/openclaw/dist \
+    # Patch OpenClaw's MCP stdio launcher so npx-backed MCP servers run with -y.
+    # Without this, npx can prompt on cold package resolution and consume the MCP
+    # JSON-RPC stdin pipe, causing the initialize handshake to time out.
+    #
+    # Removal criteria: drop when upstream OpenClaw normalizes npx MCP server args
+    # and emits actionable MCP startup timeout diagnostics.
+    && node /usr/local/lib/nemoclaw/patch-openclaw-mcp-npx.mts \
+        /usr/local/lib/node_modules/openclaw/dist \
+    # Retry a transient MCP stream reset once with a fresh connection and invalidate the
+    # failed catalog on the next agent run. Never retry authentication, TLS, or policy failures.
+    # Remove when upstream retries startup, invalidates stale catalogs, and attributes transport failures.
+    && node /usr/local/lib/nemoclaw/patch-openclaw-mcp-reliability.mts \
+        /usr/local/lib/node_modules/openclaw/dist \
+    # Keep OpenClaw's 1,500 ms tools/list catalog timeout by default. A validated
+    # OpenClaw sandbox runtime setting can override only this discovery budget from
+    # 1,500 ms through 10,000 ms. Invalid direct runtime values stop OpenClaw before
+    # it connects to an MCP server.
+    #
+    # Removal criterion: drop when upstream OpenClaw exposes an equivalent bounded
+    # tools/list-only runtime setting.
+    && node /usr/local/lib/nemoclaw/patch-openclaw-mcp-tools-list-timeout.mts \
+        /usr/local/lib/node_modules/openclaw/dist \
+    # Remove internal runtime context before the /v1 Chat Completions SSE writer
+    # emits it. OpenClaw 2026.10.5 filters only the final-answer projector, so a
+    # provider message without a phase still reaches the append-only stream. Hold
+    # partial delimiter lines and trailing whitespace until they can be classified.
+    # Removal criterion: the published OpenClaw /v1 SSE handler passes the
+    # internal-context replacement and split-delimiter regressions without this patch.
+    && node /usr/local/lib/nemoclaw/patch-openclaw-internal-context-sse.mts \
+        /usr/local/lib/node_modules/openclaw/dist \
+    # Record failure-only, redacted MCP transport phase diagnostics inside OpenShell.
+    # Successful requests remain unchanged; shadow timing requires explicit opt-in.
+    # Remove when upstream provides equivalent diagnostics without exposing credentials.
+    && node /usr/local/lib/nemoclaw/patch-openclaw-managed-transport-diagnostics.mts \
+        /usr/local/lib/node_modules/openclaw/dist \
+    # Patch legacy catalogs, and keep OpenClaw 2026.9.1's native catalog compact
+    # only for managed llama.cpp. Other providers retain upstream behavior.
+    && node /usr/local/lib/nemoclaw/patch-openclaw-tool-catalog.mts \
+        /usr/local/lib/node_modules/openclaw/dist \
     && node /usr/local/lib/nemoclaw/npm12.mts \
-    /usr/local/lib/node_modules/openclaw/dist "$OPENCLAW_VERSION"
-
-# CLI and gateway share one sandbox identity; preserve owner-only SQLite,
-# credential, identity and model files. Keep the retired split-user marker unset.
-# Skip redundant chmod and the obsolete cache migration through a root-owned parent.
-# Remove when upstream needs no managed permission or legacy-cache compatibility.
-# hadolint ignore=DL3059
-RUN node /usr/local/lib/nemoclaw/patch-openclaw-shared-state-permissions.mts \
-    /usr/local/lib/node_modules/openclaw/dist
-
-# Read completed native webhook decisions before loading migration contracts again.
-# hadolint ignore=DL3059
-RUN node /usr/local/lib/nemoclaw/patch-openclaw-webhook-completion.mts \
-    /usr/local/lib/node_modules/openclaw/dist
-
-# Remove once upstream validates backup links.
-# hadolint ignore=DL3059
-RUN python3 -I /usr/local/lib/nemoclaw/openclaw-backup/patch.py /usr/local/lib/node_modules/openclaw/dist
-
-# Keep future official plugin installs on the reviewed security versions.
-# hadolint ignore=DL3059
-RUN case "$OPENCLAW_VERSION" in \
-      2026.9.2|2026.10.5) node /scripts/lib/patch-openclaw-dependency-overrides.mts \
-        /usr/local/lib/nemoclaw/openclaw-runtime/node_modules/openclaw ;; \
-    esac
+        /usr/local/lib/node_modules/openclaw/dist "$OPENCLAW_VERSION" \
+    # CLI and gateway share one sandbox identity; preserve owner-only SQLite,
+    # credential, identity and model files. Keep the retired split-user marker unset.
+    # Skip redundant chmod and the obsolete cache migration through a root-owned parent.
+    # Remove when upstream needs no managed permission or legacy-cache compatibility.
+    && node /usr/local/lib/nemoclaw/patch-openclaw-shared-state-permissions.mts \
+        /usr/local/lib/node_modules/openclaw/dist \
+    # Read completed native webhook decisions before loading migration contracts again.
+    && node /usr/local/lib/nemoclaw/patch-openclaw-webhook-completion.mts \
+        /usr/local/lib/node_modules/openclaw/dist \
+    # Remove once upstream validates backup links.
+    && python3 -I /usr/local/lib/nemoclaw/openclaw-backup/patch.py /usr/local/lib/node_modules/openclaw/dist \
+    # Keep future official plugin installs on the reviewed security versions.
+    && ( case "$OPENCLAW_VERSION" in \
+          2026.9.2|2026.10.5) node /scripts/lib/patch-openclaw-dependency-overrides.mts \
+            /usr/local/lib/nemoclaw/openclaw-runtime/node_modules/openclaw ;; \
+        esac )
 
 # Blueprint files stay immutable; apply root ownership after copying because
 # /sandbox/.nemoclaw permits plugin writes (#804).

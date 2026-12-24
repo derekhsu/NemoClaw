@@ -178,11 +178,16 @@ describe.each(["Dockerfile.base", "Dockerfile"])(
         const instruction = dockerfileInstructions(source).find(
           (entry) => entry.start <= calls[0] && entry.end > calls[0],
         )!;
-        // Execute the owning RUN with only its node boundary replaced. This checks
-        // the version guard and actual argument handoff without installing packages.
+        // Execute the owning RUN with its node and python3 boundaries replaced, and
+        // print only the override call. This checks the version guard and actual
+        // argument handoff without installing packages. Docker drops comment lines.
+        const command = instruction.body.replace(/^[ \t]*#.*\n/gmu, "");
         const result = spawnSync(
           "/bin/sh",
-          ["-c", `node() { printf '%s\\n' "$@"; }; ${instruction.body}`],
+          [
+            "-c",
+            `node() { [ "$1" != "${helper}" ] || printf '%s\\n' "$@"; }; python3() { :; }; ${command}`,
+          ],
           { encoding: "utf8", env: { PATH: "/usr/bin:/bin", OPENCLAW_VERSION: version } },
         );
         expect(result.status, result.stderr).toBe(0);

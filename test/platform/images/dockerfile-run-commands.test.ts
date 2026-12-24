@@ -4,6 +4,7 @@
 import { describe, expect, it } from "vitest";
 import {
   dockerfileRunCommandPositions,
+  requireReviewedDockerfileRunCommands,
   requireSingleReviewedDockerfileRunCommand,
 } from "../../helpers/dockerfile-run-commands";
 
@@ -160,6 +161,51 @@ describe("Dockerfile RUN command discovery", () => {
     expect(() =>
       requireSingleReviewedDockerfileRunCommand(source, command, requiredArguments),
     ).toThrow("found 2");
+  });
+
+  // Dockerfile.base repairs npm in one RUN to save image layers.
+  const npmRoot = "--npm-root /usr/local/lib/node_modules/npm";
+  const baseNpmSteps = [
+    `node /scripts/patch-bundled-npm-tar.mts ${npmRoot}`,
+    `node /scripts/upgrade-bundled-npm.mts ${npmRoot}`,
+    `node /scripts/patch-bundled-npm-tar.mts ${npmRoot} --managed`,
+    `node /scripts/patch-bundled-npm-brace-expansion.mts ${npmRoot}`,
+    `node /scripts/lib/patch-bundled-npm-ip-address.mts ${npmRoot}`,
+    `node /scripts/lib/patch-bundled-npm-http-cache-semantics.mts ${npmRoot}`,
+    `node /scripts/lib/patch-bundled-npm-undici.mts ${npmRoot}`,
+    "node /scripts/lib/patch-npm-archive-ingress.mts /usr/local/lib/node_modules/npm",
+  ];
+  const upgradeCommand = "node /scripts/upgrade-bundled-npm.mts";
+  const npmRootArguments = npmRoot.split(" ");
+
+  it("accepts the complete base npm recipe with comment lines and finds both tar repairs", () => {
+    const source = `RUN ${baseNpmSteps.join(" \\\n    # npm's private packages.\n    && ")}\n`;
+    const tar = "node /scripts/patch-bundled-npm-tar.mts";
+    const matches = requireReviewedDockerfileRunCommands(source, tar, npmRootArguments, 2);
+    expect(matches.map(({ commandStart }) => commandStart)).toEqual([
+      source.indexOf(tar),
+      source.lastIndexOf(tar),
+    ]);
+    expect(
+      requireSingleReviewedDockerfileRunCommand(source, upgradeCommand, npmRootArguments)
+        .commandStart,
+    ).toBe(source.indexOf(upgradeCommand));
+  });
+
+  it.each([
+    ["a missing step", baseNpmSteps.slice(0, -1).join(" && ")],
+    ["a changed order", [baseNpmSteps[1], baseNpmSteps[0], ...baseNpmSteps.slice(2)].join(" && ")],
+    ["a separator that hides failures", baseNpmSteps.join("; ")],
+    ["a step without its required flag", baseNpmSteps.join(" && ").replace(" --managed", "")],
+    ["an ignored failure", `${baseNpmSteps.join(" && ")} || true`],
+  ])("rejects a base npm recipe with %s", (_label, recipe) => {
+    expect(() =>
+      requireSingleReviewedDockerfileRunCommand(
+        `RUN ${recipe}\n`,
+        upgradeCommand,
+        npmRootArguments,
+      ),
+    ).toThrow("unreviewed RUN instruction");
   });
 
   it.each(finalNpmRepairCommands)(

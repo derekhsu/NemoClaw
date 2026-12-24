@@ -461,10 +461,20 @@ describe("node-tar image remediation contract", () => {
         entry.patchCount,
       );
       // Bases first repair bootstrap npm 11, then require tar 8 on the reviewed npm 12 tree.
-      requireSingleReviewedDockerfileRunCommand(
-        patchRuns.at(-1)!.instruction.text,
-        patchCommand,
-        file === "agents/hermes/Dockerfile" ? hermesFinalPatchArguments : managedTarArguments,
+      // Both can be in one reviewed RUN, so read the arguments of the last call itself.
+      const lastPatchCall = source
+        .slice(patchRuns.at(-1)!.commandStart)
+        .replace(/\\\n\s*/gu, " ")
+        .split(/\n| && | #/u, 1)[0]!
+        .replace(/\s+/gu, " ")
+        .trim();
+      expect(lastPatchCall, file).toBe(
+        [
+          patchCommand,
+          ...(file === "agents/hermes/Dockerfile"
+            ? hermesFinalPatchArguments
+            : managedTarArguments),
+        ].join(" "),
       );
       const firstPatchRun = patchRuns[0]!.commandStart;
       const lastPatchRun = patchRuns.at(-1)!.commandStart;

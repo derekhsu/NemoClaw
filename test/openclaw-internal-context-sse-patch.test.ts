@@ -264,10 +264,10 @@ describe("OpenClaw SSE patch image wiring", () => {
   it("copies, marks executable, and runs the patch once before the final image checks (#9)", () => {
     expect(dockerfile).toContain(`COPY scripts/lib/${script} ${installed}\n`);
     expect(dockerfile.split(`        ${installed} \\\n`)).toHaveLength(2);
-    const run = `RUN node ${installed} \\\n    /usr/local/lib/node_modules/openclaw/dist\n`;
+    const run = `    && node ${installed} \\\n        /usr/local/lib/node_modules/openclaw/dist \\\n`;
     expect(dockerfile.split(run)).toHaveLength(2);
     const timeout = dockerfile.indexOf(
-      "RUN node /usr/local/lib/nemoclaw/patch-openclaw-mcp-tools-list-timeout.mts",
+      "    && node /usr/local/lib/nemoclaw/patch-openclaw-mcp-tools-list-timeout.mts",
     );
     const patch = dockerfile.indexOf(run);
     const finalChecks = dockerfile.indexOf("RUN managed_runtime_assertion_failed()");

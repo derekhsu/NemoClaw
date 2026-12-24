@@ -5,11 +5,16 @@
 // pull requests (#19). A pull request that changes only a dependency lockfile
 // copied into the image must still start that scan (#36).
 
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 import YAML from "yaml";
+
+import { dockerfileInstructions } from "./helpers/dockerfile-run-commands";
+import { execTimeout } from "./helpers/timeouts";
 
 type Step = {
   name?: string;
@@ -220,6 +225,86 @@ describe("OpenClaw standard image verify workflow build step", () => {
   });
 });
 
+// The release refuses an image above MAX_LAYERS, and the tools image adds its
+// layers on top of the standard image (#70).
+describe("OpenClaw standard image verify workflow layer count", () => {
+  const layerName = "Check standard image layer count";
+  const layerStep = steps[stepIndex(layerName)];
+  const limitScript = "scripts/check-image-layer-count.sh";
+  const maxLayers = Number(
+    /^MAX_LAYERS=(\d+)$/m.exec(fs.readFileSync(path.join(repoRoot, limitScript), "utf8"))?.[1],
+  );
+  const toolsLayers = Number(layerStep?.env?.TOOLS_LAYERS);
+
+  function runLayerCheck(count: string, script = `MAX_LAYERS=${maxLayers}\n`) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-standard-layers-"));
+    try {
+      fs.mkdirSync(path.join(dir, "bin"));
+      fs.mkdirSync(path.join(dir, "scripts"));
+      fs.writeFileSync(path.join(dir, limitScript), script);
+      fs.writeFileSync(
+        path.join(dir, "bin/docker"),
+        `#!/bin/sh
+[ "$*" = "image inspect --format {{len .RootFS.Layers}} standard:test" ] || exit 2
+echo "${count}"
+`,
+        { mode: 0o755 },
+      );
+      return spawnSync("bash", ["-c", layerStep?.run ?? "exit 99"], {
+        cwd: dir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: execTimeout(),
+        env: {
+          PATH: `${path.join(dir, "bin")}:${process.env.PATH}`,
+          STANDARD_IMAGE: "standard:test",
+          TOOLS_LAYERS: layerStep?.env?.TOOLS_LAYERS,
+          ARCH: "arm64",
+        },
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("reserves the layers that the last stage of Dockerfile.tools adds", () => {
+    const instructions = dockerfileInstructions(
+      fs.readFileSync(path.join(repoRoot, "Dockerfile.tools"), "utf8"),
+    );
+    const lastStage = instructions.map(({ keyword }) => keyword).lastIndexOf("FROM");
+    const layers = instructions
+      .slice(lastStage + 1)
+      .filter(({ keyword }) => ["RUN", "COPY", "ADD", "WORKDIR"].includes(keyword));
+    expect(toolsLayers).toBeGreaterThan(0);
+    expect(toolsLayers).toBe(layers.length);
+  });
+
+  it("accepts an image at the limit and rejects one layer more", () => {
+    const limit = maxLayers - toolsLayers;
+    const atLimit = runLayerCheck(String(limit));
+    expect(atLimit.status, atLimit.stdout + atLimit.stderr).toBe(0);
+    const overLimit = runLayerCheck(String(limit + 1));
+    expect(overLimit.status).toBe(1);
+    expect(overLimit.stdout).toContain(`has ${limit + 1} layers; the limit is ${limit}`);
+  });
+
+  it("fails when it cannot read the limit or the layer count", () => {
+    const noLimit = runLayerCheck("1", "#!/bin/sh\n");
+    expect(noLimit.status).toBe(1);
+    expect(noLimit.stdout).toContain("Cannot read MAX_LAYERS");
+    const noCount = runLayerCheck("");
+    expect(noCount.status).toBe(1);
+    expect(noCount.stdout).toContain("Cannot read the image layer count");
+  });
+
+  it("runs right after the load and starts when the limit script changes", () => {
+    expect(stepIndex(layerName)).toBe(stepIndex("Load standard image into Docker") + 1);
+    expect(layerStep?.if).toBeUndefined();
+    expect(layerStep).not.toHaveProperty("continue-on-error");
+    expect(pullRequestPaths).toContain(limitScript);
+  });
+});
+
 // Acceptance testing before a release needs the exact arm64 image that passed
 // the checks. Only a manual run may export it, and only as an artifact.
 describe("OpenClaw standard image verify workflow acceptance export", () => {
@@ -255,6 +340,7 @@ describe("OpenClaw standard image verify workflow acceptance export", () => {
   it("uploads after every check and only the file that was loaded and checked", () => {
     for (const check of [
       "Load standard image into Docker",
+      "Check standard image layer count",
       "Check the OpenShell 0.1.x openclaw.json",
       "Validate the final openclaw.json with the image's OpenClaw",
       "Scan with Trivy",

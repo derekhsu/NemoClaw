@@ -29,6 +29,7 @@ on:
       - scripts/upgrade-bundled-npm.mts
       - scripts/security/**
       - scripts/check-brew-nested-landlock.sh
+      - scripts/check-image-layer-count.sh
       - scripts/lib/landlock-no-root-readdir.pl
       - scripts/generate-openclaw-config.mts
       - scripts/lib/patch-openclaw-internal-context-sse.mts
@@ -261,6 +262,29 @@ jobs:
             rm -f "$RUNNER_TEMP/openclaw-standard.tar"
           fi
           df -h /
+
+      # The release refuses an image above MAX_LAYERS in
+      # scripts/check-image-layer-count.sh, because Docker's overlay2 storage
+      # driver refuses more than 125 layers (#70). The tools image adds
+      # TOOLS_LAYERS layers to this one, so keep room for them. The workflow
+      # contract test compares TOOLS_LAYERS with Dockerfile.tools.
+      - name: Check standard image layer count
+        env:
+          TOOLS_LAYERS: "9"
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          max="$(sed -n 's/^MAX_LAYERS=//p' scripts/check-image-layer-count.sh)"
+          [[ "$max" =~ ^[0-9]+$ ]] || { echo "::error::Cannot read MAX_LAYERS."; exit 1; }
+          [[ "$TOOLS_LAYERS" =~ ^[0-9]+$ ]] || { echo "::error::Cannot read TOOLS_LAYERS."; exit 1; }
+          count="$(docker image inspect --format '{{len .RootFS.Layers}}' "$STANDARD_IMAGE")"
+          [[ "$count" =~ ^[0-9]+$ ]] || { echo "::error::Cannot read the image layer count."; exit 1; }
+          limit=$((max - TOOLS_LAYERS))
+          echo "linux/${ARCH}: $count layers (limit $limit: $max minus $TOOLS_LAYERS for the tools image)"
+          if [ "$count" -gt "$limit" ]; then
+            echo "::error::The standard image has $count layers; the limit is $limit."
+            exit 1
+          fi
 
       # The standard build has ended without an error message and the runner
       # lost communication (#141). The cause is not established. Record disk,

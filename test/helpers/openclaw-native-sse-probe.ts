@@ -52,39 +52,25 @@ export async function probe(
   options: { afterEvent?: (wire: string) => void; toolChoiceConstraint?: string } = {},
 ): Promise<NativeFrames> {
   const names = fs.readdirSync(dist);
-  const httpFile = names.find((name) => /^openai-http-.*\.(?:js|mjs)$/.test(name));
+  const httpFile = names.find((name) => /^openai-http-.*\.mjs$/.test(name));
   if (!httpFile) throw new Error("Native OpenClaw HTTP bundle is missing");
   const read = (name: string) => fs.readFileSync(path.join(dist, name), "utf8");
   const http = read(httpFile);
   const helpers = names
-    .filter((name) => /^(?:server-chat-state|openai-tool-choice)-/.test(name))
+    .filter((name) => /^server-chat-state-/.test(name))
     .map(read)
     .join("\n");
   const needed = [
-    "resolveAssistantStreamDeltaText",
-    "resolveAssistantStreamSnapshotText",
-    "isReplaceableAssistantStreamEvent",
+    "resolveAssistantResultText",
+    "createAssistantTextStream",
     "resolveAssistantTextInput",
     "mergeAssistantText",
-    "mergePendingAssistantText",
-    "resolveAssistantTextStreamDelta",
-    "resolveAssistantTextCompletion",
-    "createAssistantTextStream",
-    "resolveAssistantResultText",
   ];
   const writers = [
     "writeSse",
     "writeChatCompletionChunk",
     "writeChatCompletionChoice",
-    "writeAssistantRoleChunk",
-    "writeAssistantContentChunk",
-    "writeAssistantFinishChunk",
-    "writeUsageChunk",
-    "splitArgumentsForStreaming",
     "writeAssistantToolCallsIncrementalChunks",
-    "resolveStopReasonAndPendingToolCalls",
-    "resolveAgentResponseText",
-    "resolveAgentResponseCommentary",
   ];
   let listener: (event: object) => void = () => {
     throw new Error("Agent listener not installed");
@@ -164,16 +150,22 @@ export async function probe(
   let context = "";
   let escape = "";
   if (http.includes("function createNemoClawInternalContextStream(")) {
-    const contextFile = names.find((name) =>
-      /^internal-runtime-context-.*\.(?:js|mjs)$/.test(name),
-    );
-    const regexp = names.find((name) => /^regexp-.*\.(?:js|mjs)$/.test(name));
-    if (!contextFile || !regexp)
-      throw new Error("Native context stripper dependencies are missing");
-    context = read(contextFile)
-      .replace(/^import .*\n/gm, "")
-      .replace(/^export .*\n/gm, "");
-    escape = declaration(read(regexp), "escapeRegExp");
+    // The reviewed stripper imports typebox through messages-*.mjs, so run its
+    // own bytes in the vm. Provide the constants and regexp helper it imports.
+    const contextFile = names.find((name) => /^internal-runtime-context-.*\.mjs$/.test(name));
+    if (!contextFile) throw new Error("Native context stripper is missing");
+    const imported = (prefix: string) =>
+      new RegExp(`from "\\./(${prefix}-[^"]+\\.mjs)"`).exec(read(contextFile))?.[1];
+    const typesFile = imported("types");
+    const regexp = imported("regexp");
+    if (!typesFile || !regexp) throw new Error("Native context stripper dependencies are missing");
+    const body = (name: string) =>
+      read(name)
+        .replace(/^import .*\n/gm, "")
+        .replace(/^export .*\n/gm, "");
+    escape = `${declaration(read(regexp), "escapeRegExp")}\n${body(typesFile)}`;
+    context = body(contextFile);
+    (globals as Record<string, unknown>).isRuntimeContextCarrier = () => false;
   }
   const code = [
     escape,

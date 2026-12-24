@@ -136,7 +136,7 @@ export function printDockerBridgeContainerStartFailure(
  * Docker/DNS state, and the original attempt that wrote the cache may
  * have aborted later at sandbox build with exactly the #3508/#3630
  * failure modes. Resuming without re-checking would walk into the same
- * wall (mirroring the [[assertCdiNvidiaGpuSpecPresent]] resume backstop
+ * wall (mirroring the host-readiness resume backstop
  * pattern at #3152).
  */
 export function assertDockerBridgeAndContainerDnsHealthy(
@@ -298,7 +298,7 @@ function hostDnsPreflightSkipped(env: NodeJS.ProcessEnv = process.env): boolean 
 // `onboard/providers.ts::getNonInteractiveProvider`. Local/custom and
 // other hosted providers (ollama, vllm, openai, anthropic, nim-local, …)
 // do not need this host, so the NVIDIA host DNS probe must not gate them.
-const NVIDIA_ENDPOINT_PROVIDER_KEYS = new Set(["build", "cloud", "routed"]);
+const NVIDIA_ENDPOINT_PROVIDER_KEYS = new Set(["build", "cloud"]);
 
 /**
  * Whether onboarding's effective inference provider is NVIDIA Endpoints,

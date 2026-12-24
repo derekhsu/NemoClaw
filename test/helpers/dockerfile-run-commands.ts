@@ -81,6 +81,14 @@ function collapseDockerfileContinuations(source: string): {
   const originalIndexes: number[] = [];
 
   for (let index = 0; index < source.length; index += 1) {
+    // Docker drops comment lines inside a continued instruction.
+    if (
+      source[index - 1] === "\n" &&
+      /^[ \t]*#/u.test(source.slice(index, lineEnd(source, index)))
+    ) {
+      index = lineEnd(source, index) - 1;
+      continue;
+    }
     if (source[index] === "\\" && source[index + 1] === "\n") {
       index += 1;
       continue;
@@ -229,6 +237,7 @@ export function dockerfileRunCommandPositions(source: string, command: string): 
 
 function normalizedInstructionBody(source: string): string {
   return source
+    .replace(/(?<=\n)[ \t]*#[^\n]*\n/gu, "")
     .replace(/\\\r?\n/gu, " ")
     .replace(/[ \t\r\n]+/gu, " ")
     .replace(/^[ \t\r\n]+|[ \t\r\n]+$/gu, "");
@@ -278,6 +287,41 @@ export function requireReviewedDockerfileRunCommands(
     `${CORPORATE_CA_CURL_GUARD} ${invocation}`,
     `${CORPORATE_CA_NODE_CURL_GUARD} ${invocation}`,
   ]);
+  const tarInvocation =
+    "node /scripts/patch-bundled-npm-tar.mts --npm-root /usr/local/lib/node_modules/npm";
+  if (
+    command === "node /scripts/patch-bundled-npm-tar.mts" &&
+    (invocation === tarInvocation || invocation === tarInvocation + " --managed")
+  ) {
+    if (!requiredArguments.includes("--managed")) reviewedBodies.add(tarInvocation);
+    reviewedBodies.add(tarInvocation + " --managed");
+  }
+  const finalNpmRepairs = [
+    ...[
+      "node /scripts/patch-bundled-npm-tar.mts",
+      "node /scripts/patch-bundled-npm-brace-expansion.mts",
+      "node /scripts/lib/patch-bundled-npm-ip-address.mts",
+      "node /scripts/lib/patch-bundled-npm-http-cache-semantics.mts",
+      "node /scripts/lib/patch-bundled-npm-undici.mts",
+    ].map(
+      (repair) =>
+        `${repair} --npm-root /usr/local/lib/node_modules/npm${repair.endsWith("patch-bundled-npm-tar.mts") ? " --managed" : ""}`,
+    ),
+    "node /scripts/lib/patch-npm-archive-ingress.mts /usr/local/lib/node_modules/npm",
+  ];
+  // Accept only the complete, ordered, fail-fast final-image recipe.
+  if (finalNpmRepairs.includes(invocation) || invocation === tarInvocation) {
+    reviewedBodies.add(`${CORPORATE_CA_NODE_CURL_GUARD} ${finalNpmRepairs.join(" && ")}`);
+  }
+  // Accept only the complete, ordered, fail-fast base-image recipe. It patches tar
+  // before and after the npm upgrade, so that command occurs twice.
+  const baseNpmRepairs = [
+    tarInvocation,
+    "node /scripts/upgrade-bundled-npm.mts --npm-root /usr/local/lib/node_modules/npm",
+    ...finalNpmRepairs,
+  ];
+  const baseNpmRecipe = baseNpmRepairs.join(" && ");
+  if (baseNpmRepairs.includes(invocation)) reviewedBodies.add(baseNpmRecipe);
   const matches: ReviewedDockerfileRunCommand[] = [];
   let unreviewedInstructions = 0;
 
@@ -294,17 +338,21 @@ export function requireReviewedDockerfileRunCommands(
     }
     const commandIndexes = unquotedTextIndexes(collapsed.text, command);
     if (commandIndexes.length === 0) continue;
-    if (
-      commandIndexes.length !== 1 ||
-      !reviewedBodies.has(normalizedInstructionBody(instruction.body))
-    ) {
+    const body = normalizedInstructionBody(instruction.body);
+    const reviewedOccurrences =
+      body === baseNpmRecipe
+        ? baseNpmRepairs.filter((repair) => repair.startsWith(`${command} `)).length
+        : 1;
+    if (commandIndexes.length !== reviewedOccurrences || !reviewedBodies.has(body)) {
       unreviewedInstructions += 1;
       continue;
     }
-    matches.push({
-      commandStart: instruction.bodyStart + collapsed.originalIndexes[commandIndexes[0]],
-      instruction,
-    });
+    for (const commandIndex of commandIndexes) {
+      matches.push({
+        commandStart: instruction.bodyStart + collapsed.originalIndexes[commandIndex]!,
+        instruction,
+      });
+    }
   }
 
   if (unreviewedInstructions > 0) {

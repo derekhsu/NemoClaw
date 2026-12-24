@@ -7,71 +7,53 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const TARGET = "openai-http-BuR2TEnw.js";
-const CONTEXT = "internal-runtime-context-UgZVJlox.js";
+const TARGET = "openai-http-DOcjcMkY.mjs";
+const CONTEXT = "internal-runtime-context-D5iQhnLo.mjs";
+// createAssistantTextStream lives here; the patch relies on its update/complete contract.
+const STATE = "server-chat-state-CXDho8sm.mjs";
 const REVIEWED = {
-  [TARGET]: "660dd40f04350a6f0c9bdfcb9ffc522ed922ba2c6a2ce1f5b80f6621fff4ad5f",
-  [CONTEXT]: "f54b3e91834820d17439579cd51c2c6a6cac374acbf439f2ffa00170fb2f21b1",
-  "regexp-BZyMFTlj.js": "35bc25bc6ec71a81fbd9548a563731c410228d746be3daff57b833ab833632c4",
+  [TARGET]: "11c1ca1c31b478b8b744149109784c85f63b8046ed4a4a0ccec1de64149f8f8b",
+  [CONTEXT]: "cb45f3c13615feb12fe58667caeb15ed566dd43e203ed6833949b85e2e85dd31",
+  [STATE]: "f9ee61a6042ccad16af3f0faa23091faaca5c7e73b5e90bd130cb1c4fd773d43",
+  "regexp-BZyMFTlj.mjs": "35bc25bc6ec71a81fbd9548a563731c410228d746be3daff57b833ab833632c4",
 };
-const IMPORT = `import { m as stripInternalRuntimeContext } from "./${CONTEXT}";\n`;
+const IMPORT = `import { g as stripInternalRuntimeContext } from "./${CONTEXT}";\n`;
 const MARKER = "/* nemoclaw: sanitize internal context before append-only SSE */";
 
-// Keep the canonical 2026.9.2 stripper. Only incomplete delimiter lines need
-// withholding before it runs; finalization releases ordinary divergent text.
+// Keep the canonical 2026.10.5 stripper. Its streaming mode withholds an
+// incomplete delimiter line. Item text is item-local, as in the native stream.
+// The 2026.10.5 final-answer projector already filters; this covers events
+// without a message phase, which reach the SSE writer unfiltered.
 export const STREAM_HELPER = `${MARKER}
 function createNemoClawInternalContextStream() {
-\tlet raw = "";
-\tlet itemRaw = "";
 \tlet itemId;
-\tlet committedVisible = "";
-\tlet visible = "";
+\tlet raw = "";
+\tlet shown = "";
 \tconst clean = (text, final) => {
-\t\tif (!final) {
-\t\t\tconst lineStart = text.lastIndexOf("\\n") + 1;
-\t\t\tconst tail = text.slice(lineStart).trim();
-\t\t\tif (tail && ["<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>", "<<<END_OPENCLAW_INTERNAL_CONTEXT>>>"].some((marker) => tail.length < marker.length && marker.startsWith(tail))) text = text.slice(0, lineStart).trimEnd();
-\t\t}
-\t\tconst cleaned = stripInternalRuntimeContext(final ? text : text.trimEnd());
+\t\tconst cleaned = stripInternalRuntimeContext(final ? text : text.replace(/\\r+$/, ""), { streaming: !final });
 \t\treturn final ? cleaned : cleaned.trimEnd();
-\t};
-\tconst finishItem = () => {
-\t\tcommittedVisible += clean(itemRaw, true);
-\t\titemRaw = "";
 \t};
 \treturn {
 \t\tproject(data) {
 \t\t\tif (typeof data?.text !== "string" && typeof data?.delta !== "string") return data;
-\t\t\tif (data.replaceable === true) return { ...data, text: clean(typeof data.text === "string" ? data.text : data.delta, false), delta: "" };
-\t\t\tconst previousVisible = visible;
-\t\t\tif (data.itemId !== undefined && itemId !== undefined && data.itemId !== itemId) finishItem();
-\t\t\tif (data.itemId !== undefined) itemId = data.itemId;
-\t\t\tif (typeof data.text === "string" && (data.replace === true || data.text.startsWith(raw))) {
-\t\t\t\tif (data.text.startsWith(raw)) {
-\t\t\t\t\titemRaw += data.text.slice(raw.length);
-\t\t\t\t} else {
-\t\t\t\t\tcommittedVisible = "";
-\t\t\t\t\titemRaw = data.text;
-\t\t\t\t}
-\t\t\t\traw = data.text;
-\t\t\t} else if (typeof data.text === "string") {
-\t\t\t\tif (itemRaw !== "" && !data.text.startsWith(itemRaw)) finishItem();
-\t\t\t\titemRaw = data.text;
-\t\t\t\traw += typeof data.delta === "string" ? data.delta : data.text;
-\t\t\t} else {
-\t\t\t\titemRaw += data.delta;
-\t\t\t\traw += data.delta;
+\t\t\tif (data.itemId !== itemId) {
+\t\t\t\titemId = data.itemId;
+\t\t\t\traw = "";
+\t\t\t\tshown = "";
 \t\t\t}
-\t\t\tvisible = committedVisible + clean(itemRaw, false);
-\t\t\treturn {
-\t\t\t\t...data,
-\t\t\t\ttext: visible,
-\t\t\t\tdelta: visible.startsWith(previousVisible) ? visible.slice(previousVisible.length) : visible
-\t\t\t};
+\t\t\t// Mirror the native append-only merge: keyed item text is item-local, and an
+\t\t\t// unkeyed non-prefix snapshot is appended by its delta.
+\t\t\tif (typeof data.text !== "string") raw += data.delta;
+\t\t\telse if (!data.itemId && !data.replace && !data.text.startsWith(raw)) raw += data.delta ?? data.text;
+\t\t\telse raw = data.text;
+\t\t\tconst text = clean(raw, false);
+\t\t\tconst delta = text.startsWith(shown) ? text.slice(shown.length) : "";
+\t\t\tshown = text;
+\t\t\treturn { ...data, text, delta };
 \t\t},
 \t\tfinish() {
-\t\t\tfinishItem();
-\t\t\treturn committedVisible.startsWith(visible) ? committedVisible.slice(visible.length) : "";
+\t\t\tconst text = clean(raw, true);
+\t\t\treturn text !== shown && text.startsWith(shown) ? { itemId, text, delta: text.slice(shown.length) } : undefined;
 \t\t}
 \t};
 }
@@ -79,23 +61,16 @@ function createNemoClawInternalContextStream() {
 
 const REPLACEMENTS = [
   [
-    '\tlet streamedAssistantText = "";',
-    '\tconst internalContextStream = createNemoClawInternalContextStream();\n\tlet streamedAssistantText = "";',
+    "\tconst textStream = createAssistantTextStream(Boolean(toolChoice.constraint));",
+    "\tconst internalContextStream = createNemoClawInternalContextStream();\n\tconst textStream = createAssistantTextStream(Boolean(toolChoice.constraint));",
   ],
   [
-    '\t\tif (evt.stream === "assistant") {',
-    '\t\tif (evt.stream === "assistant") {\n\t\t\tevt = { ...evt, data: internalContextStream.project(evt.data) };',
+    "\t\t\tconst { delta: content, replacement } = textStream.update(evt.data);",
+    "\t\t\tconst { delta: content, replacement } = textStream.update(internalContextStream.project(evt.data));",
   ],
   [
-    '\t\t\tif (stopReason === "tool_calls" && pendingToolCalls && pendingToolCalls.length > 0) {\n\t\t\t\tif (!sawAssistantDelta) {',
-    `\t\t\tconst contextTail = internalContextStream.finish();
-\t\t\tif (contextTail && !toolChoiceConstraint) {
-\t\t\t\tstreamedAssistantText += contextTail;
-\t\t\t\tsawAssistantDelta = true;
-\t\t\t\twriteAssistantContentChunk(res, { ...streamIdentity, content: contextTail });
-\t\t\t}
-\t\t\tif (stopReason === "tool_calls" && pendingToolCalls && pendingToolCalls.length > 0) {
-\t\t\t\tif (!sawAssistantDelta) {`,
+    '\t\t\tconst text = textStream.complete(finalResultText, finalToolCalls ? "" : "No response from OpenClaw.");',
+    '\t\t\tconst contextTail = internalContextStream.finish();\n\t\t\tif (contextTail) {\n\t\t\t\tconst { delta: tailContent } = textStream.update(contextTail);\n\t\t\t\tif (tailContent) writeChatCompletionChoice(res, streamIdentity, { content: tailContent });\n\t\t\t}\n\t\t\tconst text = textStream.complete(finalResultText, finalToolCalls ? "" : "No response from OpenClaw.");',
   ],
 ] as const;
 
@@ -106,14 +81,22 @@ function sha256(source: string): string {
 export function patchInternalContextSseText(source: string): string {
   let original = source;
   if (source.includes(MARKER)) {
-    original = original.replace(IMPORT + STREAM_HELPER, "");
-    for (const [before, after] of REPLACEMENTS) original = original.replace(after, before);
+    original = original.replace(IMPORT + STREAM_HELPER, () => "");
+    for (const [before, after] of REPLACEMENTS) original = original.replace(after, () => before);
   }
   if (sha256(original) !== REVIEWED[TARGET]) {
-    throw new Error("OpenClaw SSE handler differs from reviewed 2026.9.2 bytes");
+    throw new Error("OpenClaw SSE handler differs from reviewed 2026.10.5 bytes");
   }
   let patched = original;
-  for (const [before, after] of REPLACEMENTS) patched = patched.replace(before, after);
+  for (const [before, after] of REPLACEMENTS) {
+    const count = original.split(before).length - 1;
+    if (count !== 1) {
+      throw new Error(
+        `OpenClaw SSE anchor must appear once in the reviewed handler; found ${count}: ${before.trim().slice(0, 60)}`,
+      );
+    }
+    patched = patched.replace(before, () => after);
+  }
   patched = IMPORT + STREAM_HELPER + patched;
   if (source !== original && source !== patched) throw new Error("OpenClaw SSE patch is partial");
   return patched;
@@ -124,15 +107,15 @@ export function patchOpenClawInternalContextSse(dist: string, audit = false): st
     fs.readFileSync(path.join(dist, "..", "package.json"), "utf8"),
   ).version;
   if (version === "2026.3.11" || version === "2026.4.24") return "skipped-legacy-fixture";
-  if (version !== "2026.9.2")
+  if (version !== "2026.10.5")
     throw new Error(`OpenClaw ${version} is not reviewed for the SSE patch`);
-  const targets = fs.readdirSync(dist).filter((file) => /^openai-http-.*\.(?:js|mjs)$/.test(file));
+  const targets = fs.readdirSync(dist).filter((file) => /^openai-http-.*\.mjs$/.test(file));
   if (targets.length !== 1 || targets[0] !== TARGET)
     throw new Error("Expected one reviewed OpenClaw SSE handler");
   for (const [file, hash] of Object.entries(REVIEWED)) {
     if (file === TARGET) continue;
     if (sha256(fs.readFileSync(path.join(dist, file), "utf8")) !== hash) {
-      throw new Error(`OpenClaw ${file} differs from reviewed 2026.9.2 bytes`);
+      throw new Error(`OpenClaw ${file} differs from reviewed 2026.10.5 bytes`);
     }
   }
   const file = path.join(dist, TARGET);

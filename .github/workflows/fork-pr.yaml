@@ -1,0 +1,269 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Fork-only pull request checks for derekhsu/NemoClaw.
+# The upstream pr.yaml needs the reviewed @nvidia/openshell-sdk archive, which this
+# fork cannot produce, so its typecheck and test jobs are skipped here. This workflow
+# runs the same checks without the SDK.
+#
+# Safety: read-only token, no secrets, no publication, no pull_request_target.
+# Same-repository pull requests only.
+name: CI / Fork pull request checks
+
+on:
+  pull_request:
+    branches: [feat/image-only-cli]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  typecheck:
+    if: github.repository == 'derekhsu/NemoClaw' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The CLI type-check runs out of memory at the default Node.js heap size.
+      NODE_OPTIONS: --max-old-space-size=8192
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.22.1"
+          cache: npm
+
+      - name: Install reviewed npm
+        uses: ./.github/actions/setup-reviewed-npm
+
+      # @nvidia/openshell-sdk is an optional dependency hosted on a registry this
+      # fork cannot read. npm skips an optional dependency it cannot fetch.
+      - name: Install dependencies without the SDK
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm --prefix nemoclaw ci --ignore-scripts
+          test ! -e node_modules/@nvidia/openshell-sdk
+
+      - name: Type-check the plugin and plugin tests
+        run: npm --prefix nemoclaw run typecheck
+
+      # The JavaScript launchers import the compiled CLI in dist/, so build it first.
+      - name: Build the CLI for the JavaScript type-check
+        run: |
+          set -euo pipefail
+          npm run catalog:compile
+          npm run build:cli
+
+      - name: Type-check JavaScript
+        run: npm run typecheck
+
+      # Only the two imports of the absent SDK may fail. Any other error fails the
+      # job, and so does a tsc run that ends without reporting them (for example an
+      # out-of-memory abort), because the expected list is then not matched exactly.
+      - name: Type-check the CLI (allow only the two SDK imports)
+        run: |
+          # GitHub runs this under bash -e, so record the exit status instead of stopping on it.
+          set -uo pipefail
+          status=0
+          npm run typecheck:cli > "$RUNNER_TEMP/tsc-cli.log" 2>&1 || status=$?
+          errors="$(grep -E 'error TS[0-9]+' "$RUNNER_TEMP/tsc-cli.log" || true)"
+          expected="$(printf '%s\n' \
+            "scripts/lib/openshell-sdk-install.mts(118,46): error TS2307: Cannot find module '@nvidia/openshell-sdk' or its corresponding type declarations." \
+            "scripts/lib/openshell-sdk-install.mts(119,50): error TS2307: Cannot find module '@nvidia/openshell-sdk/raw' or its corresponding type declarations.")"
+          if [ "$status" -eq 0 ] || [ "$errors" != "$expected" ] \
+            || grep -qE 'FATAL ERROR|heap out of memory' "$RUNNER_TEMP/tsc-cli.log"; then
+            echo "::error::CLI type-check did not end with exactly the two known SDK import errors (exit status $status)"
+            cat "$RUNNER_TEMP/tsc-cli.log"
+            exit 1
+          fi
+
+  repository-checks:
+    if: github.repository == 'derekhsu/NemoClaw' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GITHUB_BASE_REF: ${{ github.base_ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.22.1"
+          cache: npm
+
+      - name: Install reviewed npm
+        uses: ./.github/actions/setup-reviewed-npm
+
+      - name: Install dependencies without the SDK
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm --prefix nemoclaw ci --ignore-scripts
+
+      # Fetch the base branch with its full history so the merge base stays intact.
+      # The checkout above already has every branch; this refreshes the base ref.
+      - name: Fetch the base branch for comparisons
+        run: git fetch --no-tags origin "$GITHUB_BASE_REF:refs/remotes/origin/$GITHUB_BASE_REF"
+
+      # A failing check must not hide the others, and no check is skipped. When the
+      # base branch lacks a budget file that a check reads, that check fails.
+      - name: Repository checks
+        run: npm run checks:repository
+
+      - name: Vitest project membership
+        if: ${{ !cancelled() }}
+        run: npm run test:projects:check
+
+      - name: Source-shape test budget
+        if: ${{ !cancelled() }}
+        run: npm run source-shape:check
+
+      - name: Config schemas
+        if: ${{ !cancelled() }}
+        run: npm run validate:configs
+
+  tests:
+    if: github.repository == 'derekhsu/NemoClaw' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NODE_OPTIONS: --max-old-space-size=8192
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.22.1"
+          cache: npm
+
+      - name: Install reviewed npm
+        uses: ./.github/actions/setup-reviewed-npm
+
+      - name: Install dependencies without the SDK
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm --prefix nemoclaw ci --ignore-scripts
+
+      - name: Build the CLI and the plugin
+        run: |
+          set -euo pipefail
+          npm run catalog:compile
+          npm run build:cli
+          npm --prefix nemoclaw run build
+
+      # CLI, plugin, e2e-support, integration and package-contract projects, split by
+      # Vitest's own shard selection so every test file runs in exactly one shard.
+      # The files in ci/fork-pr-test-exclusions.json do not run here, each with its
+      # reason. A listed file that no longer exists fails the job, so a rename
+      # cannot turn an exclusion into a silent no-op. Vitest ignores --exclude for
+      # the integration project, so the job passes the remaining files explicitly.
+      - name: Run tests (shard ${{ matrix.shard }} of 4)
+        env:
+          # Some e2e-support cases need more than the 5 s default on a hosted runner.
+          # Subprocess waits read NEMOCLAW_EXEC_TIMEOUT, not NEMOCLAW_TEST_TIMEOUT; set both
+          # as platform-vitest-main.yaml does.
+          NEMOCLAW_EXEC_TIMEOUT: "60000"
+          NEMOCLAW_TEST_TIMEOUT: "60000"
+        run: |
+          set -euo pipefail
+          # Several tests start npm scripts through npm_execpath, which npm sets only for
+          # its own scripts. Calling Vitest directly leaves it unset, so point it at the
+          # npm CLI of the npm this job installed, and fail if that file is missing.
+          npm_execpath="$(npm root --global)/npm/bin/npm-cli.js"
+          test -f "$npm_execpath" || { echo "::error::npm CLI not found at $npm_execpath"; exit 1; }
+          export npm_execpath
+          projects=(--project cli --project plugin --project e2e-support --project integration --project package-contract)
+          jq -r '.[].file' ci/fork-pr-test-exclusions.json > "$RUNNER_TEMP/excluded.txt"
+          while IFS= read -r excluded; do
+            test -f "$excluded" || { echo "::error::Excluded test file does not exist: $excluded"; exit 1; }
+          done < "$RUNNER_TEMP/excluded.txt"
+          # Call Vitest directly: npx would join the roughly 2,900 file names into one
+          # sh -c argument that is larger than the 131,072-byte Linux limit for one argument.
+          vitest="node node_modules/vitest/vitest.mjs"
+          $vitest list --filesOnly "${projects[@]}" | sed -E 's/^\[[^]]+\] //' | sort -u > "$RUNNER_TEMP/all-tests.txt"
+          grep -vxFf "$RUNNER_TEMP/excluded.txt" "$RUNNER_TEMP/all-tests.txt" > "$RUNNER_TEMP/run-tests.txt"
+          test "$(( $(wc -l < "$RUNNER_TEMP/all-tests.txt") - $(wc -l < "$RUNNER_TEMP/run-tests.txt") ))" -eq "$(wc -l < "$RUNNER_TEMP/excluded.txt")"
+          test -s "$RUNNER_TEMP/run-tests.txt"
+          mapfile -t files < "$RUNNER_TEMP/run-tests.txt"
+          $vitest run "${projects[@]}" --shard=${{ matrix.shard }}/4 \
+            --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/vitest.json" "${files[@]}"
+          # A run that starts no test files must not pass.
+          jq -e '.numTotalTestSuites > 0 and .numTotalTests > 0' "$RUNNER_TEMP/vitest.json" > /dev/null
+
+  installer-integration:
+    if: github.repository == 'derekhsu/NemoClaw' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.22.1"
+          cache: npm
+
+      - name: Install reviewed npm
+        uses: ./.github/actions/setup-reviewed-npm
+
+      - name: Install dependencies without the SDK
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm --prefix nemoclaw ci --ignore-scripts
+
+      - name: Build the CLI
+        run: |
+          set -euo pipefail
+          npm run catalog:compile
+          npm run build:cli
+
+      - name: Run installer integration tests
+        run: npx vitest run --project installer-integration
+
+  fork-checks:
+    # One required check for branch protection.
+    if: always() && github.repository == 'derekhsu/NemoClaw'
+    needs: [typecheck, repository-checks, tests, installer-integration]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every fork check to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          echo "$RESULTS" | jq -e 'all(.[]; .result == "success")' > /dev/null || {
+            echo "::error::One or more fork checks did not succeed"
+            echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+            exit 1
+          }

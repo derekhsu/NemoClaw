@@ -129,6 +129,9 @@ RUN --mount=type=bind,source=scripts/security/security-package-inventory.mts,tar
         gzip=1.13-1+deb13u1 \
         procps=2:4.0.4-9 \
         e2fsprogs=1.47.2-3+b12 \
+        libzstd1=1.5.7+dfsg-1+deb13u1 \
+        login.defs=1:4.17.5-0+deb13u1 \
+        passwd=1:4.17.5-0+deb13u1 \
         openssh-sftp-server=1:10.0p1-7+deb13u4 \
         socat=1.8.0.3-1+deb13u1 \
         "dos2unix=7.5.2-1*" \
@@ -241,11 +244,15 @@ RUN --mount=type=bind,source=scripts/security/security-package-inventory.mts,tar
 RUN test "$(node --version)" = "v24.22.1" \
     && test "$(npm --version)" = "11.19.1"
 
-COPY scripts/lib/reviewed-npm-archive.mts /scripts/lib/reviewed-npm-archive.mts
+COPY scripts/lib/reviewed-npm-archive.mts scripts/lib/bundled-npm-package.mts \
+    scripts/lib/patch-bundled-npm-ip-address.mts scripts/lib/patch-bundled-npm-http-cache-semantics.mts \
+    scripts/lib/patch-npm-archive-ingress.mts \
+    scripts/lib/npm-tar8-migration.mts scripts/lib/managed-tar8.mts scripts/lib/managed-archive.mts \
+    scripts/lib/reviewed-npm-audit.mts scripts/lib/reviewed-npm-identity.mts /scripts/lib/
 COPY scripts/patch-bundled-npm-brace-expansion.mts /scripts/patch-bundled-npm-brace-expansion.mts
-COPY scripts/lib/patch-bundled-npm-ip-address.mts /scripts/lib/patch-bundled-npm-ip-address.mts
 COPY scripts/patch-bundled-npm-tar.mts /scripts/patch-bundled-npm-tar.mts
 COPY scripts/upgrade-bundled-npm.mts /scripts/upgrade-bundled-npm.mts
+COPY ci/reviewed-npm-audit.json /ci/reviewed-npm-audit.json
 
 # Verify the Node image's bundled tar before npm processes the reviewed archive.
 RUN node /scripts/patch-bundled-npm-tar.mts \
@@ -270,9 +277,13 @@ RUN node /scripts/patch-bundled-npm-brace-expansion.mts \
     --npm-root /usr/local/lib/node_modules/npm
 
 # Replace npm 12.0.2's private ip-address 10.2.0 package with the
-# registry- and SRI-pinned 10.3.1 release.
+# registry- and SRI-pinned 10.3.1 release, and its private
+# http-cache-semantics 4.2.0 package with the pinned 4.3.0 release
+# (CVE-2026-93750). One RUN keeps the layer count down.
 # hadolint ignore=DL3059
 RUN node /scripts/lib/patch-bundled-npm-ip-address.mts \
+    --npm-root /usr/local/lib/node_modules/npm \
+    && node /scripts/lib/patch-bundled-npm-http-cache-semantics.mts \
     --npm-root /usr/local/lib/node_modules/npm
 
 # setpriv runtime contract for gateway and sandbox privilege separation.

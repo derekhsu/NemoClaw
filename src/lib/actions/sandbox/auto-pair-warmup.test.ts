@@ -13,10 +13,10 @@ import {
   parseSandboxScopeWarmupResult,
   RESTORED_CLONE_WARMUP_SCRIPT,
   sandboxWarmupExecArgs,
+  WATCHER_STATUS_SCRIPT,
   WARMUP_PROBE_TIMEOUT_S,
   WARMUP_SCRIPT,
   WARMUP_TIMEOUT_MS,
-  WATCHER_STATUS_SCRIPT,
 } from "./auto-pair-warmup";
 import { buildTrustedProxyEnvSourceShell } from "./trusted-proxy-env";
 

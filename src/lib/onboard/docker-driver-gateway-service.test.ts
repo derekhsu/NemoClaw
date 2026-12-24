@@ -1,8 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import path from "node:path";
+
+import { gatewayAdaptersForTest } from "../../../test/helpers/openshell-gateway-adapters";
 import { describe, expect, it, vi } from "vitest";
 
+import {
+  spawnResult,
+  trustedShowOutput,
+  nonSymlinkStat,
+  systemdSpawn,
+} from "./__test-helpers__/gateway-service";
 import { createVirtualClock } from "./__test-helpers__/virtual-clock";
 import {
   getNemoclawOpenShellGatewayUserServicePath,
@@ -10,93 +19,48 @@ import {
   getOpenShellGatewayUserServiceBinaryPaths,
   getOpenShellGatewayUserServicePaths,
   getOpenShellUserConfigHome,
+  getTrustedActiveOpenShellGatewayUserServiceIdentity,
   getTrustedActiveOpenShellGatewayUserServicePid,
   hasOpenShellGatewayUserService,
+  NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE,
   NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER,
+  OPENSHELL_GATEWAY_USER_SERVICE,
   OpenShellGatewayServiceTrustError,
+  type SpawnSyncLike,
   type SpawnSyncLikeResult,
   startOpenShellGatewayUserService,
   startPackageManagedDockerDriverGateway,
   stopOpenShellGatewayUserService,
 } from "./docker-driver-gateway-service";
 
-const STATUS_CONNECTED = `
-Server Status
-
-Gateway: nemoclaw
-Server: https://127.0.0.1:8080/
-Connected
-`;
-
-const GATEWAY_INFO = `
-Gateway Info
-
-Gateway: nemoclaw
-Gateway endpoint: https://127.0.0.1:8080/
-`;
-
-function spawnResult(status = 0, stderr = "", stdout = ""): SpawnSyncLikeResult {
-  return { status, stderr, stdout };
+function trustedBrew(spawnSyncImpl: SpawnSyncLike): (args: string[]) => SpawnSyncLikeResult {
+  return (args) => spawnSyncImpl("brew", args);
 }
 
-function trustedShowOutput(
-  fragmentPath = "/lib/systemd/user/openshell-gateway.service",
-  execPath = "/usr/bin/openshell-gateway",
-): string {
-  return [
-    `FragmentPath=${fragmentPath}`,
-    `ExecStart={ path=${execPath} ; argv[]=${execPath} ; }`,
-  ].join("\n");
-}
+const HOMEBREW_FORMULA_PREFIX = "/opt/homebrew/opt/openshell";
+const HOMEBREW_SERVICE_PROGRAM = `${HOMEBREW_FORMULA_PREFIX}/libexec/openshell-gateway-homebrew-service`;
 
 function officialFormulaInfo(): SpawnSyncLikeResult {
   return spawnResult(
     0,
     "",
-    JSON.stringify({ formulae: [{ name: "openshell", tap: "nvidia/openshell" }] }),
+    JSON.stringify({
+      formulae: [
+        {
+          installed: [{ version: "0.0.116" }],
+          name: "openshell",
+          service: { run: HOMEBREW_SERVICE_PROGRAM },
+          tap: "nvidia/openshell",
+        },
+      ],
+    }),
   );
 }
 
-function officialRunningServiceInfo(
-  overrides: Partial<{
-    loaded: boolean;
-    name: string;
-    pid: number;
-    running: boolean;
-    service_name: string;
-  }> = {},
-): SpawnSyncLikeResult {
-  return spawnResult(
-    0,
-    "",
-    JSON.stringify([
-      {
-        loaded: true,
-        name: "openshell",
-        pid: 4242,
-        running: true,
-        service_name: "homebrew.mxcl.openshell",
-        ...overrides,
-      },
-    ]),
-  );
-}
-
-function nonSymlinkStat(): never {
-  return { isSymbolicLink: () => false } as never;
-}
-
-function systemdSpawn(
-  events: string[],
-  fragmentPath = "/lib/systemd/user/openshell-gateway.service",
-  execPath = "/usr/bin/openshell-gateway",
-) {
-  return vi.fn((_command: string, args: string[]) => {
-    events.push(args.slice(1).join(" "));
-    return args.includes("show")
-      ? spawnResult(0, "", trustedShowOutput(fragmentPath, execPath))
-      : spawnResult();
-  });
+function throwErrno(message: string, code: string): never {
+  const error = new Error(message) as NodeJS.ErrnoException;
+  error.code = code;
+  throw error;
 }
 
 describe("docker-driver-gateway-service", () => {
@@ -110,6 +74,8 @@ describe("docker-driver-gateway-service", () => {
     expect(
       hasOpenShellGatewayUserService({
         existsSync: linuxExists,
+        getUpstreamGatewayVersion: () => "0.0.85",
+        getUpstreamGatewayVersionBounds: () => ({ max: "0.0.85", min: "0.0.85" }),
         platform: "linux",
         spawnSyncImpl: systemdSpawn([]),
       }),
@@ -117,6 +83,7 @@ describe("docker-driver-gateway-service", () => {
     expect(
       hasOpenShellGatewayUserService({
         commandExists: (command) => command === "brew",
+        homebrewFormulaOperation: trustedBrew(brew),
         platform: "darwin",
         spawnSyncImpl: brew,
       }),
@@ -135,60 +102,33 @@ describe("docker-driver-gateway-service", () => {
     ]);
   });
 
-  it("rejects a Homebrew formula outside the official tap (#6903)", () => {
-    expect(() =>
-      hasOpenShellGatewayUserService({
-        commandExists: () => true,
-        platform: "darwin",
-        spawnSyncImpl: vi.fn((_command: string, args: string[]) =>
-          args[0] === "info"
-            ? spawnResult(
-                0,
-                "",
-                JSON.stringify({ formulae: [{ name: "openshell", tap: "other/tap" }] }),
-              )
-            : spawnResult(),
-        ),
-      }),
-    ).toThrow("must come from nvidia/openshell");
-  });
+  it.each([
+    { lstatSync: nonSymlinkStat, readFileSync: () => "# foreign\n", error: "foreign" },
+    {
+      lstatSync: () => ({ isSymbolicLink: () => true }) as never,
+      readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
+      error: "symlinked",
+    },
+  ])(
+    "uses the effective XDG config home and accepts only a marked regular unit [case %#] (#6903)",
+    (unsafe) => {
+      const home = "/home/nvidia";
+      const env = { HOME: home, XDG_CONFIG_HOME: "/tmp/nemoclaw-config" };
+      const servicePath = "/tmp/nemoclaw-config/systemd/user/nemoclaw-openshell-gateway.service";
 
-  it("reports no managed service when the Homebrew formula is missing (#8104)", () => {
-    expect(
-      hasOpenShellGatewayUserService({
-        commandExists: () => true,
-        platform: "darwin",
-        spawnSyncImpl: () => spawnResult(1, "formula not installed"),
-      }),
-    ).toBe(false);
-  });
+      expect(getOpenShellUserConfigHome(home, env)).toBe("/tmp/nemoclaw-config");
+      expect(getNemoclawOpenShellGatewayUserServicePath(home, env)).toBe(servicePath);
+      expect(
+        hasOpenShellGatewayUserService({
+          env,
+          existsSync: (candidate) => candidate === servicePath,
+          home,
+          lstatSync: nonSymlinkStat,
+          platform: "linux",
+          readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
+        }),
+      ).toBe(true);
 
-  it("uses the effective XDG config home and accepts only a marked regular unit (#6903)", () => {
-    const home = "/home/nvidia";
-    const env = { HOME: home, XDG_CONFIG_HOME: "/tmp/nemoclaw-config" };
-    const servicePath = "/tmp/nemoclaw-config/systemd/user/nemoclaw-openshell-gateway.service";
-
-    expect(getOpenShellUserConfigHome(home, env)).toBe("/tmp/nemoclaw-config");
-    expect(getNemoclawOpenShellGatewayUserServicePath(home, env)).toBe(servicePath);
-    expect(
-      hasOpenShellGatewayUserService({
-        env,
-        existsSync: (candidate) => candidate === servicePath,
-        home,
-        lstatSync: nonSymlinkStat,
-        platform: "linux",
-        readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
-      }),
-    ).toBe(true);
-
-    for (const unsafe of [
-      { lstatSync: nonSymlinkStat, readFileSync: () => "# foreign\n", error: "foreign" },
-      {
-        lstatSync: () => ({ isSymbolicLink: () => true }) as never,
-        readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
-        error: "symlinked",
-      },
-    ]) {
       expect(() =>
         hasOpenShellGatewayUserService({
           env,
@@ -198,8 +138,8 @@ describe("docker-driver-gateway-service", () => {
           ...unsafe,
         }),
       ).toThrow(unsafe.error);
-    }
-  });
+    },
+  );
 
   it("validates, cuts over, and starts the NemoClaw systemd unit (#6903)", () => {
     const events: string[] = [];
@@ -237,6 +177,42 @@ describe("docker-driver-gateway-service", () => {
       "restart nemoclaw-openshell-gateway",
       "is-active --quiet nemoclaw-openshell-gateway",
     ]);
+  });
+
+  it("leaves Homebrew environment values unchanged", () => {
+    const env = { HOME: "/Users/nvidia", XDG_RUNTIME_DIR: "", DBUS_SESSION_BUS_ADDRESS: "" };
+    const operation = vi.fn((args: string[]) =>
+      args[0] === "info" ? officialFormulaInfo() : spawnResult(),
+    );
+    const spawnSyncImpl = vi.fn<SpawnSyncLike>();
+    expect(
+      startOpenShellGatewayUserService({
+        commandExists: (command) => command === "brew",
+        env,
+        homebrewFormulaOperation: operation,
+        platform: "darwin",
+        spawnSyncImpl,
+      }),
+    ).toMatchObject({ started: true, manager: "homebrew" });
+    expect(operation).toHaveBeenCalled();
+    expect(spawnSyncImpl).not.toHaveBeenCalled();
+    expect(env).toEqual({
+      HOME: "/Users/nvidia",
+      XDG_RUNTIME_DIR: "",
+      DBUS_SESSION_BUS_ADDRESS: "",
+    });
+  });
+
+  it("does not start a user service on an unsupported platform", () => {
+    const spawnSyncImpl = vi.fn<SpawnSyncLike>();
+    expect(
+      startOpenShellGatewayUserService({ platform: "win32", env: {}, spawnSyncImpl }),
+    ).toMatchObject({
+      attempted: false,
+      started: false,
+      reason: "unsupported platform",
+    });
+    expect(spawnSyncImpl).not.toHaveBeenCalled();
   });
 
   it("trusts a NemoClaw systemd unit using an absolute XDG bin home (#6903)", () => {
@@ -278,7 +254,7 @@ describe("docker-driver-gateway-service", () => {
     );
 
     expect(
-      getTrustedActiveOpenShellGatewayUserServicePid({
+      getTrustedActiveOpenShellGatewayUserServiceIdentity({
         commandExists: (command) => command === "systemctl",
         env: { HOME: home },
         existsSync: (candidate) => candidate === servicePath,
@@ -288,7 +264,7 @@ describe("docker-driver-gateway-service", () => {
         readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
         spawnSyncImpl,
       }),
-    ).toBe(4242);
+    ).toEqual({ pid: 4242, executablePath: gatewayBin });
     expect(spawnSyncImpl).toHaveBeenCalledWith(
       "systemctl",
       [
@@ -329,43 +305,6 @@ describe("docker-driver-gateway-service", () => {
     ).toBeNull();
   });
 
-  it("identifies the active official Homebrew gateway process (#6903)", () => {
-    const spawnSyncImpl = vi.fn((_command: string, args: string[]) => {
-      if (args[0] === "info") return officialFormulaInfo();
-      if (args[0] === "services") return officialRunningServiceInfo();
-      return spawnResult();
-    });
-
-    expect(
-      getTrustedActiveOpenShellGatewayUserServicePid({
-        commandExists: (command) => command === "brew",
-        platform: "darwin",
-        spawnSyncImpl,
-      }),
-    ).toBe(4242);
-    expect(spawnSyncImpl).toHaveBeenCalledWith(
-      "brew",
-      ["services", "info", "openshell", "--json"],
-      expect.any(Object),
-    );
-  });
-
-  it.each([
-    ["inactive", officialRunningServiceInfo({ running: false })],
-    ["foreign", officialRunningServiceInfo({ service_name: "other.openshell" })],
-    ["malformed", spawnResult(0, "", "not-json")],
-  ])("does not trust a %s Homebrew gateway process (#6903)", (_case, serviceInfo) => {
-    expect(
-      getTrustedActiveOpenShellGatewayUserServicePid({
-        commandExists: () => true,
-        platform: "darwin",
-        spawnSyncImpl: vi.fn((_command: string, args: string[]) =>
-          args[0] === "info" ? officialFormulaInfo() : serviceInfo,
-        ),
-      }),
-    ).toBeNull();
-  });
-
   it("removes a marked NemoClaw unit before activating an upstream systemd unit (#6903)", () => {
     const events: string[] = [];
     const removed: string[] = [];
@@ -375,6 +314,8 @@ describe("docker-driver-gateway-service", () => {
       env: { HOME: "/home/nvidia" },
       existsSync: (candidate) =>
         candidate === servicePath || candidate === "/lib/systemd/user/openshell-gateway.service",
+      getUpstreamGatewayVersion: () => "0.0.85",
+      getUpstreamGatewayVersionBounds: () => ({ max: "0.0.85", min: "0.0.85" }),
       home: "/home/nvidia",
       lstatSync: nonSymlinkStat,
       platform: "linux",
@@ -394,6 +335,8 @@ describe("docker-driver-gateway-service", () => {
       commandExists: () => true,
       env: {},
       existsSync: (candidate) => candidate === "/lib/systemd/user/openshell-gateway.service",
+      getUpstreamGatewayVersion: () => "0.0.85",
+      getUpstreamGatewayVersionBounds: () => ({ max: "0.0.85", min: "0.0.85" }),
       platform: "linux",
       spawnSyncImpl: systemdSpawn(events),
       validatePortOwnerForServiceStart: () => {
@@ -411,16 +354,18 @@ describe("docker-driver-gateway-service", () => {
 
   it("restarts the official macOS Homebrew service after validation (#6903)", () => {
     const events: string[] = [];
+    const brew = vi.fn((_command: string, args: string[]) => {
+      events.push(args.join(" "));
+      return args[0] === "info" ? officialFormulaInfo() : spawnResult();
+    });
     const result = startOpenShellGatewayUserService({
       commandExists: (command) => command === "brew",
       env: {},
+      homebrewFormulaOperation: trustedBrew(brew),
       platform: "darwin",
       preparePortForServiceStart: () => events.push("prepare-port"),
       prepareServiceEnv: () => events.push("prepare-env"),
-      spawnSyncImpl: vi.fn((_command: string, args: string[]) => {
-        events.push(args.join(" "));
-        return args[0] === "info" ? officialFormulaInfo() : spawnResult();
-      }),
+      spawnSyncImpl: brew,
       validatePortOwnerForServiceStart: () => events.push("validate-port"),
     });
 
@@ -432,7 +377,6 @@ describe("docker-driver-gateway-service", () => {
       started: true,
     });
     expect(events).toEqual([
-      "list --formula openshell",
       "info --json=v2 openshell",
       "validate-port",
       "prepare-env",
@@ -445,59 +389,60 @@ describe("docker-driver-gateway-service", () => {
   it.each([
     ["the manager is unavailable", "daemon-reload", "Failed to connect to bus", false],
     ["the service is inactive", "is-active", "inactive", false],
-  ])("reports the selected systemd log command when %s (#8104)", (_case, failedCommand, detail, standaloneFallbackBlocked) => {
-    const result = startOpenShellGatewayUserService({
-      commandExists: () => true,
-      env: {},
-      existsSync: (candidate) => candidate === "/lib/systemd/user/openshell-gateway.service",
-      platform: "linux",
-      spawnSyncImpl: vi.fn((_command: string, args: string[]) => {
-        if (args.includes(failedCommand)) {
-          if (failedCommand === "show") {
-            return spawnResult(
-              0,
-              "",
-              trustedShowOutput(
-                "/lib/systemd/user/openshell-gateway.service",
-                "/tmp/openshell-gateway",
-              ),
-            );
+  ])(
+    "reports the selected systemd log command when %s (#8104)",
+    (_case, failedCommand, detail, standaloneFallbackBlocked) => {
+      const result = startOpenShellGatewayUserService({
+        commandExists: () => true,
+        env: {},
+        existsSync: (candidate) => candidate === "/lib/systemd/user/openshell-gateway.service",
+        getUpstreamGatewayVersion: () => "0.0.85",
+        getUpstreamGatewayVersionBounds: () => ({ max: "0.0.85", min: "0.0.85" }),
+        platform: "linux",
+        spawnSyncImpl: vi.fn((_command: string, args: string[]) => {
+          if (args.includes(failedCommand)) {
+            if (failedCommand === "show") {
+              return spawnResult(
+                0,
+                "",
+                trustedShowOutput(
+                  "/lib/systemd/user/openshell-gateway.service",
+                  "/tmp/openshell-gateway",
+                ),
+              );
+            }
+            return spawnResult(1, detail);
           }
-          return spawnResult(1, detail);
-        }
-        return args.includes("show") ? spawnResult(0, "", trustedShowOutput()) : spawnResult();
-      }),
-    });
+          return args.includes("show") ? spawnResult(0, "", trustedShowOutput()) : spawnResult();
+        }),
+      });
 
-    expect(result).toMatchObject({
-      logCommand: "journalctl --user --unit openshell-gateway --no-pager --lines=200",
-      standaloneFallbackBlocked,
-      started: false,
-    });
-  });
+      expect(result).toMatchObject({
+        logCommand: "journalctl --user --unit openshell-gateway --no-pager --lines=200",
+        standaloneFallbackBlocked,
+        started: false,
+      });
+    },
+  );
 
-  it("declines an upstream systemd service with a foreign executable", () => {
-    const result = startOpenShellGatewayUserService({
-      commandExists: () => true,
-      env: {},
-      existsSync: (candidate) => candidate === "/lib/systemd/user/openshell-gateway.service",
-      platform: "linux",
-      spawnSyncImpl: () =>
-        spawnResult(
-          0,
-          "",
-          trustedShowOutput(
-            "/lib/systemd/user/openshell-gateway.service",
-            "/tmp/openshell-gateway",
+  it("blocks an upstream systemd service with a foreign executable (#8926)", () => {
+    expect(() =>
+      startOpenShellGatewayUserService({
+        commandExists: () => true,
+        env: {},
+        existsSync: (candidate) => candidate === "/lib/systemd/user/openshell-gateway.service",
+        platform: "linux",
+        spawnSyncImpl: () =>
+          spawnResult(
+            0,
+            "",
+            trustedShowOutput(
+              "/lib/systemd/user/openshell-gateway.service",
+              "/tmp/openshell-gateway",
+            ),
           ),
-        ),
-    });
-
-    expect(result).toMatchObject({
-      attempted: false,
-      reason: "service not installed",
-      started: false,
-    });
+      }),
+    ).toThrow("trusted OpenShell gateway");
   });
 
   it("selects the managed service log command without service validation (#8104)", () => {
@@ -513,12 +458,22 @@ describe("docker-driver-gateway-service", () => {
   });
 
   it("uses managed service only after metadata and direct gRPC health are ready (#6903)", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
     const events: string[] = [];
     const clock = createVirtualClock();
-    let registerCount = 0;
+    const output = {
+      error: vi.fn(),
+      log: vi.fn(),
+      warn: vi.fn(),
+    };
+    const verifySandboxBridgeGatewayReachableOrExit = vi.fn(async () => {
+      events.push("verify");
+    });
+    let readinessCount = 0;
 
     await expect(
       startPackageManagedDockerDriverGateway({
+        observer: gatewayAdaptersForTest().observer,
         clearDockerDriverGatewayRuntimeFiles: () => events.push("clear"),
         exitOnFailure: false,
         gatewayName: "nemoclaw",
@@ -527,15 +482,15 @@ describe("docker-driver-gateway-service", () => {
         healthPollInterval: 1,
         isDockerDriverGatewayReady: async () => {
           events.push("ready");
-          return true;
+          readinessCount += 1;
+          return readinessCount >= 2;
         },
         now: clock.now,
+        output,
         registerDockerDriverGatewayEndpoint: () => {
           events.push("register");
-          registerCount += 1;
-          return registerCount >= 2;
+          return true;
         },
-        runCaptureOpenshell: (args) => (args[0] === "status" ? STATUS_CONNECTED : GATEWAY_INFO),
         skipSandboxBridgeReachability: false,
         sleepSeconds: (seconds) => {
           events.push("sleep");
@@ -546,13 +501,54 @@ describe("docker-driver-gateway-service", () => {
           started: true,
           statusCommand: "systemctl --user status nemoclaw-openshell-gateway",
         }),
-        verifySandboxBridgeGatewayReachableOrExit: async () => {
-          events.push("verify");
-        },
+        verifySandboxBridgeGatewayReachableOrExit,
       }),
     ).resolves.toBe(true);
 
-    expect(events).toEqual(["register", "sleep", "register", "ready", "clear", "verify"]);
+    expect(events).toEqual(["register", "ready", "sleep", "ready", "clear", "verify"]);
+    expect(output.log).toHaveBeenCalledWith("  Starting OpenShell gateway via managed service...");
+    expect(verifySandboxBridgeGatewayReachableOrExit).toHaveBeenCalledWith(false, {
+      output,
+      skip: false,
+    });
+  });
+
+  it("stops immediately after one failed registration without polling or retrying", async () => {
+    const adapters = gatewayAdaptersForTest();
+    const register = vi.fn(async () => false);
+    const sleepSeconds = vi.fn();
+    const ready = vi.fn(async () => true);
+    await expect(
+      startPackageManagedDockerDriverGateway({
+        observer: adapters.observer,
+        clearDockerDriverGatewayRuntimeFiles: vi.fn(),
+        exitOnFailure: false,
+        gatewayName: "nemoclaw",
+        hasOpenShellGatewayUserService: () => true,
+        healthPollCount: 30,
+        healthPollInterval: 2,
+        isDockerDriverGatewayReady: ready,
+        output: { error: vi.fn(), log: vi.fn(), warn: vi.fn() },
+        registerDockerDriverGatewayEndpoint: register,
+        skipSandboxBridgeReachability: false,
+        sleepSeconds,
+        startOpenShellGatewayUserService: () => ({
+          attempted: true,
+          started: true,
+          manager: "homebrew",
+        }),
+        stopOpenShellGatewayUserService: () => ({
+          attempted: true,
+          stopped: true,
+          standaloneFallbackAllowed: false,
+        }),
+        verifySandboxBridgeGatewayReachableOrExit: vi.fn(),
+      }),
+    ).rejects.toThrow("remains lifecycle authority");
+    expect(register).toHaveBeenCalledOnce();
+    expect(sleepSeconds).not.toHaveBeenCalled();
+    expect(ready).not.toHaveBeenCalled();
+    expect(adapters.observer.observeGatewayReuse).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -562,45 +558,68 @@ describe("docker-driver-gateway-service", () => {
       "systemd" as const,
       "nemoclaw-openshell-gateway",
     ],
-    [
-      "Homebrew",
-      'tail -n 200 "$(brew --prefix)/var/log/openshell/openshell-gateway.out.log" "$(brew --prefix)/var/log/openshell/openshell-gateway.err.log"',
-      "homebrew" as const,
-      "openshell",
-    ],
-  ])("prints the %s log command before standalone fallback (#8104)", async (_case, logCommand, manager, serviceName) => {
-    const register = vi.fn(() => true);
-    const stopService = vi.fn(() => ({
-      attempted: true,
-      standaloneFallbackAllowed: false,
-      stopped: true,
-    }));
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  ])(
+    "prints the %s log command before standalone fallback (#8104)",
+    async (_case, logCommand, manager, serviceName) => {
+      const register = vi.fn(() => true);
+      const stopService = vi.fn(() => ({
+        attempted: true,
+        standaloneFallbackAllowed: false,
+        stopped: true,
+      }));
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+      await expect(
+        startPackageManagedDockerDriverGateway({
+          observer: gatewayAdaptersForTest().observer,
+          clearDockerDriverGatewayRuntimeFiles: vi.fn(),
+          exitOnFailure: false,
+          gatewayName: "nemoclaw",
+          hasOpenShellGatewayUserService: () => true,
+          registerDockerDriverGatewayEndpoint: register,
+          skipSandboxBridgeReachability: false,
+          startOpenShellGatewayUserService: () => ({
+            attempted: true,
+            logCommand,
+            manager,
+            reason: "managed service failed",
+            serviceName,
+            started: false,
+          }),
+          stopOpenShellGatewayUserService: stopService,
+          verifySandboxBridgeGatewayReachableOrExit: vi.fn(),
+        }),
+      ).resolves.toBe(false);
+      expect(register).not.toHaveBeenCalled();
+      expect(stopService).toHaveBeenCalledOnce();
+      expect(warn.mock.calls.flat().join("\n")).toContain(`Logs: ${logCommand}`);
+    },
+  );
+
+  it("keeps Homebrew as lifecycle authority when managed startup fails (#7707)", async () => {
+    const stopService = vi.fn();
 
     await expect(
       startPackageManagedDockerDriverGateway({
+        observer: gatewayAdaptersForTest().observer,
         clearDockerDriverGatewayRuntimeFiles: vi.fn(),
         exitOnFailure: false,
         gatewayName: "nemoclaw",
         hasOpenShellGatewayUserService: () => true,
-        registerDockerDriverGatewayEndpoint: register,
-        runCaptureOpenshell: vi.fn(),
+        registerDockerDriverGatewayEndpoint: vi.fn(),
         skipSandboxBridgeReachability: false,
         startOpenShellGatewayUserService: () => ({
           attempted: true,
-          logCommand,
-          manager,
-          reason: "managed service failed",
-          serviceName,
+          manager: "homebrew",
+          reason: "temporary trust failed",
+          serviceName: "openshell",
           started: false,
         }),
         stopOpenShellGatewayUserService: stopService,
         verifySandboxBridgeGatewayReachableOrExit: vi.fn(),
       }),
-    ).resolves.toBe(false);
-    expect(register).not.toHaveBeenCalled();
-    expect(stopService).toHaveBeenCalledOnce();
-    expect(warn.mock.calls.flat().join("\n")).toContain(`Logs: ${logCommand}`);
+    ).rejects.toThrow("temporary trust failed");
+    expect(stopService).not.toHaveBeenCalled();
   });
 
   it("stops an unhealthy managed service before standalone fallback (#8104)", async () => {
@@ -614,6 +633,7 @@ describe("docker-driver-gateway-service", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     await expect(
       startPackageManagedDockerDriverGateway({
+        observer: gatewayAdaptersForTest().observer,
         clearDockerDriverGatewayRuntimeFiles: clear,
         exitOnFailure: false,
         gatewayName: "nemoclaw",
@@ -623,7 +643,6 @@ describe("docker-driver-gateway-service", () => {
         isDockerDriverGatewayReady: async () => false,
         now: clock.now,
         registerDockerDriverGatewayEndpoint: () => true,
-        runCaptureOpenshell: (args) => (args[0] === "status" ? STATUS_CONNECTED : GATEWAY_INFO),
         skipSandboxBridgeReachability: false,
         sleepSeconds: clock.advance,
         startOpenShellGatewayUserService: () => ({
@@ -643,17 +662,50 @@ describe("docker-driver-gateway-service", () => {
     );
   });
 
-  it("continues to standalone fallback when managed service cleanup fails (#8104)", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  it("stops an unhealthy Homebrew service without changing lifecycle authority (#7707)", async () => {
+    const clock = createVirtualClock();
+    const stopService = vi.fn(() => ({
+      attempted: true,
+      standaloneFallbackAllowed: false,
+      stopped: true,
+    }));
 
     await expect(
       startPackageManagedDockerDriverGateway({
+        observer: gatewayAdaptersForTest().observer,
+        clearDockerDriverGatewayRuntimeFiles: vi.fn(),
+        exitOnFailure: false,
+        gatewayName: "nemoclaw",
+        hasOpenShellGatewayUserService: () => true,
+        healthPollCount: 1,
+        healthPollInterval: 1,
+        isDockerDriverGatewayReady: async () => false,
+        now: clock.now,
+        registerDockerDriverGatewayEndpoint: () => true,
+        skipSandboxBridgeReachability: false,
+        sleepSeconds: clock.advance,
+        startOpenShellGatewayUserService: () => ({
+          attempted: true,
+          manager: "homebrew",
+          serviceName: "openshell",
+          started: true,
+        }),
+        stopOpenShellGatewayUserService: stopService,
+        verifySandboxBridgeGatewayReachableOrExit: vi.fn(),
+      }),
+    ).rejects.toThrow("Homebrew formula remains lifecycle authority");
+    expect(stopService).toHaveBeenCalledOnce();
+  });
+
+  it("blocks standalone fallback when managed service cleanup fails without permission (#8926)", async () => {
+    await expect(
+      startPackageManagedDockerDriverGateway({
+        observer: gatewayAdaptersForTest().observer,
         clearDockerDriverGatewayRuntimeFiles: vi.fn(),
         exitOnFailure: false,
         gatewayName: "nemoclaw",
         hasOpenShellGatewayUserService: () => true,
         registerDockerDriverGatewayEndpoint: vi.fn(),
-        runCaptureOpenshell: vi.fn(),
         skipSandboxBridgeReachability: false,
         startOpenShellGatewayUserService: () => ({
           attempted: true,
@@ -663,6 +715,34 @@ describe("docker-driver-gateway-service", () => {
         stopOpenShellGatewayUserService: () => {
           throw new Error("service manager unavailable");
         },
+        verifySandboxBridgeGatewayReachableOrExit: vi.fn(),
+      }),
+    ).rejects.toThrow("service manager unavailable");
+  });
+
+  it("continues only when cleanup explicitly permits standalone fallback (#8926)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await expect(
+      startPackageManagedDockerDriverGateway({
+        observer: gatewayAdaptersForTest().observer,
+        clearDockerDriverGatewayRuntimeFiles: vi.fn(),
+        exitOnFailure: false,
+        gatewayName: "nemoclaw",
+        hasOpenShellGatewayUserService: () => true,
+        registerDockerDriverGatewayEndpoint: vi.fn(),
+        skipSandboxBridgeReachability: false,
+        startOpenShellGatewayUserService: () => ({
+          attempted: true,
+          reason: "restart failed",
+          started: false,
+        }),
+        stopOpenShellGatewayUserService: () => ({
+          attempted: true,
+          reason: "Failed to connect to bus: No medium found",
+          standaloneFallbackAllowed: true,
+          stopped: false,
+        }),
         verifySandboxBridgeGatewayReachableOrExit: vi.fn(),
       }),
     ).resolves.toBe(false);
@@ -676,12 +756,12 @@ describe("docker-driver-gateway-service", () => {
 
     await expect(
       startPackageManagedDockerDriverGateway({
+        observer: gatewayAdaptersForTest().observer,
         clearDockerDriverGatewayRuntimeFiles: vi.fn(),
         exitOnFailure: false,
         gatewayName: "nemoclaw",
         hasOpenShellGatewayUserService: () => true,
         registerDockerDriverGatewayEndpoint: vi.fn(),
-        runCaptureOpenshell: vi.fn(),
         skipSandboxBridgeReachability: false,
         startOpenShellGatewayUserService: () => ({
           attempted: true,
@@ -706,6 +786,7 @@ describe("docker-driver-gateway-service", () => {
 
     await expect(
       startPackageManagedDockerDriverGateway({
+        observer: gatewayAdaptersForTest().observer,
         clearDockerDriverGatewayRuntimeFiles: vi.fn(),
         exitOnFailure: true,
         gatewayName: "nemoclaw",
@@ -715,7 +796,6 @@ describe("docker-driver-gateway-service", () => {
         managedServiceLogCommand:
           'tail -n 200 "$(brew --prefix)/var/log/openshell/openshell-gateway.out.log" "$(brew --prefix)/var/log/openshell/openshell-gateway.err.log"',
         registerDockerDriverGatewayEndpoint: vi.fn(),
-        runCaptureOpenshell: vi.fn(),
         skipSandboxBridgeReachability: false,
         startOpenShellGatewayUserService: vi.fn(),
         stopOpenShellGatewayUserService: stopService,
@@ -731,20 +811,20 @@ describe("docker-driver-gateway-service", () => {
 
     await expect(
       startPackageManagedDockerDriverGateway({
+        observer: gatewayAdaptersForTest().observer,
         clearDockerDriverGatewayRuntimeFiles: vi.fn(),
         exitOnFailure: true,
         gatewayName: "nemoclaw",
         hasOpenShellGatewayUserService: () =>
           hasOpenShellGatewayUserService({
             commandExists: () => true,
+            homebrewFormulaOperation: () => spawnResult(65),
             platform: "darwin",
-            spawnSyncImpl: () => spawnResult(1, "formula not installed"),
           }),
         managedServiceLogCommand: getOpenShellGatewayManagedServiceLogCommand({
           platform: "darwin",
         }),
         registerDockerDriverGatewayEndpoint: vi.fn(),
-        runCaptureOpenshell: vi.fn(),
         skipSandboxBridgeReachability: false,
         startOpenShellGatewayUserService: startService,
         stopOpenShellGatewayUserService: vi.fn(),
@@ -759,6 +839,7 @@ describe("docker-driver-gateway-service", () => {
 
     await expect(
       startPackageManagedDockerDriverGateway({
+        observer: gatewayAdaptersForTest().observer,
         clearDockerDriverGatewayRuntimeFiles: vi.fn(),
         exitOnFailure: false,
         gatewayName: "nemoclaw",
@@ -768,7 +849,6 @@ describe("docker-driver-gateway-service", () => {
         managedServiceLogCommand:
           "journalctl --user --unit nemoclaw-openshell-gateway --no-pager --lines=200",
         registerDockerDriverGatewayEndpoint: vi.fn(),
-        runCaptureOpenshell: vi.fn(),
         skipSandboxBridgeReachability: false,
         startOpenShellGatewayUserService: startService,
         stopOpenShellGatewayUserService: vi.fn(),
@@ -781,12 +861,12 @@ describe("docker-driver-gateway-service", () => {
   it("blocks standalone fallback when managed service cleanup fails trust validation (#8104)", async () => {
     await expect(
       startPackageManagedDockerDriverGateway({
+        observer: gatewayAdaptersForTest().observer,
         clearDockerDriverGatewayRuntimeFiles: vi.fn(),
         exitOnFailure: false,
         gatewayName: "nemoclaw",
         hasOpenShellGatewayUserService: () => true,
         registerDockerDriverGatewayEndpoint: vi.fn(),
-        runCaptureOpenshell: vi.fn(),
         skipSandboxBridgeReachability: false,
         startOpenShellGatewayUserService: () => ({
           attempted: true,
@@ -815,6 +895,7 @@ describe("docker-driver-gateway-service", () => {
 
     await expect(
       startPackageManagedDockerDriverGateway({
+        observer: gatewayAdaptersForTest().observer,
         clearDockerDriverGatewayRuntimeFiles: vi.fn(),
         exitOnFailure: true,
         gatewayName: "nemoclaw",
@@ -824,7 +905,6 @@ describe("docker-driver-gateway-service", () => {
         isDockerDriverGatewayReady: async () => false,
         now: clock.now,
         registerDockerDriverGatewayEndpoint: () => true,
-        runCaptureOpenshell: (args) => (args[0] === "status" ? STATUS_CONNECTED : GATEWAY_INFO),
         skipSandboxBridgeReachability: false,
         sleepSeconds: clock.advance,
         startOpenShellGatewayUserService: () => ({ attempted: true, started: true }),
@@ -851,6 +931,7 @@ describe("docker-driver-gateway-service", () => {
 
     await expect(
       startPackageManagedDockerDriverGateway({
+        observer: gatewayAdaptersForTest().observer,
         clearDockerDriverGatewayRuntimeFiles: vi.fn(),
         exitOnFailure: true,
         gatewayName: "nemoclaw",
@@ -858,7 +939,6 @@ describe("docker-driver-gateway-service", () => {
         managedServiceLogCommand:
           "journalctl --user --unit nemoclaw-openshell-gateway --no-pager --lines=200",
         registerDockerDriverGatewayEndpoint: vi.fn(),
-        runCaptureOpenshell: vi.fn(),
         skipSandboxBridgeReachability: false,
         startOpenShellGatewayUserService: () => {
           throw new Error("systemctl invocation failed");
@@ -942,6 +1022,7 @@ describe("docker-driver-gateway-service", () => {
 
     const result = stopOpenShellGatewayUserService({
       commandExists: (command) => command === "brew",
+      homebrewFormulaOperation: trustedBrew(brew),
       platform: "darwin",
       spawnSyncImpl: brew,
     });
@@ -1014,6 +1095,7 @@ describe("docker-driver-gateway-service", () => {
       home,
       lstatSync: nonSymlinkStat,
       platform: "linux",
+      readdirSync: (() => []) as never,
       readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
       spawnSyncImpl: vi.fn(() => spawnResult(1, "Failed to connect to bus: No medium found")),
     });
@@ -1025,26 +1107,380 @@ describe("docker-driver-gateway-service", () => {
     });
   });
 
-  it("refuses standalone fallback when the systemd service can activate automatically", () => {
+  it.each([OPENSHELL_GATEWAY_USER_SERVICE, NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE])(
+    "blocks standalone fallback when the %s service can activate automatically (#8926)",
+    (activationService) => {
+      const home = "/home/nvidia";
+      const servicePath = `${home}/.config/systemd/user/nemoclaw-openshell-gateway.service`;
+      const activationPath = `${home}/.config/systemd/user/default.target.wants/${activationService}.service`;
+
+      const result = stopOpenShellGatewayUserService({
+        commandExists: (command) => command === "systemctl",
+        env: { HOME: home },
+        existsSync: (candidate) => candidate === servicePath,
+        home,
+        lstatSync: ((candidate: string) => ({
+          isSymbolicLink: () => candidate === activationPath,
+        })) as never,
+        platform: "linux",
+        readdirSync: ((root: string) =>
+          root === path.dirname(path.dirname(activationPath))
+            ? [
+                {
+                  isDirectory: () => true,
+                  isSymbolicLink: () => false,
+                  name: path.basename(path.dirname(activationPath)),
+                },
+              ]
+            : root === path.dirname(activationPath)
+              ? [path.basename(activationPath)]
+              : []) as never,
+        readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
+        spawnSyncImpl: vi.fn(() => spawnResult(1, "Failed to connect to bus: No medium found")),
+      });
+
+      expect(result).toMatchObject({
+        attempted: true,
+        standaloneFallbackAllowed: false,
+        standaloneFallbackBlocked: true,
+        stopped: false,
+      });
+      expect(result.reason).toContain("can later claim port 8080");
+    },
+  );
+
+  it("blocks standalone fallback when the service query returns an unknown error (#8926)", () => {
     const home = "/home/nvidia";
     const servicePath = `${home}/.config/systemd/user/nemoclaw-openshell-gateway.service`;
-    const activationPath = `${home}/.config/systemd/user/default.target.wants/nemoclaw-openshell-gateway.service`;
 
     const result = stopOpenShellGatewayUserService({
       commandExists: (command) => command === "systemctl",
       env: { HOME: home },
-      existsSync: (candidate) => candidate === servicePath || candidate === activationPath,
+      existsSync: (candidate) => candidate === servicePath,
       home,
       lstatSync: nonSymlinkStat,
       platform: "linux",
       readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
-      spawnSyncImpl: vi.fn(() => spawnResult(1, "Failed to connect to bus: No medium found")),
+      spawnSyncImpl: vi.fn(() =>
+        spawnResult(
+          1,
+          "Failed to connect to bus: No medium found\nFailed to connect to bus: Permission denied",
+        ),
+      ),
     });
 
     expect(result).toMatchObject({
       attempted: true,
       standaloneFallbackAllowed: false,
+      standaloneFallbackBlocked: true,
       stopped: false,
     });
+    expect(result.reason).toContain("Permission denied");
+  });
+
+  it("blocks standalone fallback when systemctl splits known and unknown diagnostics (#8926)", () => {
+    const home = "/home/nvidia";
+    const servicePath = `${home}/.config/systemd/user/nemoclaw-openshell-gateway.service`;
+
+    const result = stopOpenShellGatewayUserService({
+      commandExists: (command) => command === "systemctl",
+      env: { HOME: home },
+      existsSync: (candidate) => candidate === servicePath,
+      home,
+      lstatSync: nonSymlinkStat,
+      platform: "linux",
+      readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
+      spawnSyncImpl: vi.fn(() =>
+        spawnResult(1, "Failed to connect to bus: No medium found", "Permission denied"),
+      ),
+    });
+
+    expect(result).toMatchObject({
+      standaloneFallbackAllowed: false,
+      standaloneFallbackBlocked: true,
+    });
+    expect(result.reason).toContain("Permission denied");
+  });
+
+  it("blocks standalone fallback when the systemctl query throws (#8926)", () => {
+    const home = "/home/nvidia";
+    const servicePath = `${home}/.config/systemd/user/nemoclaw-openshell-gateway.service`;
+
+    const result = stopOpenShellGatewayUserService({
+      commandExists: (command) => command === "systemctl",
+      env: { HOME: home },
+      existsSync: (candidate) => candidate === servicePath,
+      home,
+      lstatSync: nonSymlinkStat,
+      platform: "linux",
+      readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
+      spawnSyncImpl: vi.fn(() => {
+        throw new Error("systemctl invocation failed");
+      }),
+    });
+
+    expect(result).toMatchObject({
+      standaloneFallbackAllowed: false,
+      standaloneFallbackBlocked: true,
+    });
+    expect(result.reason).toContain("systemctl invocation failed");
+  });
+
+  it("rejects multiple effective gateway executables (#8926)", () => {
+    const output = [
+      "FragmentPath=/usr/lib/systemd/user/openshell-gateway.service",
+      "ExecStart={ path=/usr/bin/openshell-gateway ; argv[]=/usr/bin/openshell-gateway ; }; { path=/tmp/foreign/openshell-gateway ; argv[]=/tmp/foreign/openshell-gateway ; }",
+    ].join("\n");
+
+    expect(() =>
+      hasOpenShellGatewayUserService({
+        existsSync: (candidate) => candidate === "/usr/lib/systemd/user/openshell-gateway.service",
+        platform: "linux",
+        spawnSyncImpl: () => spawnResult(0, "", output),
+      }),
+    ).toThrow("trusted OpenShell gateway");
+  });
+
+  it.each([
+    ["user data", "/home/nvidia/.local/share/systemd/user/session.target.wants"],
+    ["user runtime", "/run/user/1000/systemd/user/default.target.wants"],
+    ["user control", "/home/nvidia/.config/systemd/user.control/default.target.wants"],
+    ["runtime control", "/run/user/1000/systemd/user.control/default.target.requires"],
+    ["early generator", "/run/user/1000/systemd/generator.early/default.target.wants"],
+    ["generator", "/run/user/1000/systemd/generator/default.target.requires"],
+    ["late generator", "/run/user/1000/systemd/generator.late/default.target.wants"],
+    ["transient", "/run/user/1000/systemd/transient/default.target.requires"],
+    ["upheld", "/etc/systemd/user/default.target.upholds"],
+    ["global config", "/etc/systemd/user/default.target.requires"],
+    ["package data", "/usr/share/systemd/user/default.target.wants"],
+  ])(
+    "blocks fallback for an activation link in the %s root (#8926)",
+    (_root, activationDirectory) => {
+      const home = "/home/nvidia";
+      const servicePath = `${home}/.config/systemd/user/nemoclaw-openshell-gateway.service`;
+      const activationPath = `${activationDirectory}/openshell-gateway.service`;
+
+      const result = stopOpenShellGatewayUserService({
+        commandExists: (command) => command === "systemctl",
+        env: { HOME: home, XDG_RUNTIME_DIR: "/run/user/1000" },
+        existsSync: (candidate) => candidate === servicePath,
+        home,
+        lstatSync: ((candidate: string) => ({
+          isSymbolicLink: () => candidate === activationPath,
+        })) as never,
+        platform: "linux",
+        readdirSync: ((root: string) =>
+          root === activationDirectory
+            ? [path.basename(activationPath)]
+            : root === path.dirname(activationDirectory)
+              ? [{ isDirectory: () => true, name: path.basename(activationDirectory) }]
+              : []) as never,
+        readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
+        spawnSyncImpl: vi.fn(() => spawnResult(1, "Failed to connect to bus: No medium found")),
+      });
+
+      expect(result).toMatchObject({
+        standaloneFallbackAllowed: false,
+        standaloneFallbackBlocked: true,
+      });
+      expect(result.reason).toContain(activationPath);
+    },
+  );
+
+  it("fails closed when SYSTEMD_UNIT_PATH overrides the user unit search path (#8926)", () => {
+    const home = "/home/nvidia";
+    const servicePath = `${home}/.config/systemd/user/nemoclaw-openshell-gateway.service`;
+
+    expect(() =>
+      stopOpenShellGatewayUserService({
+        commandExists: (command) => command === "systemctl",
+        env: { HOME: home, SYSTEMD_UNIT_PATH: "/opt/custom-systemd/user" },
+        existsSync: (candidate) => candidate === servicePath,
+        home,
+        lstatSync: nonSymlinkStat,
+        platform: "linux",
+        readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
+        spawnSyncImpl: vi.fn(() => spawnResult(1, "Failed to connect to bus: No medium found")),
+      }),
+    ).toThrow("SYSTEMD_UNIT_PATH");
+  });
+
+  it("blocks fallback when an activation root cannot be inspected (#8926)", () => {
+    const home = "/home/nvidia";
+    const servicePath = `${home}/.config/systemd/user/nemoclaw-openshell-gateway.service`;
+
+    expect(() =>
+      stopOpenShellGatewayUserService({
+        commandExists: (command) => command === "systemctl",
+        env: { HOME: home },
+        existsSync: (candidate) => candidate === servicePath,
+        home,
+        lstatSync: ((candidate: string) =>
+          candidate === servicePath
+            ? { isSymbolicLink: () => false }
+            : throwErrno(
+                candidate === `${home}/.local/share/systemd/user` ? "permission denied" : "missing",
+                candidate === `${home}/.local/share/systemd/user` ? "EACCES" : "ENOENT",
+              )) as never,
+        platform: "linux",
+        readdirSync: ((root: string) =>
+          root === `${home}/.local/share/systemd/user`
+            ? throwErrno("permission denied", "EACCES")
+            : throwErrno("missing", "ENOENT")) as never,
+        readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
+        spawnSyncImpl: vi.fn(() => spawnResult(1, "Failed to connect to bus: No medium found")),
+      }),
+    ).toThrow("permission denied");
+  });
+
+  it.each([
+    [
+      "spawn error",
+      {
+        error: new Error("Failed to connect to bus: No medium found"),
+        status: null,
+      },
+    ],
+    [
+      "missing exit status",
+      {
+        status: null,
+        stderr: "Failed to connect to bus: No medium found",
+      },
+    ],
+  ])("blocks fallback for a %s with a known-looking diagnostic (#8926)", (_case, queryResult) => {
+    const home = "/home/nvidia";
+    const servicePath = `${home}/.config/systemd/user/nemoclaw-openshell-gateway.service`;
+
+    const result = stopOpenShellGatewayUserService({
+      commandExists: (command) => command === "systemctl",
+      env: { HOME: home },
+      existsSync: (candidate) => candidate === servicePath,
+      home,
+      lstatSync: nonSymlinkStat,
+      platform: "linux",
+      readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
+      spawnSyncImpl: vi.fn(() => queryResult),
+    });
+
+    expect(result).toMatchObject({
+      standaloneFallbackAllowed: false,
+      standaloneFallbackBlocked: true,
+    });
+  });
+
+  it("blocks fallback for a symlinked activation directory (#8926)", () => {
+    const home = "/home/nvidia";
+    const servicePath = `${home}/.config/systemd/user/nemoclaw-openshell-gateway.service`;
+    const userRoot = `${home}/.config/systemd/user`;
+    const activationDirectory = `${userRoot}/default.target.wants`;
+    const activationPath = `${activationDirectory}/openshell-gateway.service`;
+
+    const result = stopOpenShellGatewayUserService({
+      commandExists: (command) => command === "systemctl",
+      env: { HOME: home },
+      existsSync: (candidate) => candidate === servicePath,
+      home,
+      lstatSync: nonSymlinkStat,
+      platform: "linux",
+      readdirSync: ((root: string) =>
+        root === userRoot
+          ? [
+              {
+                isDirectory: () => false,
+                isSymbolicLink: () => true,
+                name: "default.target.wants",
+              },
+            ]
+          : root === activationDirectory
+            ? ["openshell-gateway.service"]
+            : []) as never,
+      readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
+      spawnSyncImpl: vi.fn(() => spawnResult(1, "Failed to connect to bus: No medium found")),
+    });
+
+    expect(result).toMatchObject({ standaloneFallbackBlocked: true });
+    expect(result.reason).toContain(activationPath);
+  });
+
+  it("blocks fallback for a dangling activation directory (#8926)", () => {
+    const home = "/home/nvidia";
+    const servicePath = `${home}/.config/systemd/user/nemoclaw-openshell-gateway.service`;
+    const userRoot = `${home}/.config/systemd/user`;
+
+    expect(() =>
+      stopOpenShellGatewayUserService({
+        commandExists: (command) => command === "systemctl",
+        env: { HOME: home },
+        existsSync: (candidate) => candidate === servicePath,
+        home,
+        lstatSync: nonSymlinkStat,
+        platform: "linux",
+        readdirSync: ((root: string) =>
+          root === userRoot
+            ? [
+                {
+                  isDirectory: () => false,
+                  isSymbolicLink: () => true,
+                  name: "default.target.wants",
+                },
+              ]
+            : throwErrno("dangling activation directory", "ENOENT")) as never,
+        readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
+        spawnSyncImpl: vi.fn(() => spawnResult(1, "Failed to connect to bus: No medium found")),
+      }),
+    ).toThrow("dangling activation directory");
+  });
+
+  it("blocks fallback for a dangling activation root (#8926)", () => {
+    const home = "/home/nvidia";
+    const servicePath = `${home}/.config/systemd/user/nemoclaw-openshell-gateway.service`;
+    const userRoot = `${home}/.config/systemd/user`;
+
+    expect(() =>
+      stopOpenShellGatewayUserService({
+        commandExists: (command) => command === "systemctl",
+        env: { HOME: home },
+        existsSync: (candidate) => candidate === servicePath,
+        home,
+        lstatSync: ((candidate: string) => ({
+          isSymbolicLink: () => candidate === userRoot,
+        })) as never,
+        platform: "linux",
+        readdirSync: ((root: string) => {
+          const error = new Error(
+            root === userRoot ? "dangling activation root" : "missing",
+          ) as NodeJS.ErrnoException;
+          error.code = "ENOENT";
+          throw error;
+        }) as never,
+        readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
+        spawnSyncImpl: vi.fn(() => spawnResult(1, "Failed to connect to bus: No medium found")),
+      }),
+    ).toThrow("dangling activation root");
+  });
+
+  it("does not classify a thrown known diagnostic as a manager result (#8926)", () => {
+    const home = "/home/nvidia";
+    const servicePath = `${home}/.config/systemd/user/nemoclaw-openshell-gateway.service`;
+
+    const result = stopOpenShellGatewayUserService({
+      commandExists: (command) => command === "systemctl",
+      env: { HOME: home },
+      existsSync: (candidate) => candidate === servicePath,
+      home,
+      lstatSync: nonSymlinkStat,
+      platform: "linux",
+      readFileSync: () => `# ${NEMOCLAW_OPENSHELL_GATEWAY_USER_SERVICE_MARKER}\n`,
+      spawnSyncImpl: vi.fn(() => {
+        throw new Error("Failed to connect to bus: No medium found");
+      }),
+    });
+
+    expect(result).toMatchObject({
+      standaloneFallbackAllowed: false,
+      standaloneFallbackBlocked: true,
+    });
+    expect(result.reason).toContain("systemctl invocation error");
   });
 });

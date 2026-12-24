@@ -16,6 +16,7 @@ import { resolveMessagingPlanAuthority } from "../messaging/plan-authority";
 import * as registry from "../state/registry";
 import {
   detectMessagingChannelsFromEnv,
+  detectUnconfiguredMessagingChannels,
   getRegistrySandboxMessagingAuthority,
   setupMessagingChannels,
   setupSelectedMessagingChannels,
@@ -63,16 +64,7 @@ function manifests(...channelIds: string[]) {
 function stubTelegramReachability(): void {
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      async json() {
-        return { ok: true };
-      },
-      async text() {
-        return "";
-      },
-    })),
+    vi.fn(async () => Response.json({ ok: true, id: "1", bot: true })),
   );
 }
 
@@ -140,6 +132,22 @@ describe("getRegistrySandboxMessagingAuthority", () => {
       }),
     ).toEqual({ source: "registry", plan: registryPlan });
   });
+
+  it("keeps a registered sandbox authoritative while its route update is pending", () => {
+    const entry = {
+      name: "alpha",
+      createdAt: "2026-08-12T00:00:00.000Z",
+      pendingRouteReservation: true,
+    } as const;
+    const registryPlan = messagingPlan("alpha", "rebuild");
+    vi.spyOn(registry, "getSandbox").mockReturnValue(entry);
+    vi.spyOn(registry, "getHydratedMessagingPlanFromEntry").mockReturnValue(registryPlan);
+
+    expect(getRegistrySandboxMessagingAuthority("alpha")).toEqual({
+      authoritative: true,
+      plan: registryPlan,
+    });
+  });
 });
 
 describe("setupSelectedMessagingChannels", () => {
@@ -178,9 +186,9 @@ describe("setupSelectedMessagingChannels", () => {
     expect(output).toContain("/setprivacy -> your bot -> Disable");
     expect(output).toContain("remove and re-add the bot to each group");
     expect(output).toContain("reply mode already set: @mentions only");
-    expect(output.indexOf("✓ telegram — already configured")).toBeLessThan(
-      output.indexOf("disable privacy mode in @BotFather"),
-    );
+    expect(
+      output.indexOf("✓ telegram token available from the environment or credential store"),
+    ).toBeLessThan(output.indexOf("disable privacy mode in @BotFather"));
     expect(output.indexOf("disable privacy mode in @BotFather")).toBeLessThan(
       output.indexOf("reply mode already set: @mentions only"),
     );
@@ -415,7 +423,11 @@ describe("setupSelectedMessagingChannels", () => {
       { agent: { name: "hermes" } },
     );
 
-    expect(prompt).not.toHaveBeenCalled();
+    // The reply mode is a config question. Pairing still happens in-sandbox by
+    // QR, so nothing asks for a token and no provider is bound (#8312).
+    expect(prompt).toHaveBeenCalledExactlyOnceWith(
+      "  WhatsApp reply mode [self-chat/bot; default: self-chat]: ",
+    );
     expect(getCredential).not.toHaveBeenCalled();
     expect(plan?.credentialBindings).toEqual([]);
     expect(plan?.channels[0]).toMatchObject({
@@ -482,6 +494,36 @@ describe("setupMessagingChannels", () => {
     expect(notes).toEqual([
       "  [non-interactive] Messaging channel inputs detected: telegram, slack",
     ]);
+    expect(prompt).not.toHaveBeenCalled();
+  });
+
+  it("validates a completed non-interactive selection when its credential is supplied (#3631)", async () => {
+    vi.stubEnv("TELEGRAM_BOT_TOKEN", "123456:replacement-telegram-token");
+    vi.stubEnv("SLACK_BOT_TOKEN", "xoxb-ambient-slack-token");
+    vi.stubEnv("SLACK_APP_TOKEN", "xapp-ambient-slack-token");
+    const note = vi.fn();
+
+    const result = await setupMessagingChannels(null, ["telegram"], {
+      sandboxName: "tm",
+      selectionCompleted: true,
+      isNonInteractive: () => true,
+      note,
+    });
+
+    expect(result).toEqual(["telegram"]);
+    expect(note).toHaveBeenCalledWith(
+      "  [non-interactive] Messaging channel inputs detected: telegram",
+    );
+    expect(MessagingSetupApplier.requirePlanFromEnv()).toMatchObject({
+      sandboxName: "tm",
+      channels: [
+        expect.objectContaining({
+          channelId: "telegram",
+          active: true,
+          disabled: false,
+        }),
+      ],
+    });
     expect(prompt).not.toHaveBeenCalled();
   });
 
@@ -579,7 +621,7 @@ describe("setupMessagingChannels", () => {
         selectionCompleted: true,
       }),
     ).rejects.toThrow(
-      "Export the missing messaging credential environment variables, then run nemoclaw onboard --resume again.",
+      "A completed messaging selection is missing required credentials for these channels: telegram. Export the missing messaging credential environment variables, then run nemoclaw onboard --resume again.",
     );
 
     expect(note).toHaveBeenCalledWith(
@@ -704,6 +746,12 @@ describe("setupMessagingChannels", () => {
           channelId: "whatsapp",
           active: true,
           inputs: [
+            // Seeded from the manifest default: onboarding never asks for the
+            // mode, and self-chat is the one that needs no allowlist (#8312).
+            {
+              inputId: "mode",
+              value: "self-chat",
+            },
             {
               inputId: "allowedIds",
               value: "15551234567,15557654321",
@@ -715,27 +763,26 @@ describe("setupMessagingChannels", () => {
     expect(prompt).not.toHaveBeenCalled();
   });
 
-  it.each(
-    BLANK_WHATSAPP_SEED_CASES,
-  )("keeps credentialless WhatsApp disabled when its optional allowlist is $label", async ({
-    environment,
-  }) => {
-    applyWhatsAppSeedEnvironment(environment);
-    process.env[MESSAGING_SETUP_APPLIER_ENV_KEY] = "stale-plan";
-    const notes: string[] = [];
+  it.each(BLANK_WHATSAPP_SEED_CASES)(
+    "keeps credentialless WhatsApp disabled when its optional allowlist is $label",
+    async ({ environment }) => {
+      applyWhatsAppSeedEnvironment(environment);
+      process.env[MESSAGING_SETUP_APPLIER_ENV_KEY] = "stale-plan";
+      const notes: string[] = [];
 
-    const result = await setupMessagingChannels(null, null, {
-      note: (message) => notes.push(message),
-      isNonInteractive: () => true,
-    });
+      const result = await setupMessagingChannels(null, null, {
+        note: (message) => notes.push(message),
+        isNonInteractive: () => true,
+      });
 
-    expect(result).toEqual([]);
-    expect(notes).toEqual([
-      "  [non-interactive] No complete messaging channel inputs configured. Skipping.",
-    ]);
-    expect(process.env[MESSAGING_SETUP_APPLIER_ENV_KEY]).toBeUndefined();
-    expect(prompt).not.toHaveBeenCalled();
-  });
+      expect(result).toEqual([]);
+      expect(notes).toEqual([
+        "  [non-interactive] No complete messaging channel inputs configured. Skipping.",
+      ]);
+      expect(process.env[MESSAGING_SETUP_APPLIER_ENV_KEY]).toBeUndefined();
+      expect(prompt).not.toHaveBeenCalled();
+    },
+  );
 
   it("validates detected non-interactive Slack inputs before returning enabled channels", async () => {
     process.env.SLACK_BOT_TOKEN = "not-a-slack-token";
@@ -846,7 +893,7 @@ describe("setupMessagingChannels", () => {
     expect(saveCredential).not.toHaveBeenCalled();
     const output = logs.join("\n");
     expect(output).toContain("token_revoked");
-    expect(output).toContain("slack — already configured");
+    expect(output).toContain("slack token available from the environment or credential store");
   });
 
   it("exits with code 1 when TELEGRAM_GROUP_POLICY is set to an unrecognised value (#5696)", async () => {
@@ -912,15 +959,14 @@ describe("detectMessagingChannelsFromEnv", () => {
     expect(detectMessagingChannelsFromEnv(null)).toContain("whatsapp");
   });
 
-  it.each(
-    BLANK_WHATSAPP_SEED_CASES,
-  )("does not detect credentialless WhatsApp when its optional allowlist is $label", ({
-    environment,
-  }) => {
-    applyWhatsAppSeedEnvironment(environment);
+  it.each(BLANK_WHATSAPP_SEED_CASES)(
+    "does not detect credentialless WhatsApp when its optional allowlist is $label",
+    ({ environment }) => {
+      applyWhatsAppSeedEnvironment(environment);
 
-    expect(detectMessagingChannelsFromEnv(null)).not.toContain("whatsapp");
-  });
+      expect(detectMessagingChannelsFromEnv(null)).not.toContain("whatsapp");
+    },
+  );
 
   it("does not detect channels for unsupported named agents even when env inputs are complete", () => {
     process.env.TELEGRAM_BOT_TOKEN = "123456:ABC-test-token";
@@ -932,5 +978,56 @@ describe("detectMessagingChannelsFromEnv", () => {
     process.env.NEMOCLAW_POLICY_PRESETS = "telegram";
 
     expect(detectMessagingChannelsFromEnv(null)).not.toContain("telegram");
+  });
+});
+
+describe("detectUnconfiguredMessagingChannels", () => {
+  function clearMessagingEnv(): void {
+    const envKeys = manifestRegistry
+      .listAvailable({ agent: "openclaw", supportedChannelIds: null })
+      .flatMap((manifest) => manifest.inputs)
+      .map((input) => input.envKey)
+      .filter((envKey): envKey is string => Boolean(envKey));
+    for (const envKey of envKeys) delete process.env[envKey];
+  }
+
+  beforeEach(() => {
+    process.env = { ...ORIGINAL_ENV };
+    vi.clearAllMocks();
+    vi.mocked(getCredential).mockReturnValue(null);
+    clearMessagingEnv();
+  });
+
+  afterEach(() => {
+    process.env = { ...ORIGINAL_ENV };
+    vi.restoreAllMocks();
+  });
+
+  it("reports a plan channel whose inputs are gone from the environment", () => {
+    expect(detectUnconfiguredMessagingChannels(["telegram"], [], null)).toEqual(["telegram"]);
+  });
+
+  it("keeps a plan channel whose inputs are still present", () => {
+    process.env.TELEGRAM_BOT_TOKEN = "123456:ABC-test-token";
+
+    expect(detectUnconfiguredMessagingChannels(["telegram"], [], null)).toEqual([]);
+  });
+
+  it("keeps a plan channel that the current selection still requests", () => {
+    expect(detectUnconfiguredMessagingChannels(["telegram"], ["telegram"], null)).toEqual([]);
+  });
+
+  it("keeps an in-sandbox QR-paired channel that the host environment cannot rediscover", () => {
+    expect(detectUnconfiguredMessagingChannels(["whatsapp"], [], null)).toEqual([]);
+  });
+
+  it("reports each channel once when the plan repeats it", () => {
+    expect(detectUnconfiguredMessagingChannels(["telegram", "telegram"], [], null)).toEqual([
+      "telegram",
+    ]);
+  });
+
+  it("ignores channel names with no available manifest", () => {
+    expect(detectUnconfiguredMessagingChannels(["not-a-channel"], [], null)).toEqual([]);
   });
 });

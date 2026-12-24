@@ -5,12 +5,9 @@ const CURRENT_PYTHON_HTMLPARSER_FIX_PACKAGE =
   "nemoclaw-python3.13-htmlparser-fix=3.13.5-2+deb13u5+nemoclaw1";
 const PINNED_HERMES_BASE_PYTHON_HTMLPARSER_FIX_PACKAGE =
   "nemoclaw-python3.13-htmlparser-fix=3.13.5-2+deb13u4+nemoclaw1";
-// The digest-pinned Hermes sandbox base predates these Debian updates.
+// The digest-pinned Hermes sandbox base predates this Debian update.
 const PINNED_HERMES_BASE_SECURITY_PACKAGE_OVERRIDES: ReadonlyMap<string, string> = new Map([
   [CURRENT_PYTHON_HTMLPARSER_FIX_PACKAGE, PINNED_HERMES_BASE_PYTHON_HTMLPARSER_FIX_PACKAGE],
-  ["libc6=2.41-12+deb13u6", "libc6=2.41-12+deb13u4"],
-  ["libc-bin=2.41-12+deb13u6", "libc-bin=2.41-12+deb13u4"],
-  ["libssl3t64=3.5.10-1~deb13u1", "libssl3t64=3.5.7-1~deb13u3"],
 ]);
 const SHARED_LIBEXPAT_PACKAGE = "libexpat1=2.8.3-1";
 // The OpenClaw (#19) and Hermes 0.1.x base images install the Debian security
@@ -25,6 +22,15 @@ const OPENCLAW_SECURITY_PACKAGE_OVERRIDES: ReadonlyMap<string, string> = new Map
   [SHARED_LIBEXPAT_PACKAGE, OPENCLAW_LIBEXPAT_PACKAGE],
   [SHARED_ZLIB_PACKAGE, OPENCLAW_ZLIB_PACKAGE],
 ]);
+
+// Debian trixie-security updates for CVE-2026-124851 (libzstd1) and
+// CVE-2026-150246 (login.defs, passwd). The OpenClaw and Hermes 0.1.x bases
+// install them; remove the pins when the base image carries these versions or newer.
+const DEBIAN_SECURITY_UPDATE_PACKAGES = [
+  "libzstd1=1.5.7+dfsg-1+deb13u1",
+  "login.defs=1:4.17.5-0+deb13u1",
+  "passwd=1:4.17.5-0+deb13u1",
+] as const;
 
 export const SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY = [
   SHARED_ZLIB_PACKAGE,
@@ -67,13 +73,16 @@ export const OPENCLAW_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY = [
   "libevent-core-2.1-7t64=2.1.13-stable-1",
   "apt=3.0.4",
   "libapt-pkg7.0=3.0.4",
+  ...DEBIAN_SECURITY_UPDATE_PACKAGES,
 ] as const;
 
 /** Hermes 0.1.x base: the shared inventory with the Debian expat update (#95). */
-export const HERMES_01X_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY =
-  SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY.map((packageSpec) =>
+export const HERMES_01X_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY = [
+  ...SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY.map((packageSpec) =>
     packageSpec === SHARED_LIBEXPAT_PACKAGE ? OPENCLAW_LIBEXPAT_PACKAGE : packageSpec,
-  );
+  ),
+  ...DEBIAN_SECURITY_UPDATE_PACKAGES,
+];
 
 export const SECURITY_INVENTORY_PROBE_OK = "nemoclaw-security-inventory-ok";
 export const SANDBOX_BASE_NODE_VERSION = "24.22.1";

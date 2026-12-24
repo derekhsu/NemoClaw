@@ -1,109 +1,59 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { execFileSync, spawn } from "node:child_process";
+import { SandboxCommandTransportError } from "../../adapters/sandbox/command-transport";
+import { execFile } from "node:child_process";
+import { createServer } from "node:http";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GATEWAY_RESTART_MARKERS as MARKERS } from "../../agent/gateway-restart-markers";
-import * as agentRuntime from "../../agent/runtime";
-import * as registry from "../../state/registry";
-import * as forwardRecovery from "./forward-recovery";
 import { classifyGatewayRestartFailure } from "./gateway-restart";
 import { restartSandboxGateway, waitForRecoveredSandboxGateway } from "./process-recovery";
+import * as forwardRecovery from "./forward-recovery";
+import * as wait from "../../core/wait";
+
+const executeFile = promisify(execFile);
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
-describe("gateway restart failure markers", () => {
-  it("keeps supervisor failure markers aligned with the classifier", () => {
-    const expectedMarkers: Array<
-      [string, ReturnType<typeof classifyGatewayRestartFailure>["layer"]]
-    > = [
-      ["PRIVILEGED_CONTROL_UNAVAILABLE", "privileged control unavailable"],
-      ["SUPERVISOR_UNAVAILABLE", "privileged control unavailable"],
-      [
-        "SUPERVISOR_UNAVAILABLE\nNEMOCLAW_CONTROL_STAGE=await-replacement",
-        "supervisor unavailable",
-      ],
-      ["SUPERVISOR_NOT_RUNNING", "supervisor not running"],
-      ["SUPERVISOR_REBUILD_REQUIRED", "privileged control unavailable"],
-      ["SUPERVISOR_BUSY", "privileged control unavailable"],
-      [MARKERS.SECRET_BOUNDARY_REFUSED, "secret-boundary refusal"],
-      [MARKERS.SECRET_BOUNDARY_VALIDATOR_MISSING, "unsafe config path"],
-      [MARKERS.GATEWAY_UNSAFE_CONFIG_PATH, "unsafe config path"],
-      ["mcp-integrity", "MCP reconciliation refusal"],
-      ["mcp-reconcile-required", "MCP reconciliation refusal"],
-      ["HERMES_MCP_CONFIG_DRIFT", "MCP reconciliation refusal"],
-      [MARKERS.GATEWAY_CONFIG_HASH_MISMATCH, "config hash mismatch"],
-      ["HERMES_UNSAFE_CONFIG_PATH", "unsafe config path"],
-      ["HERMES_LOCKED_HASH_MISMATCH", "config hash mismatch"],
-      ["HERMES_CONFIG_HASH_MISMATCH", "config hash mismatch"],
-      ["GATEWAY_HEALTH_TIMEOUT", "health timeout"],
-      [MARKERS.GATEWAY_FAILED, "launch failure"],
-    ] as const;
-
-    for (const [marker, layer] of expectedMarkers) {
-      expect(
-        classifyGatewayRestartFailure({
-          status: 1,
-          stdout: marker,
-          stderr: "",
-        }),
-      ).toMatchObject({ layer });
-    }
-  });
-});
-
-describe("gateway restart failure classification precedence", () => {
-  function classify(stdout: string, stderr = "") {
-    return classifyGatewayRestartFailure({ status: 1, stdout, stderr });
-  }
-
+describe("legacy recovery failure classification", () => {
   it.each([
+    ["PRIVILEGED_CONTROL_UNAVAILABLE", "privileged control unavailable"],
     ["SUPERVISOR_NOT_RUNNING", "supervisor not running"],
+    ["SUPERVISOR_DISCOVERY_PENDING", "supervisor unavailable"],
     [MARKERS.SECRET_BOUNDARY_REFUSED, "secret-boundary refusal"],
     [MARKERS.GATEWAY_UNSAFE_CONFIG_PATH, "unsafe config path"],
-    ["HERMES_MCP_CONFIG_DRIFT", "MCP reconciliation refusal"],
-    ["HERMES_CONFIG_HASH_MISMATCH", "config hash mismatch"],
-  ] as const)("classifies %s ahead of the health timeout it causes", (marker, layer) => {
-    expect(classify([marker, "GATEWAY_HEALTH_TIMEOUT"].join("\n"))).toMatchObject({ layer });
+    [MARKERS.GATEWAY_CONFIG_HASH_MISMATCH, "config hash mismatch"],
+    ["HERMES_MCP_CONFIG_DRIFT", "mcp configuration drift"],
+    ["GATEWAY_HEALTH_TIMEOUT", "health timeout"],
+    [MARKERS.GATEWAY_FAILED, "launch failure"],
+  ] as const)("classifies %s as %s", (marker, layer) => {
+    expect(classifyGatewayRestartFailure({ status: 1, stdout: marker, stderr: "" })).toMatchObject({
+      layer,
+    });
   });
 
-  it("classifies a stopped supervisor ahead of the generic control-unavailable markers", () => {
-    expect(classify(["SUPERVISOR_NOT_RUNNING", "SUPERVISOR_UNAVAILABLE"].join("\n"))).toMatchObject(
-      { layer: "supervisor not running" },
-    );
-  });
-
-  it("keeps the replacement-stage layer when a generic control marker co-occurs", () => {
-    const output = [
-      "SUPERVISOR_UNAVAILABLE",
-      "NEMOCLAW_CONTROL_STAGE=await-replacement",
-      "SUPERVISOR_BUSY",
-    ].join("\n");
-    expect(classify(output)).toMatchObject({ layer: "supervisor unavailable" });
-  });
-
-  it("classifies MCP drift ahead of the config hash mismatch reported with it", () => {
-    const output = ["HERMES_MCP_CONFIG_DRIFT", "HERMES_CONFIG_HASH_MISMATCH"].join("\n");
-    expect(classify(output)).toMatchObject({ layer: "MCP reconciliation refusal" });
-  });
-
-  it("applies the same precedence when markers split across stdout and stderr", () => {
-    expect(classify("GATEWAY_HEALTH_TIMEOUT", "SUPERVISOR_NOT_RUNNING")).toMatchObject({
-      layer: "supervisor not running",
+  it("removes protocol-only identity markers from diagnostics", () => {
+    expect(
+      classifyGatewayRestartFailure({
+        status: 1,
+        stdout: "MANAGED_CONTROL_IDENTITY_CHANGED\ncontainer changed",
+        stderr: "",
+      }),
+    ).toEqual({
+      layer: "container identity changed",
+      detail: "container changed",
     });
   });
 });
 
-describe("restartSandboxGateway — host-mediated gateway restart", () => {
+describe("restartSandboxGateway native lifecycle", () => {
   function silenceConsole() {
-    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    return () => {
-      log.mockRestore();
-      error.mockRestore();
-    };
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
   }
 
   function baseDeps(overrides = {}) {
@@ -111,115 +61,119 @@ describe("restartSandboxGateway — host-mediated gateway restart", () => {
       getSessionAgent: () => null,
       getSandbox: () => ({ name: "alpha", agent: "openclaw" }),
       resolveSandboxDashboardPort: () => 18789,
-      requestGatewaySupervisorAction: vi.fn(() => ({
+      executeSandboxExecCommand: vi.fn(async (_sandboxName: string, _command: string) => ({
         status: 0,
-        stdout: "GATEWAY_PID=123",
+        stdout: "",
         stderr: "",
       })),
-      executeSandboxExecCommand: vi.fn(() => null),
-      waitForRecoveredSandboxGateway: vi.fn(() => true),
+      waitForSandboxControlPlaneReady: vi.fn(async () => true),
+      waitForRecoveredSandboxGateway: vi.fn(async () => true),
       ensureSandboxPortForward: vi.fn(() => true),
       ensureHermesDashboardPortForwardIfEnabled: vi.fn(() => null),
       recoverMessagingHostForward: vi.fn(() => null),
       recoverDeclaredAgentForwardPorts: vi.fn(() => null),
-      printGatewayWedgeDiagnostics: vi.fn(() => false),
-      inspectHermesMcpReconciliationRefusal: vi.fn(() => null),
+      printGatewayWedgeDiagnostics: vi.fn(async () => false),
       ...overrides,
     };
   }
 
-  it("refuses supervisor output without a completion marker", () => {
-    const deps = baseDeps({
-      getSandbox: () => ({ name: "openclaw-box", agent: "openclaw" }),
-      requestGatewaySupervisorAction: vi.fn(() => null),
-    });
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  it.each(["cancelled", "capture", "invocation", "timeout", "unavailable", "malformed"] as const)(
+    "reports %s transport failure without retrying restart",
+    async (kind) => {
+      silenceConsole();
+      const execute = vi.fn().mockRejectedValue(new SandboxCommandTransportError(kind));
+      const deps = baseDeps({ executeSandboxExecCommand: execute });
+      await expect(restartSandboxGateway("alpha", { quiet: true, deps })).resolves.toMatchObject({
+        ok: false,
+        failureLayer: "native agent command",
+      });
+      expect(execute).toHaveBeenCalledOnce();
+      expect(deps.waitForRecoveredSandboxGateway).not.toHaveBeenCalled();
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining(kind));
+    },
+  );
 
-    const result = restartSandboxGateway("openclaw-box", { quiet: true, deps });
+  it("propagates unexpected restart errors", async () => {
+    silenceConsole();
+    const error = new Error("authority refusal");
+    const deps = baseDeps({ executeSandboxExecCommand: vi.fn().mockRejectedValue(error) });
+    await expect(restartSandboxGateway("alpha", { quiet: true, deps })).rejects.toBe(error);
+  });
+
+  it("asks OpenClaw for a native safe restart without service-manager ownership", async () => {
+    silenceConsole();
+    const deps = baseDeps();
+    const result = await restartSandboxGateway("alpha", { quiet: true, deps });
 
     expect(result).toMatchObject({
-      ok: false,
-      failureLayer: "privileged control unavailable",
+      ok: true,
+      restarted: true,
+      healthPassed: true,
     });
-    expect(deps.requestGatewaySupervisorAction).toHaveBeenCalledWith(
-      "openclaw-box",
-      "restart",
+    expect(deps.executeSandboxExecCommand).toHaveBeenCalledWith(
+      "alpha",
+      "env -u OPENCLAW_HOME -u OPENCLAW_STATE_DIR -u OPENCLAW_CONFIG_PATH NEMOCLAW_OPENCLAW_HOST_RESTART=1 openclaw gateway restart --safe --skip-deferral --json",
       210000,
     );
-    expect(errorSpy).toHaveBeenCalledWith(
-      "  Failure layer: privileged control unavailable - gateway restart failed for 'openclaw-box'.",
+    expect(deps.waitForRecoveredSandboxGateway).toHaveBeenCalledWith(
+      "alpha",
+      expect.objectContaining({ timeoutSeconds: 45, initialManagedHealthPassed: false }),
     );
   });
 
-  it("force-restarts through PID 1 even when a gateway might already be healthy", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps();
-      const result = restartSandboxGateway("alpha", { deps });
+  it("asks Hermes to restart its gateway", async () => {
+    silenceConsole();
+    const deps = baseDeps({
+      getSessionAgent: () => ({ name: "hermes", displayName: "Hermes Agent" }),
+      getSandbox: () => ({ name: "hermes-box", agent: "hermes" }),
+    });
+    const result = await restartSandboxGateway("hermes-box", {
+      quiet: true,
+      deps,
+    });
 
-      expect(result).toMatchObject({ ok: true, restarted: true, healthPassed: true });
-      expect(deps.requestGatewaySupervisorAction).toHaveBeenCalledWith("alpha", "restart", 210000);
-      expect(deps.waitForRecoveredSandboxGateway).toHaveBeenCalledWith("alpha", {
-        initialManagedHealthPassed: false,
-        managedProbeImpl: expect.any(Function),
-        probeImpl: expect.any(Function),
-        quiet: false,
-      });
-      expect(deps.ensureSandboxPortForward).toHaveBeenCalledWith("alpha");
-    } finally {
-      restore();
-    }
+    expect(result).toMatchObject({ ok: true });
+    expect(deps.executeSandboxExecCommand).toHaveBeenCalledOnce();
+    expect(deps.executeSandboxExecCommand).toHaveBeenCalledWith(
+      "hermes-box",
+      "hermes gateway restart",
+      210000,
+    );
   });
 
-  it("uses the injected supervisor action for managed settle probes", () => {
-    const restore = silenceConsole();
-    const previousSettleSeconds = process.env.NEMOCLAW_GATEWAY_RECOVERY_SETTLE_SECONDS;
-    process.env.NEMOCLAW_GATEWAY_RECOVERY_SETTLE_SECONDS = "0.001";
-    try {
-      const hermesAgent = {
-        name: "hermes",
-        displayName: "Hermes Agent",
-        healthProbe: { port: 8642 },
-      };
-      vi.spyOn(agentRuntime, "getSessionAgent").mockReturnValue(
-        hermesAgent as unknown as ReturnType<typeof agentRuntime.getSessionAgent>,
+  it.each([
+    { readyAt: 36, expected: true, elapsed: 61 },
+    { readyAt: 48, expected: false, elapsed: 45 },
+  ])(
+    "bounds native startup readiness at $readyAt seconds",
+    async ({ readyAt, expected, elapsed }) => {
+      silenceConsole();
+      let seconds = 0;
+      vi.spyOn(wait, "sleepSeconds").mockImplementation((delay) => {
+        seconds += delay;
+      });
+      vi.spyOn(forwardRecovery, "resolveSandboxHealthProbeUrl").mockReturnValue(
+        "http://127.0.0.1:18791/health",
       );
-      vi.spyOn(registry, "getSandbox").mockReturnValue({
-        name: "alpha",
-        agent: "hermes",
-        openshellDriver: "docker",
-      });
-      const requestGatewaySupervisorAction = vi.fn(() => ({
-        status: 0,
-        stdout: "GATEWAY_PID=123",
-        stderr: "",
-      }));
-      const { waitForRecoveredSandboxGateway: _defaultWait, ...deps } = baseDeps({
-        getSessionAgent: () => hermesAgent,
-        getSandbox: () => ({ name: "alpha", agent: "hermes" }),
-        requestGatewaySupervisorAction,
-      });
+      const { waitForRecoveredSandboxGateway: _wait, ...deps } = baseDeps();
+      deps.executeSandboxExecCommand
+        .mockImplementation(async (_name, command) => {
+          expect(command).toMatch(
+            /http:\/\/127\.0\.0\.1:18791\/readyz|^\/usr\/bin\/python3 -I -S -c/,
+          );
+          return seconds >= readyAt
+            ? { status: 0, stdout: '{"ready":true}\n200', stderr: "" }
+            : { status: 22, stdout: '{"ready":false}\n503', stderr: "" };
+        })
+        .mockResolvedValueOnce({ status: 0, stdout: "", stderr: "" });
 
-      const result = restartSandboxGateway("alpha", { quiet: true, deps });
+      const result = await restartSandboxGateway("alpha", { quiet: true, deps });
+      expect(result.ok).toBe(expected);
+      expect(seconds).toBe(elapsed);
+      expect(deps.ensureSandboxPortForward).toHaveBeenCalledTimes(expected ? 1 : 0);
+    },
+  );
 
-      expect(result).toMatchObject({ ok: true, restarted: true, healthPassed: true });
-      expect(requestGatewaySupervisorAction.mock.calls).toEqual([
-        ["alpha", "restart", 210000],
-        ["alpha", "probe"],
-        ["alpha", "probe"],
-      ]);
-    } finally {
-      previousSettleSeconds === undefined
-        ? delete process.env.NEMOCLAW_GATEWAY_RECOVERY_SETTLE_SECONDS
-        : (process.env.NEMOCLAW_GATEWAY_RECOVERY_SETTLE_SECONDS = previousSettleSeconds);
-      restore();
-    }
-  });
-
-  // The readiness probe exercises the generated curl command against a real
-  // HTTP server. The server runs in a separate process because the production
-  // exec boundary is synchronous — a same-process server cannot answer while
-  // execFileSync holds the event loop.
   it.each([
     { status: 200, body: '{"ready":true}', ready: true },
     { status: 302, body: '{"ready":true}', ready: false },
@@ -229,544 +183,283 @@ describe("restartSandboxGateway — host-mediated gateway restart", () => {
     { status: 200, body: "<html>Control UI</html>", ready: false },
     { status: 200, body: '{"ok":true}', ready: false },
     { status: 200, body: '{"ready":"true"}', ready: false },
-  ])("requires the OpenClaw readiness contract (HTTP $status, $body)", async ({
-    status,
-    body,
-    ready,
-  }) => {
-    const restore = silenceConsole();
-    vi.stubEnv("NEMOCLAW_GATEWAY_RECOVERY_SETTLE_SECONDS", "0");
-    vi.stubEnv("NEMOCLAW_GATEWAY_RECOVERY_WAIT_SECONDS", "0");
-    const server = spawn(
-      process.execPath,
-      [
-        "-e",
-        `require("node:http").createServer((q, r) => {
-            r.statusCode = q.url === "/readyz" ? ${status} : 200;
-            r.end(q.url === "/readyz" ? ${JSON.stringify(body)} : '{"ok":true}');
-          }).listen(0, "127.0.0.1", function () { console.log(this.address().port); });`,
-      ],
-      { stdio: ["ignore", "pipe", "inherit"] },
-    );
-    const port = await new Promise<number>((resolve, reject) => {
-      server.stdout.once("data", (chunk) => resolve(Number.parseInt(String(chunk), 10)));
-      server.once("error", reject);
-      server.once("exit", (code) => reject(new Error(`probe server exited (${code})`)));
+  ])(
+    "requires the OpenClaw readiness contract (HTTP $status, $body)",
+    async ({ status, body, ready }) => {
+      silenceConsole();
+      vi.stubEnv("NEMOCLAW_GATEWAY_RECOVERY_SETTLE_SECONDS", "0");
+      const server = createServer((request, response) => {
+        response.statusCode = request.url === "/readyz" ? status : 200;
+        response.end(request.url === "/readyz" ? body : '{"ok":true}');
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const { port } = server.address() as { port: number };
+        vi.spyOn(forwardRecovery, "resolveSandboxHealthProbeUrl").mockReturnValue(
+          `http://127.0.0.1:${port}/health`,
+        );
+        const deps = baseDeps({
+          executeSandboxExecCommand: vi.fn(async (_name: string, command: string) =>
+            command.startsWith("curl ")
+              ? executeFile("/bin/bash", ["-c", command]).then(
+                  ({ stdout, stderr }) => ({ status: 0, stdout, stderr }),
+                  (error: { code?: number; stdout?: string; stderr?: string }) => ({
+                    status: error.code ?? 1,
+                    stdout: error.stdout ?? "",
+                    stderr: error.stderr ?? "",
+                  }),
+                )
+              : { status: 0, stdout: "", stderr: "" },
+          ),
+          waitForRecoveredSandboxGateway: (
+            name: string,
+            options: Parameters<typeof waitForRecoveredSandboxGateway>[1],
+          ) =>
+            waitForRecoveredSandboxGateway(name, {
+              ...options,
+              probeImpl: options?.probeImpl ?? (async () => true),
+              timeoutSeconds: 0,
+              sleepImpl: () => undefined,
+            }),
+        });
+
+        const result = await restartSandboxGateway("alpha", { quiet: true, deps });
+        expect(result.ok).toBe(ready);
+        expect(deps.ensureSandboxPortForward).toHaveBeenCalledTimes(ready ? 1 : 0);
+      } finally {
+        await new Promise<void>((resolve, reject) =>
+          server.close((error) => (error ? reject(error) : resolve())),
+        );
+      }
+    },
+  );
+
+  it("treats lost OpenClaw readiness transport as unavailable evidence", async () => {
+    silenceConsole();
+    const execute = vi
+      .fn()
+      .mockResolvedValueOnce({ status: 0, stdout: "", stderr: "" })
+      .mockRejectedValueOnce(new SandboxCommandTransportError("unavailable"));
+    const deps = baseDeps({
+      executeSandboxExecCommand: execute,
+      waitForRecoveredSandboxGateway: async (
+        name: string,
+        options: Parameters<typeof waitForRecoveredSandboxGateway>[1],
+      ) => {
+        expect(await options!.probeImpl!(name)).toBeNull();
+        return false;
+      },
     });
-    try {
-      vi.spyOn(agentRuntime, "getSessionAgent").mockReturnValue(null);
-      vi.spyOn(forwardRecovery, "resolveSandboxDashboardPort").mockReturnValue(port);
+    await expect(restartSandboxGateway("alpha", { quiet: true, deps })).resolves.toMatchObject({
+      ok: false,
+      failureLayer: "health timeout",
+    });
+    expect(execute).toHaveBeenCalledTimes(3);
+    expect(deps.ensureSandboxPortForward).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      label: "available",
+      expectedDiagnostic: "startup failed: <REDACTED>",
+      diagnostic: async () => ({
+        status: 0,
+        stdout: "startup failed: opaque-restart-diagnostic-secret",
+        stderr: "",
+      }),
+    },
+    {
+      label: "transport lost",
+      expectedDiagnostic: "command unavailable",
+      diagnostic: async () => {
+        throw new SandboxCommandTransportError("unavailable");
+      },
+    },
+  ])(
+    "retains OpenClaw readiness failure with bounded diagnostics ($label)",
+    async ({ diagnostic, expectedDiagnostic }) => {
+      silenceConsole();
+      const secret = "opaque-restart-diagnostic-secret";
+      vi.stubEnv("NVIDIA_API_KEY", secret);
+      const execute = vi
+        .fn(diagnostic)
+        .mockResolvedValueOnce({ status: 0, stdout: "", stderr: "" });
       const deps = baseDeps({
-        executeSandboxExecCommand: vi.fn((_name: string, command: string) => {
-          if (!command.startsWith("curl ")) return { status: 0, stdout: "", stderr: "" };
-          try {
-            return {
-              status: 0,
-              stdout: execFileSync("/bin/bash", ["-c", command], {
-                encoding: "utf8",
-                stdio: ["ignore", "pipe", "pipe"],
-              }),
-              stderr: "",
-            };
-          } catch (error) {
-            const failure = error as { status?: number; stdout?: string; stderr?: string };
-            return {
-              status: failure.status ?? 1,
-              stdout: failure.stdout ?? "",
-              stderr: failure.stderr ?? "",
-            };
-          }
-        }),
-        waitForRecoveredSandboxGateway: (
-          name: string,
-          options: Parameters<typeof waitForRecoveredSandboxGateway>[1],
-        ) =>
-          waitForRecoveredSandboxGateway(name, {
-            ...options,
-            timeoutSeconds: 0,
-            sleepImpl: () => undefined,
-          }),
+        executeSandboxExecCommand: execute,
+        waitForRecoveredSandboxGateway: vi.fn(async () => false),
       });
-
-      const result = restartSandboxGateway("alpha", { quiet: true, deps });
-      expect(result.ok).toBe(ready);
-      expect(deps.ensureSandboxPortForward).toHaveBeenCalledTimes(ready ? 1 : 0);
-    } finally {
-      restore();
-      server.kill();
-    }
-  });
-
-  it("suppresses restart success output in quiet mode", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps();
-      const result = restartSandboxGateway("alpha", { quiet: true, deps });
-
-      expect(result).toMatchObject({ ok: true, restarted: true, healthPassed: true });
-      expect(console.log).not.toHaveBeenCalled();
-    } finally {
-      restore();
-    }
-  });
-
-  it("reports privileged supervisor unavailability", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({ requestGatewaySupervisorAction: vi.fn(() => null) });
-      const result = restartSandboxGateway("alpha", { quiet: true, deps });
-
-      expect(result).toMatchObject({
-        ok: false,
-        failureLayer: "privileged control unavailable",
-      });
-    } finally {
-      restore();
-    }
-  });
-
-  it("distinguishes a supervisor that becomes unavailable during replacement (#7484)", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({
-        requestGatewaySupervisorAction: vi.fn(() => ({
-          status: 1,
-          stdout: "",
-          stderr: [
-            "SUPERVISOR_UNAVAILABLE",
-            "NEMOCLAW_CONTROL_STAGE=await-replacement",
-            "NEMOCLAW_SUPERVISOR_PID=40",
-            "NEMOCLAW_GATEWAY_PID=0",
-          ].join("\n"),
-        })),
-      });
-      const result = restartSandboxGateway("alpha", { quiet: true, deps });
-
-      expect(result).toMatchObject({
-        ok: false,
-        failureLayer: "supervisor unavailable",
-        detail: expect.stringContaining("NEMOCLAW_CONTROL_STAGE=await-replacement"),
-      });
-      expect(console.error).toHaveBeenCalledWith(
-        "  Failure layer: supervisor unavailable - gateway restart failed for 'alpha'.",
-      );
-    } finally {
-      restore();
-    }
-  });
-
-  it("reports Hermes boundary refusals without hiding diagnostics in quiet mode", () => {
-    const restore = silenceConsole();
-    try {
-      const hermesAgent = {
-        name: "hermes",
-        displayName: "Hermes Agent",
-        healthProbe: { port: 8642 },
-      };
-      const deps = baseDeps({
-        getSessionAgent: () => hermesAgent,
-        getSandbox: () => ({ name: "alpha", agent: "hermes" }),
-        requestGatewaySupervisorAction: vi.fn(() => ({
-          status: 1,
-          stdout: "SECRET_BOUNDARY_REFUSED",
-          stderr: "[SECURITY] TELEGRAM_BOT_TOKEN (line 2)",
-        })),
-      });
-      const result = restartSandboxGateway("alpha", { quiet: true, deps });
-
-      expect(result).toMatchObject({
-        ok: false,
-        failureLayer: "secret-boundary refusal",
-      });
-      expect(deps.requestGatewaySupervisorAction).toHaveBeenCalledWith("alpha", "restart", 210000);
-      expect(console.error).toHaveBeenCalledWith(
-        "  Failure layer: secret-boundary refusal - gateway restart failed for 'alpha'.",
-      );
-    } finally {
-      restore();
-    }
-  });
-
-  it("reports launch failure markers", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({
-        requestGatewaySupervisorAction: vi.fn(() => ({
-          status: 1,
-          stdout: "GATEWAY_FAILED",
-          stderr: "tail output",
-        })),
-      });
-      const result = restartSandboxGateway("alpha", { deps });
-
-      expect(result).toMatchObject({ ok: false, failureLayer: "launch failure" });
-    } finally {
-      restore();
-    }
-  });
-
-  it("redacts and strips restart failure detail before printing it", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({
-        requestGatewaySupervisorAction: vi.fn(() => ({
-          status: 1,
-          stdout: "GATEWAY_FAILED",
-          stderr: "\u001b[31mOPENAI_API_KEY=sk-review-secret\u001b[0m",
-        })),
-      });
-      const result = restartSandboxGateway("alpha", { deps });
-
-      expect(result).toMatchObject({ ok: false, failureLayer: "launch failure" });
-      expect(result.ok).toBe(false);
-      const failure = result as Extract<typeof result, { ok: false }>;
-      expect(failure.detail).toContain("OPENAI_API_KEY=<REDACTED>");
-      expect(failure.detail).not.toContain("\u001b");
-      expect(failure.detail).not.toContain("sk-review-secret");
-      const errorOutput = vi.mocked(console.error).mock.calls.join("\n");
-      expect(errorOutput).toContain("Failure layer: launch failure");
-      expect(errorOutput).toContain("OPENAI_API_KEY=<REDACTED>");
-      expect(errorOutput).not.toContain("\u001b");
-      expect(errorOutput).not.toContain("sk-review-secret");
-    } finally {
-      restore();
-    }
-  });
-
-  it("prints bounded redacted evidence for a Hermes health timeout (#7484)", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({
-        requestGatewaySupervisorAction: vi.fn(() => ({
-          status: 1,
-          stdout: "",
-          stderr: [
-            "GATEWAY_HEALTH_TIMEOUT",
-            "NEMOCLAW_CONTROL_STAGE=await-replacement",
-            "NEMOCLAW_SUPERVISOR_PID=40",
-            "NEMOCLAW_GATEWAY_PID=5252",
-            "\u001b[31mNEMOCLAW_START_LOG=[gateway] Hermes gateway launch failed; token=sk-review-secret\u0007",
-            "NEMOCLAW_START_LOG=[gateway] Hermes URL https://user:password@example.test/path?token=query-secret",
-            "NEMOCLAW_START_LOG=[gateway] Hermes HF_TOKEN=hf-review-secret",
-            ...Array.from(
-              { length: 15 },
-              (_, index) => `NEMOCLAW_START_LOG=[gateway] Hermes bounded marker ${index}`,
-            ),
-          ].join("\n"),
-        })),
-      });
-      const result = restartSandboxGateway("alpha", { deps });
-
-      expect(result).toMatchObject({
+      await expect(restartSandboxGateway("alpha", { quiet: true, deps })).resolves.toMatchObject({
         ok: false,
         failureLayer: "health timeout",
-        detail: expect.stringContaining("NEMOCLAW_GATEWAY_PID=5252"),
       });
-      expect(result.ok).toBe(false);
-      const detail = (result as Extract<typeof result, { ok: false }>).detail;
-      expect(detail).toContain("token=<REDACTED>");
-      expect(detail).toContain("HF_TOKEN=<REDACTED>");
-      expect(detail).not.toContain("sk-review-secret");
-      expect(detail).not.toContain("password");
-      expect(detail).not.toContain("query-secret");
-      expect(detail).not.toContain("hf-review-secret");
-      expect(detail).not.toContain("\u001b");
-      expect(detail).not.toContain("\u0007");
-      const errorOutput = vi.mocked(console.error).mock.calls.join("\n");
-      expect(vi.mocked(console.error).mock.calls).toHaveLength(13);
-      expect(errorOutput).toContain("NEMOCLAW_START_LOG=[gateway] Hermes bounded marker 14");
-      expect(errorOutput).not.toContain("NEMOCLAW_START_LOG=[gateway] Hermes bounded marker 2");
-      expect(errorOutput).not.toContain("sk-review-secret");
-      expect(errorOutput).not.toContain("query-secret");
-      expect(errorOutput).not.toContain("hf-review-secret");
-    } finally {
-      restore();
-    }
-  });
-
-  it("reports a health timeout after the restart process marker", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({ waitForRecoveredSandboxGateway: vi.fn(() => false) });
-      const result = restartSandboxGateway("alpha", { deps });
-
-      expect(result).toMatchObject({ ok: false, failureLayer: "health timeout" });
-      expect(deps.printGatewayWedgeDiagnostics).toHaveBeenCalledWith(
+      expect(execute).toHaveBeenCalledTimes(2);
+      expect(execute.mock.calls[1]).toEqual([
         "alpha",
-        deps.executeSandboxExecCommand,
-      );
-    } finally {
-      restore();
-    }
-  });
+        expect.stringContaining("/usr/bin/python3 -I -S -c"),
+        15_000,
+      ]);
+      const output = vi.mocked(console.error).mock.calls.flat().join("\n");
+      expect(output).not.toContain(secret);
+      expect(output).toContain(expectedDiagnostic);
+      expect(deps.ensureSandboxPortForward).not.toHaveBeenCalled();
+    },
+  );
 
-  it("fails when the primary dashboard/API forward cannot be restored", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({
-        ensureSandboxPortForward: vi.fn(() => false),
-        recoverMessagingHostForward: vi.fn(() => true),
-        recoverDeclaredAgentForwardPorts: vi.fn(() => true),
-      });
-      const result = restartSandboxGateway("alpha", { deps });
+  it("requires health proof when Hermes restart closes the exec relay before status", async () => {
+    silenceConsole();
+    const deps = baseDeps({
+      getSessionAgent: () => ({ name: "hermes", displayName: "Hermes Agent" }),
+      getSandbox: () => ({ name: "hermes-box", agent: "hermes" }),
+      executeSandboxExecCommand: vi.fn(async () => ({
+        status: 1,
+        stdout: "",
+        stderr:
+          "Error:   × code: 'The service is currently unavailable', message: \"exec relay closed\n  │ before the command reported an exit status\"",
+      })),
+    });
 
-      expect(result).toMatchObject({
-        ok: false,
-        failureLayer: "forward recovery failure",
-        detail: expect.stringContaining("primary dashboard/API host forward"),
-      });
-      expect(deps.recoverMessagingHostForward).toHaveBeenCalledWith("alpha", { quiet: false });
-      expect(deps.recoverDeclaredAgentForwardPorts).toHaveBeenCalledWith("alpha", 18789, {
-        quiet: false,
-      });
-      const errorOutput = vi.mocked(console.error).mock.calls.join("\n");
-      expect(errorOutput).toContain("Failure layer: forward recovery failure");
-      expect(errorOutput).toContain("primary dashboard/API host forward");
-      expect(console.log).not.toHaveBeenCalledWith(
-        expect.stringContaining("Gateway restarted; health passed"),
-      );
-    } finally {
-      restore();
-    }
-  });
-
-  it("fails when an enabled auxiliary forward cannot be restored", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({
-        ensureHermesDashboardPortForwardIfEnabled: vi.fn(() => false),
-      });
-      const result = restartSandboxGateway("alpha", { deps });
-
-      expect(result).toMatchObject({
-        ok: false,
-        failureLayer: "forward recovery failure",
-        detail: expect.stringContaining("Hermes dashboard host forward"),
-      });
-      expect(console.log).not.toHaveBeenCalledWith(
-        expect.stringContaining("Gateway restarted; health passed"),
-      );
-    } finally {
-      restore();
-    }
-  });
-
-  it("reports every failed auxiliary forward in declaration order", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({
-        ensureHermesDashboardPortForwardIfEnabled: vi.fn(() => false),
-        recoverMessagingHostForward: vi.fn(() => false),
-        recoverDeclaredAgentForwardPorts: vi.fn(() => false),
-      });
-      const result = restartSandboxGateway("alpha", { deps });
-
-      expect(result).toMatchObject({ ok: false, failureLayer: "forward recovery failure" });
-      expect(result.ok).toBe(false);
-      const failure = result as Extract<typeof result, { ok: false }>;
-      expect(failure.detail).toBe(
-        "gateway health passed but the Hermes dashboard host forward, " +
-          "the messaging webhook host forward, one or more agent-declared host forwards " +
-          "could not be re-established",
-      );
-      const errorOutput = vi.mocked(console.error).mock.calls.join("\n");
-      expect(errorOutput).toContain(
-        "the Hermes dashboard host forward, the messaging webhook host forward, " +
-          "one or more agent-declared host forwards",
-      );
-    } finally {
-      restore();
-    }
-  });
-
-  it("omits recovered and not-enabled auxiliary forwards from the failure detail", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({
-        ensureHermesDashboardPortForwardIfEnabled: vi.fn(() => true),
-        recoverMessagingHostForward: vi.fn(() => false),
-        recoverDeclaredAgentForwardPorts: vi.fn(() => null),
-      });
-      const result = restartSandboxGateway("alpha", { deps });
-
-      expect(result).toMatchObject({ ok: false, failureLayer: "forward recovery failure" });
-      expect(result.ok).toBe(false);
-      const failure = result as Extract<typeof result, { ok: false }>;
-      expect(failure.detail).toBe(
-        "gateway health passed but the messaging webhook host forward could not be re-established",
-      );
-    } finally {
-      restore();
-    }
-  });
-
-  it("reports the agent-declared host forwards when only their recovery fails", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({
-        recoverDeclaredAgentForwardPorts: vi.fn(() => false),
-      });
-      const result = restartSandboxGateway("alpha", { deps });
-
-      expect(result).toMatchObject({
-        ok: false,
-        failureLayer: "forward recovery failure",
-        detail:
-          "gateway health passed but one or more agent-declared host forwards could not be re-established",
-      });
-    } finally {
-      restore();
-    }
-  });
-
-  it("returns a recovered result when no auxiliary forward is enabled", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps();
-      const result = restartSandboxGateway("alpha", { deps });
-
-      expect(result).toEqual({
+    await expect(restartSandboxGateway("hermes-box", { quiet: true, deps })).resolves.toMatchObject(
+      {
         ok: true,
-        restarted: true,
         healthPassed: true,
-        forwardRecovered: true,
-      });
-      expect(console.error).not.toHaveBeenCalled();
-    } finally {
-      restore();
-    }
+      },
+    );
+    expect(deps.waitForRecoveredSandboxGateway).toHaveBeenCalledOnce();
+    expect(deps.waitForSandboxControlPlaneReady).toHaveBeenCalledExactlyOnceWith("hermes-box");
   });
 
-  it("reports the primary forward failure ahead of failed auxiliary forwards", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({
-        ensureSandboxPortForward: vi.fn(() => false),
-        ensureHermesDashboardPortForwardIfEnabled: vi.fn(() => false),
-        recoverMessagingHostForward: vi.fn(() => false),
-        recoverDeclaredAgentForwardPorts: vi.fn(() => false),
-      });
-      const result = restartSandboxGateway("alpha", { deps });
+  it("does not accept the Hermes relay closure for another agent", async () => {
+    silenceConsole();
+    const deps = baseDeps({
+      executeSandboxExecCommand: vi.fn(async () => ({
+        status: 1,
+        stdout: "",
+        stderr:
+          "Error: code: 'The service is currently unavailable', message: \"exec relay closed before the command reported an exit status\"",
+      })),
+    });
 
-      expect(result).toMatchObject({
-        ok: false,
-        failureLayer: "forward recovery failure",
-        detail:
-          "gateway health passed but the primary dashboard/API host forward could not be re-established",
-      });
-      expect(result.ok).toBe(false);
-      expect((result as Extract<typeof result, { ok: false }>).detail).not.toContain(
-        "messaging webhook",
-      );
-    } finally {
-      restore();
-    }
+    const result = await restartSandboxGateway("alpha", { quiet: true, deps });
+
+    expect(result).toMatchObject({ ok: false, failureLayer: "native agent command" });
+    expect(deps.waitForRecoveredSandboxGateway).not.toHaveBeenCalled();
   });
 
-  it("refuses terminal agents with the unsupported-agent support matrix", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({
-        getSessionAgent: () => ({
-          name: "langchain-deepagents-code",
-          displayName: "LangChain Deep Agents Code",
-          runtime: { kind: "terminal" },
-        }),
-        getSandbox: () => ({ name: "alpha", agent: "langchain-deepagents-code" }),
-      });
-      const result = restartSandboxGateway("alpha", { deps });
-
-      expect(result).toMatchObject({ ok: false, failureLayer: "unsupported agent" });
-      expect(result.ok).toBe(false);
-      const failure = result as Extract<typeof result, { ok: false }>;
-      expect(failure.detail).toContain(
-        "Agent 'langchain-deepagents-code' does not support gateway restart.",
-      );
-      expect(failure.detail).toContain("Gateway restart-supported agents: openclaw, hermes.");
-      expect(failure.detail).toContain("LangChain Deep Agents Code has no gateway runtime.");
-      const errorOutput = vi.mocked(console.error).mock.calls.join("\n");
-      expect(errorOutput).toContain(
-        "Agent 'langchain-deepagents-code' does not support gateway restart.",
-      );
-      expect(errorOutput).toContain("Gateway restart-supported agents: openclaw, hermes.");
-      expect(deps.requestGatewaySupervisorAction).not.toHaveBeenCalled();
-    } finally {
-      restore();
-    }
+  it("retains the restart diagnostic when Hermes log collection loses transport", async () => {
+    silenceConsole();
+    const execute = vi
+      .fn()
+      .mockResolvedValueOnce({ status: 1, stdout: "", stderr: "native restart failed" })
+      .mockRejectedValueOnce(new SandboxCommandTransportError("unavailable"));
+    const deps = baseDeps({
+      getSessionAgent: () => ({ name: "hermes", displayName: "Hermes Agent" }),
+      getSandbox: () => ({ name: "hermes-box", agent: "hermes" }),
+      executeSandboxExecCommand: execute,
+    });
+    await expect(restartSandboxGateway("hermes-box", { quiet: true, deps })).resolves.toEqual({
+      ok: false,
+      failureLayer: "native agent command",
+      detail: "native restart failed",
+    });
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(execute.mock.calls[1]?.[1]).toContain("tail -n");
   });
 
-  it("refuses custom agents when the explicit runtime definition is unavailable", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({
-        getSessionAgent: () => null,
-        getSandbox: () => ({ name: "alpha", agent: "custom-agent" }),
-      });
-      const result = restartSandboxGateway("alpha", { deps });
+  it("refuses Hermes restart before reload when the secret boundary fails", async () => {
+    silenceConsole();
+    const execute = vi.fn(async () => ({
+      status: 1,
+      stdout: "",
+      stderr: "[SECURITY] restart refused\nSECRET_BOUNDARY_REFUSED",
+    }));
+    const deps = baseDeps({
+      getSessionAgent: () => ({ name: "hermes", displayName: "Hermes Agent" }),
+      getSandbox: () => ({ name: "hermes-box", agent: "hermes" }),
+      executeSandboxExecCommand: execute,
+    });
 
-      expect(result).toMatchObject({ ok: false, failureLayer: "unsupported agent" });
-      expect(result.ok).toBe(false);
-      const failure = result as Extract<typeof result, { ok: false }>;
-      expect(failure.detail).toContain("Agent 'custom-agent' does not support gateway restart.");
-      expect(failure.detail).toContain("Gateway restart-supported agents: openclaw, hermes.");
-      expect(failure.detail).toContain("custom-agent agent definition could not be loaded");
-      const errorOutput = vi.mocked(console.error).mock.calls.join("\n");
-      expect(errorOutput).toContain("Agent 'custom-agent' does not support gateway restart.");
-      expect(errorOutput).toContain("Gateway restart-supported agents: openclaw, hermes.");
-      expect(deps.requestGatewaySupervisorAction).not.toHaveBeenCalled();
-    } finally {
-      restore();
-    }
+    const result = await restartSandboxGateway("hermes-box", { quiet: true, deps });
+
+    expect(result).toEqual({
+      ok: false,
+      failureLayer: "secret-boundary refusal",
+      detail: "[SECURITY] restart refused\nSECRET_BOUNDARY_REFUSED",
+    });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledWith("hermes-box", "hermes gateway restart", 210000);
   });
 
-  it("fails closed when the persisted agent lookup fails", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({
-        getSessionAgent: () => null,
-        getSandbox: () => {
-          throw new Error("registry unavailable");
-        },
-      });
-      const result = restartSandboxGateway("alpha", { deps });
+  it("reports the native OpenClaw restart failure without an authorization verdict", async () => {
+    silenceConsole();
+    const deps = baseDeps({
+      executeSandboxExecCommand: vi.fn(async () => ({
+        status: 1,
+        stdout: "",
+        stderr: "native restart failed",
+      })),
+    });
+    const result = await restartSandboxGateway("alpha", { quiet: true, deps });
 
-      expect(result).toMatchObject({
-        ok: false,
-        failureLayer: "unsupported agent",
-        detail: expect.stringContaining("Sandbox agent lookup failed: registry unavailable."),
-      });
-      expect(deps.requestGatewaySupervisorAction).not.toHaveBeenCalled();
-    } finally {
-      restore();
-    }
+    expect(result).toEqual({
+      ok: false,
+      failureLayer: "native agent command",
+      detail: "native restart failed",
+    });
+    expect(deps.waitForRecoveredSandboxGateway).not.toHaveBeenCalled();
+    expect(vi.mocked(console.error).mock.calls.join("\n")).not.toContain("authorization");
   });
 
-  it("refuses custom gateway agents without a supported restart runtime", () => {
-    const restore = silenceConsole();
-    try {
-      const deps = baseDeps({
-        getSessionAgent: () => ({
-          name: "custom-gateway",
-          displayName: "Custom Gateway Agent",
-        }),
-        getSandbox: () => ({ name: "alpha", agent: "custom-gateway" }),
-      });
-      const result = restartSandboxGateway("alpha", { deps });
+  it("waits for health after the native safe restart", async () => {
+    silenceConsole();
+    const deps = baseDeps({
+      waitForRecoveredSandboxGateway: vi.fn(async () => false),
+    });
+    const result = await restartSandboxGateway("alpha", { quiet: true, deps });
 
-      expect(result).toMatchObject({ ok: false, failureLayer: "unsupported agent" });
-      expect(result.ok).toBe(false);
-      const failure = result as Extract<typeof result, { ok: false }>;
-      expect(failure.detail).toContain("Agent 'custom-gateway' does not support gateway restart.");
-      expect(failure.detail).toContain("Gateway restart-supported agents: openclaw, hermes.");
-      expect(failure.detail).toContain(
-        "Custom Gateway Agent does not declare a supported supervisor-mediated gateway restart runtime.",
-      );
-      const errorOutput = vi.mocked(console.error).mock.calls.join("\n");
-      expect(errorOutput).toContain("Agent 'custom-gateway' does not support gateway restart.");
-      expect(errorOutput).toContain("Gateway restart-supported agents: openclaw, hermes.");
-      expect(deps.requestGatewaySupervisorAction).not.toHaveBeenCalled();
-    } finally {
-      restore();
-    }
+    expect(result).toMatchObject({ ok: false, failureLayer: "health timeout" });
+    expect(deps.waitForRecoveredSandboxGateway).toHaveBeenCalledWith("alpha", {
+      initialManagedHealthPassed: false,
+      managedProbeImpl: expect.any(Function),
+      probeImpl: expect.any(Function),
+      quiet: true,
+      timeoutSeconds: 45,
+    });
+    expect(deps.printGatewayWedgeDiagnostics).toHaveBeenCalled();
+  });
+
+  it("checks host forwards after native health passes", async () => {
+    silenceConsole();
+    const deps = baseDeps();
+    const result = await restartSandboxGateway("alpha", { quiet: true, deps });
+
+    expect(result).toEqual({
+      ok: true,
+      restarted: true,
+      healthPassed: true,
+      forwardRecovered: true,
+    });
+    expect(deps.ensureSandboxPortForward).toHaveBeenCalledWith("alpha");
+    expect(deps.recoverMessagingHostForward).toHaveBeenCalledWith("alpha", {
+      quiet: true,
+    });
+  });
+
+  it("refuses an agent without a gateway runtime", async () => {
+    silenceConsole();
+    const deps = baseDeps({
+      getSessionAgent: () => ({
+        name: "langchain-deepagents-code",
+        displayName: "LangChain Deep Agents Code",
+        runtime: { kind: "terminal" },
+      }),
+      getSandbox: () => ({ name: "alpha", agent: "langchain-deepagents-code" }),
+    });
+    const result = await restartSandboxGateway("alpha", { quiet: true, deps });
+
+    expect(result).toMatchObject({
+      ok: false,
+      failureLayer: "unsupported agent",
+    });
+    expect(deps.executeSandboxExecCommand).not.toHaveBeenCalled();
   });
 });

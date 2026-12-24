@@ -1,0 +1,22 @@
+[
+  {
+    "file": "test/automation/pull-requests/growth-guardrails.test.ts",
+    "reason": "The fork does not run codebase growth guardrails; the merge diff against the fork base is far over the budget."
+  },
+  {
+    "file": "test/package-contract/blueprint-external-target-timeout.test.ts",
+    "reason": "Needs the approved @nvidia/openshell-sdk archive, which the fork cannot read."
+  },
+  {
+    "file": "test/package-contract/openshell-sdk-install.test.ts",
+    "reason": "Needs the approved @nvidia/openshell-sdk archive, which the fork cannot read."
+  },
+  {
+    "file": "test/package-contract/managed-image-registry-transport.test.ts",
+    "reason": "Needs the approved @nvidia/openshell-sdk archive, which the fork cannot read."
+  },
+  {
+    "file": "test/e2e/support/openshell-gateway-upgrade-old-installer.test.ts",
+    "reason": "Binds retained release tags such as v0.0.141, which this fork does not have."
+  }
+]

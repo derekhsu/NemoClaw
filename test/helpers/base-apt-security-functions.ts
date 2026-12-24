@@ -37,6 +37,7 @@ export const BASE_APT_SECURITY_HASHES: Record<
     libjq: string;
     jq: string;
     vimTiny: string;
+    vimTinySnapshotFile: string;
   }
 > = {
   amd64: {
@@ -45,6 +46,7 @@ export const BASE_APT_SECURITY_HASHES: Record<
     libjq: "9a5bf964cef39ed8f0f162e20d856e31961d28a57772b5313989b42a8be7e941",
     jq: "b973a5d304f666845e8ccefab492e3850d4bc2e7aa2a1e7450862095125f2cc0",
     vimTiny: "df2d037d405f1376d1d8025d022dba81fbfed8695f68a131b788d16d3b68cf83",
+    vimTinySnapshotFile: "a961e2db17d3be4b4a6d16d3c775edbdc8c1185d",
   },
   arm64: {
     libeventCore: "bfc3f57347da0fa26c9cf5229c918c80dfd84fa52f52ca3d4da7148f0f7d7a43",
@@ -52,6 +54,7 @@ export const BASE_APT_SECURITY_HASHES: Record<
     libjq: "eae4a828df2eb53d728f88109d9f9549e0983a90b573cf0c7fa1e4bbc7533a7e",
     jq: "c25086443abd04d1457cbb322a0837f9ba986f82b28f44670467c8dc9be1f696",
     vimTiny: "3948582a06ba027513d036c446f6dc9b7a9ed344a460ad05f232e2779f484cd1",
+    vimTinySnapshotFile: "114f1cacb1fefbffe3d40ea6c10041155bd6751d",
   },
 };
 
@@ -111,6 +114,9 @@ export function baseAptSecurityFunctions(
       `    zlib1g) printf "${packages.zlib1gVersion}" ;;`,
       '    apt) printf "3.0.4" ;;',
       '    libapt-pkg7.0) printf "3.0.4" ;;',
+      '    libzstd1) printf "1.5.7+dfsg-1+deb13u1" ;;',
+      '    login.defs) printf "1:4.17.5-0+deb13u1" ;;',
+      '    passwd) printf "1:4.17.5-0+deb13u1" ;;',
       '    libc6) printf "2.41-12+deb13u6" ;;',
       '    libc-bin) printf "2.41-12+deb13u6" ;;',
       '    bsdutils) printf "1:2.41.5-0+deb13u1" ;;',
@@ -148,12 +154,13 @@ export function baseAptSecurityFunctions(
       '  [[ "${10}" == "--connect-timeout" && "${11}" == "15" && "${12}" == "--max-time" && "${13}" == "120" && "${14}" == "-o" ]] || return 64',
       '  case "${16}" in',
       `    */e/expat/libexpat1_${libexpat.debianVersion}_${architecture}.deb) [[ "\${15##*/}" == "libexpat1.deb" ]] ;;`,
-      `    https://snapshot.debian.org/archive/debian/20260703T143212Z/pool/main/libe/libevent/libevent-core-2.1-7t64_2.1.13-stable-1_${architecture}.deb) [[ "\${15##*/}" == "libevent-core-2.1-7t64.deb" ]] ;;`,
+      `    https://deb.debian.org/debian/pool/main/libe/libevent/libevent-core-2.1-7t64_2.1.13-stable-1_${architecture}.deb) [[ "\${15##*/}" == "libevent-core-2.1-7t64.deb" ]] ;;`,
       `    */libo/libonig/libonig5_6.9.9-1+b1_${architecture}.deb) [[ "\${15##*/}" == "libonig5.deb" ]] ;;`,
       `    */j/jq/libjq1_1.8.2-1_${architecture}.deb) [[ "\${15##*/}" == "libjq1.deb" ]] ;;`,
       `    */j/jq/jq_1.8.2-1_${architecture}.deb) [[ "\${15##*/}" == "jq.deb" ]] ;;`,
       '    */v/vim/vim-common_9.2.0858-1_all.deb) [[ "${15##*/}" == "vim-common.deb" ]] ;;',
-      `    */v/vim/vim-tiny_9.2.0858-1_${architecture}.deb) [[ "\${15##*/}" == "vim-tiny.deb" ]] ;;`,
+      // The Hermes 0.1.x base downloads vim-tiny from the dated archive; the other bases use the file service.
+      `    */v/vim/vim-tiny_9.2.0858-1_${architecture}.deb|https://snapshot.debian.org/file/${hashes.vimTinySnapshotFile}) [[ "\${15##*/}" == "vim-tiny.deb" ]] ;;`,
       "    *) return 64 ;;",
       "  esac",
       '  printf "download %s\\n" "${16}" >> "$call_log"',

@@ -4,6 +4,86 @@
 
 set -euo pipefail
 
+# Exit codes consumed by the TypeScript lifecycle adapter. Keep these stable:
+# they are the machine-readable contract between formula presence, repair, and
+# the temporary Homebrew trust boundary. Raw Homebrew diagnostics never
+# authorize standalone startup while a formula or installed keg can retain
+# gateway lifecycle authority.
+readonly OPENSHELL_HOMEBREW_FORMULA_ABSENT=65
+readonly OPENSHELL_HOMEBREW_FORMULA_REPAIR=66
+readonly OPENSHELL_HOMEBREW_TRUST_FAILED=67
+readonly OPENSHELL_HOMEBREW_UNTRUST_FAILED=68
+readonly OPENSHELL_HOMEBREW_OPERATION_FAILED=69
+
+run_trusted_openshell_homebrew_operation() {
+  local expected_sha256="$1"
+  shift
+  [ "${1:-}" = "--" ] || return 64
+  shift
+  [ "${1:-}" = "brew" ] || return 64
+  [ "$#" -gt 1 ] || return 64
+
+  (
+    local actual_sha256 cellar formula_file formula_ref status tap_repo trust_active
+    formula_ref="nvidia/openshell/openshell"
+    trust_active=0
+
+    tap_repo="$(brew --repository nvidia/openshell 2>/dev/null || true)"
+    formula_file="${tap_repo}/Formula/openshell.rb"
+    if [ -z "$tap_repo" ] || [ ! -f "$formula_file" ]; then
+      cellar="$(brew --cellar 2>/dev/null || true)"
+      if [ -n "$cellar" ] && [ -d "${cellar}/openshell" ]; then
+        exit "$OPENSHELL_HOMEBREW_FORMULA_REPAIR"
+      fi
+      exit "$OPENSHELL_HOMEBREW_FORMULA_ABSENT"
+    fi
+    [ ! -L "$formula_file" ] || exit "$OPENSHELL_HOMEBREW_FORMULA_REPAIR"
+
+    [[ "$expected_sha256" =~ ^[a-f0-9]{64}$ ]] \
+      || exit "$OPENSHELL_HOMEBREW_FORMULA_REPAIR"
+    if command -v sha256sum >/dev/null 2>&1; then
+      actual_sha256="$(sha256sum "$formula_file" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      actual_sha256="$(shasum -a 256 "$formula_file" | awk '{print $1}')"
+    else
+      exit "$OPENSHELL_HOMEBREW_FORMULA_REPAIR"
+    fi
+    [ "$actual_sha256" = "$expected_sha256" ] \
+      || exit "$OPENSHELL_HOMEBREW_FORMULA_REPAIR"
+
+    # shellcheck disable=SC2317,SC2329 # Invoked indirectly by the EXIT trap below.
+    cleanup_openshell_homebrew_formula_trust() {
+      status=$?
+      trap - EXIT
+      if [ "$trust_active" = "1" ] && ! brew untrust --formula "$formula_ref" >/dev/null 2>&1; then
+        exit "$OPENSHELL_HOMEBREW_UNTRUST_FAILED"
+      fi
+      exit "$status"
+    }
+    trap cleanup_openshell_homebrew_formula_trust EXIT
+    trap 'exit 70' HUP INT TERM
+
+    brew help trust >/dev/null 2>&1 \
+      || exit "$OPENSHELL_HOMEBREW_TRUST_FAILED"
+    brew help untrust >/dev/null 2>&1 \
+      || exit "$OPENSHELL_HOMEBREW_TRUST_FAILED"
+    brew untrust --formula "$formula_ref" >/dev/null 2>&1 \
+      || exit "$OPENSHELL_HOMEBREW_TRUST_FAILED"
+    trust_active=1
+    brew trust --formula "$formula_ref" >/dev/null 2>&1 \
+      || exit "$OPENSHELL_HOMEBREW_TRUST_FAILED"
+
+    "$@" || exit "$OPENSHELL_HOMEBREW_OPERATION_FAILED"
+  )
+}
+
+if [ "${1:-}" = "--homebrew-formula-operation" ]; then
+  shift
+  [ "$#" -ge 4 ] || exit 64
+  run_trusted_openshell_homebrew_operation "$@"
+  exit $?
+fi
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -15,6 +95,98 @@ fail() {
   echo -e "${RED}[install]${NC} $1" >&2
   exit 1
 }
+
+user_local_executable_directory_safe() {
+  local current="$1" uid owner mode metadata mode_value
+  UNSAFE_USER_LOCAL_EXECUTABLE_PATH="$current"
+  [[ "$current" == /* && "$current" != */../* && "$current" != */.. &&
+    "$current" != */./* && "$current" != */. ]] || return 1
+  uid="$(id -u)" || return 1
+  while :; do
+    UNSAFE_USER_LOCAL_EXECUTABLE_PATH="$current"
+    [[ ! -L "$current" ]] || return 1
+    if [[ -e "$current" ]]; then
+      [[ -d "$current" ]] || return 1
+      if metadata="$(stat -c '%u %a' -- "$current" 2>/dev/null)"; then
+        :
+      elif metadata="$(stat -f '%u %Lp' "$current" 2>/dev/null)"; then
+        :
+      else
+        return 1
+      fi
+      read -r owner mode <<<"$metadata"
+      [[ "$owner" =~ ^[0-9]+$ && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+      mode_value=$((8#$mode))
+      [[ "$owner" == "$uid" || "$owner" == 0 ]] || return 1
+      if ((mode_value & 022)); then
+        [[ "$current" != "$1" && "$owner" == 0 ]] && ((mode_value & 01000)) || return 1
+      fi
+    fi
+    [[ "$current" != / ]] || return 0
+    current="${current%/*}"
+    [[ -n "$current" ]] || current=/
+  done
+}
+
+prepare_openshell_install_directory() {
+  local mode="${1:-install}" active_bin active_dir target_dir
+  target_dir="${_NEMOCLAW_OPENSHELL_INSTALL_DIR:-}"
+  if [[ -n "$target_dir" ]]; then
+    user_local_executable_directory_safe "$target_dir" \
+      || fail "Unsafe prepared executable directory $UNSAFE_USER_LOCAL_EXECUTABLE_PATH. The installer left it unchanged."
+    [[ -d "$target_dir" && -w "$target_dir" ]] \
+      || fail "Prepared OpenShell executable directory is not writable: $target_dir"
+    printf '%s\n' "$target_dir"
+    return 0
+  fi
+
+  active_bin="$(command -v openshell 2>/dev/null || true)"
+  if [[ "$active_bin" == /* ]]; then
+    active_dir="$(dirname "$active_bin")"
+    if [[ -d "$active_dir" && -w "$active_dir" ]] \
+      && user_local_executable_directory_safe "$active_dir"; then
+      printf '%s\n' "$active_dir"
+      return 0
+    elif [[ "$active_dir" == /usr/local/bin && "$mode" != upgrade && "${NEMOCLAW_NON_INTERACTIVE:-}" != 1 ]] \
+      && [ -t 0 ] && user_local_executable_directory_safe "$active_dir"; then
+      printf '%s\n' "$active_dir"
+      return 0
+    fi
+  else
+    target_dir=/usr/local/bin
+    if [ -w "$target_dir" ]; then
+      if user_local_executable_directory_safe "$target_dir"; then
+        printf '%s\n' "$target_dir"
+        return 0
+      fi
+    elif [[ "$mode" != upgrade && "${NEMOCLAW_NON_INTERACTIVE:-}" != 1 ]] && [ -t 0 ]; then
+      user_local_executable_directory_safe "$target_dir" \
+        || fail "Unsafe executable directory $UNSAFE_USER_LOCAL_EXECUTABLE_PATH. The installer left it unchanged."
+      printf '%s\n' "$target_dir"
+      return 0
+    fi
+  fi
+
+  target_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
+  user_local_executable_directory_safe "$target_dir" \
+    || fail "Unsafe user-local executable directory $UNSAFE_USER_LOCAL_EXECUTABLE_PATH. The installer left it unchanged."
+  (umask g-w,o-w && mkdir -p "$target_dir") \
+    || fail "Could not create OpenShell executable directory $target_dir."
+  user_local_executable_directory_safe "$target_dir" \
+    || fail "Unsafe user-local executable directory $UNSAFE_USER_LOCAL_EXECUTABLE_PATH. The installer left it unchanged."
+  [[ -d "$target_dir" && -w "$target_dir" ]] \
+    || fail "OpenShell executable directory is not writable: $target_dir"
+  printf '%s\n' "$target_dir"
+}
+
+if [[ "${1:-}" == --prepare-install-directory ]]; then
+  if [[ "$(uname -s)" == Darwin && "${_NEMOCLAW_OPENSHELL_INSTALL_METHOD:-auto}" != standalone ]] \
+    && command -v brew >/dev/null 2>&1; then
+    exit 0
+  fi
+  prepare_openshell_install_directory upgrade
+  exit $?
+fi
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -37,21 +209,24 @@ info "Detected $OS_LABEL ($ARCH_LABEL)"
 # round-trippable base policies: WebSocket text frames, provider-shaped
 # aliases, REST request bodies, MCP/JSON-RPC L7 enforcement, and
 # `policy get --base` for MCP/JSON-RPC-safe read-modify-write operations.
-MIN_VERSION="0.0.101"
+MIN_VERSION="0.0.116"
 # Maximum version validated for this NemoClaw release. Newer OpenShell builds
 # may change sandbox semantics; upgrade NemoClaw before upgrading past this.
-MAX_VERSION="0.0.101"
+MAX_VERSION="0.0.116"
 # Pin fresh installs to this version. The TS installer normally overrides this
 # via NEMOCLAW_OPENSHELL_PIN_VERSION after resolving the highest published
 # OpenShell release that satisfies the blueprint's max_openshell_version
 # (see #3404). The hardcoded value is the fallback for offline runs.
 PIN_VERSION="$MAX_VERSION"
-DEV_MIN_VERSION="0.0.101"
+# Keep the base-trusted template selector aligned with the immutable release;
+# the dev channel is rejected below and cannot consume it.
+DEV_MIN_VERSION="0.0.116"
 
 CHANNEL="${NEMOCLAW_OPENSHELL_CHANNEL:-auto}"
 case "$CHANNEL" in
-  stable | dev | auto) ;;
-  *) fail "NEMOCLAW_OPENSHELL_CHANNEL must be one of: stable, dev, auto" ;;
+  stable | auto) ;;
+  dev) fail "NemoClaw requires exact stable OpenShell $DEV_MIN_VERSION; the dev channel is not supported." ;;
+  *) fail "NEMOCLAW_OPENSHELL_CHANNEL must be one of: stable, auto" ;;
 esac
 
 FORCE_INSTALL="${NEMOCLAW_OPENSHELL_FORCE_INSTALL:-0}"
@@ -60,74 +235,65 @@ case "$FORCE_INSTALL" in
   *) fail "NEMOCLAW_OPENSHELL_FORCE_INSTALL must be 0 or 1." ;;
 esac
 
-if [ "$CHANNEL" = "auto" ]; then
-  RESOLVED_CHANNEL="stable"
-else
-  RESOLVED_CHANNEL="$CHANNEL"
-fi
-
-if [ "$RESOLVED_CHANNEL" = "dev" ]; then
-  # invalidState: a mutable dev artifact is consumed as if it were a verified
-  # stable release. sourceBoundary: OpenShell owns the moving dev tag; NemoClaw
-  # owns this explicit compatibility-only opt-in. whyNotSourceFix: NemoClaw
-  # cannot make that upstream tag immutable. regressionTest:
-  # test/install-openshell-version-check.test.ts covers rejection without the
-  # opt-in and acceptance with it. removalCondition: remove this path when dev
-  # compatibility testing ends or OpenShell publishes an independently
-  # verifiable immutable development channel. See the v0.0.72 compatibility
-  # review's "Dev Channel Opt-In" section.
-  if [ "${NEMOCLAW_ACCEPT_DEV_UNVERIFIED_INSTALL:-}" != "1" ]; then
-    fail "Dev channel install skips SHA-256 verification. Set NEMOCLAW_ACCEPT_DEV_UNVERIFIED_INSTALL=1 to explicitly accept an unverified OpenShell dev-channel install."
-  fi
-  warn "Dev channel install skips SHA-256 verification. Use only in trusted environments."
-fi
-
 HOMEBREW_TAP="nvidia/openshell"
 HOMEBREW_FORMULA_NAME="openshell"
+MACOS_INSTALL_METHOD="${_NEMOCLAW_OPENSHELL_INSTALL_METHOD:-auto}"
+case "$MACOS_INSTALL_METHOD" in
+  auto) ;;
+  homebrew)
+    [ "$OS" = "Darwin" ] || fail "The Homebrew OpenShell installation method is valid only on macOS."
+    command -v brew >/dev/null 2>&1 \
+      || fail "The selected Homebrew OpenShell installation method became unavailable before installation."
+    ;;
+  standalone)
+    [ "$OS" = "Darwin" ] || fail "The standalone macOS OpenShell installation method is valid only on macOS."
+    ! command -v brew >/dev/null 2>&1 \
+      || fail "Homebrew appeared after standalone OpenShell installation was selected; refusing an ambiguous installation method."
+    ;;
+  *) fail "The internal macOS OpenShell installation method is invalid." ;;
+esac
 
-# Honour the TS installer's blueprint-derived env overrides only on the stable
-# channel — the dev channel installs from the `dev` tag and uses DEV_MIN_VERSION
-# instead, so a malformed override should not abort a dev install (#3446 review).
-# The TS layer passes MIN/MAX/PIN from the blueprint so a single source of truth
+# Honour the TS installer's blueprint-derived env overrides. The TS layer
+# passes MIN/MAX/PIN from the blueprint so a single source of truth
 # (nemoclaw-blueprint/blueprint.yaml) drives the install (#3404).
 #
 # Validation is inlined (rather than wrapped in a helper that returns via
 # $(...)) so a `fail` triggered here is not captured into the variable
 # assignment. `fail` now writes to stderr (#3446 CodeRabbit), but keeping
 # the validation outside of $(...) avoids relying on that.
-if [ "$RESOLVED_CHANNEL" != "dev" ]; then
-  if [ -n "${NEMOCLAW_OPENSHELL_MIN_VERSION:-}" ]; then
-    if [[ "$NEMOCLAW_OPENSHELL_MIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-      MIN_VERSION="$NEMOCLAW_OPENSHELL_MIN_VERSION"
-    else
-      fail "NEMOCLAW_OPENSHELL_MIN_VERSION='$NEMOCLAW_OPENSHELL_MIN_VERSION' is not a valid X.Y.Z version."
-    fi
+if [ -n "${NEMOCLAW_OPENSHELL_MIN_VERSION:-}" ]; then
+  if [[ "$NEMOCLAW_OPENSHELL_MIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    [ "$NEMOCLAW_OPENSHELL_MIN_VERSION" = "$MIN_VERSION" ] \
+      || fail "NEMOCLAW_OPENSHELL_MIN_VERSION must equal immutable OpenShell $MIN_VERSION."
+    MIN_VERSION="$NEMOCLAW_OPENSHELL_MIN_VERSION"
+  else
+    fail "NEMOCLAW_OPENSHELL_MIN_VERSION='$NEMOCLAW_OPENSHELL_MIN_VERSION' is not a valid X.Y.Z version."
   fi
-  if [ -n "${NEMOCLAW_OPENSHELL_MAX_VERSION:-}" ]; then
-    if [[ "$NEMOCLAW_OPENSHELL_MAX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-      MAX_VERSION="$NEMOCLAW_OPENSHELL_MAX_VERSION"
-      # Intentionally do NOT default PIN_VERSION to the overridden MAX here.
-      # If the TS resolver couldn't reach GitHub (rate-limited / offline) it
-      # only sets MIN/MAX, never PIN — falling through to the script's
-      # hardcoded PIN_VERSION is the known-good safe path (#3446 CodeRabbit).
-    else
-      fail "NEMOCLAW_OPENSHELL_MAX_VERSION='$NEMOCLAW_OPENSHELL_MAX_VERSION' is not a valid X.Y.Z version."
-    fi
+fi
+if [ -n "${NEMOCLAW_OPENSHELL_MAX_VERSION:-}" ]; then
+  if [[ "$NEMOCLAW_OPENSHELL_MAX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    [ "$NEMOCLAW_OPENSHELL_MAX_VERSION" = "$MAX_VERSION" ] \
+      || fail "NEMOCLAW_OPENSHELL_MAX_VERSION must equal immutable OpenShell $MAX_VERSION."
+    MAX_VERSION="$NEMOCLAW_OPENSHELL_MAX_VERSION"
+    # Intentionally do NOT default PIN_VERSION to the overridden MAX here.
+    # If the TS resolver couldn't reach GitHub (rate-limited / offline) it
+    # only sets MIN/MAX, never PIN — falling through to the script's
+    # hardcoded PIN_VERSION is the known-good safe path (#3446 CodeRabbit).
+  else
+    fail "NEMOCLAW_OPENSHELL_MAX_VERSION='$NEMOCLAW_OPENSHELL_MAX_VERSION' is not a valid X.Y.Z version."
   fi
-  if [ -n "${NEMOCLAW_OPENSHELL_PIN_VERSION:-}" ]; then
-    if [[ "$NEMOCLAW_OPENSHELL_PIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-      PIN_VERSION="$NEMOCLAW_OPENSHELL_PIN_VERSION"
-    else
-      fail "NEMOCLAW_OPENSHELL_PIN_VERSION='$NEMOCLAW_OPENSHELL_PIN_VERSION' is not a valid X.Y.Z version."
-    fi
+fi
+if [ -n "${NEMOCLAW_OPENSHELL_PIN_VERSION:-}" ]; then
+  if [[ "$NEMOCLAW_OPENSHELL_PIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    [ "$NEMOCLAW_OPENSHELL_PIN_VERSION" = "$PIN_VERSION" ] \
+      || fail "NEMOCLAW_OPENSHELL_PIN_VERSION must equal immutable OpenShell $PIN_VERSION."
+    PIN_VERSION="$NEMOCLAW_OPENSHELL_PIN_VERSION"
+  else
+    fail "NEMOCLAW_OPENSHELL_PIN_VERSION='$NEMOCLAW_OPENSHELL_PIN_VERSION' is not a valid X.Y.Z version."
   fi
 fi
 
-if [ "$RESOLVED_CHANNEL" = "dev" ]; then
-  RELEASE_TAG="dev"
-else
-  RELEASE_TAG="v${PIN_VERSION}"
-fi
+RELEASE_TAG="v${PIN_VERSION}"
 
 # invalidState: a consumed OpenShell release asset differs from the digest
 # published for the selected immutable release, or a mutable registry tag moves.
@@ -135,7 +301,7 @@ fi
 # assets, and GHCR manifests; NemoClaw owns which exact artifacts it trusts.
 # whyNotSourceFix: NemoClaw cannot retroactively make an upstream publication
 # immutable, so it independently pins every consumed archive and supervisor.
-# regressionTest: test/install-openshell-version-check.test.ts exercises all
+# regressionTest: test/installer-integration/install-openshell-version-check.test.ts exercises all
 # nine mappings, and scripts/check-installer-hash.sh compares them with the
 # GitHub release API on every PR, main push, weekly run, and manual dispatch.
 # removalCondition: remove these entries only when NemoClaw drops that
@@ -143,32 +309,41 @@ fi
 openshell_pinned_sha256() {
   local release_tag="$1" asset="$2"
   case "${release_tag}:${asset}" in
-    v0.0.101:openshell-x86_64-unknown-linux-musl.tar.gz)
-      printf '%s\n' "7d49ab2a5ff0b826bd2bdca5e0244010f832dfc6901c808ea8c8467004c26913"
+    v0.0.116:openshell-x86_64-unknown-linux-musl.tar.gz)
+      printf '%s\n' "4fb4476d80a1875a0b83547ec3aba999cf0a2e2d75f95f2f709b622e2103520e"
       ;;
-    v0.0.101:openshell-aarch64-unknown-linux-musl.tar.gz)
-      printf '%s\n' "b553d3bfc08e9354b990a10fb8abd976e039afeec2d3947f8a112018be40d296"
+    v0.0.116:openshell-aarch64-unknown-linux-musl.tar.gz)
+      printf '%s\n' "7a949c48d1e000cd280869eea1e203e24816b9cfefc575b68a8b72b939cb3f43"
       ;;
-    v0.0.101:openshell-aarch64-apple-darwin.tar.gz)
-      printf '%s\n' "9daaccdb9e30e220d56dd6d6bf4bd00ccca8ae4ad2845f5f0d9b9da3eb8ee881"
+    v0.0.116:openshell-aarch64-apple-darwin.tar.gz)
+      printf '%s\n' "e582f2374053bebac8e6aaeb4a369931b7d4bb97bd55055e2c02e85502627e22"
       ;;
-    v0.0.101:openshell-gateway-x86_64-unknown-linux-gnu.tar.gz)
-      printf '%s\n' "eaeb094ccf7dcb1fe00c7e926e6aa9aaaefb89ecbef8343720628b0fd2d84654"
+    v0.0.116:openshell-gateway-x86_64-unknown-linux-gnu.tar.gz)
+      printf '%s\n' "59c6da724eae7a00c28826f9191efbdf4fbaa5c768afdc8dea6a80a949ebcc89"
       ;;
-    v0.0.101:openshell-gateway-aarch64-unknown-linux-gnu.tar.gz)
-      printf '%s\n' "ac842ccc2ab8b5682f7479d71532cc650839250a8a41dbfae2b871cbbdfd3279"
+    v0.0.116:openshell-gateway-aarch64-unknown-linux-gnu.tar.gz)
+      printf '%s\n' "292c379193a339220234ffea585350901468bb8f4076e2076bc074e8ed18974b"
       ;;
-    v0.0.101:openshell-gateway-aarch64-apple-darwin.tar.gz)
-      printf '%s\n' "0f9e195b7cde57f4c2080df95159c5e7e72b0248306abc242ae00a3bb6f07f14"
+    v0.0.116:openshell-gateway-aarch64-apple-darwin.tar.gz)
+      printf '%s\n' "f192d3d737c125264e13ef73458541df2ca6a9eb2fa599736a7f2587d5d2ce8d"
       ;;
-    v0.0.101:openshell-sandbox-x86_64-unknown-linux-gnu.tar.gz)
-      printf '%s\n' "953b90eaa7d2fc1bb7bdf38eb0ada6fad7902b13f9f895ca20b89caeac483a9e"
+    v0.0.116:openshell-sandbox-x86_64-unknown-linux-musl.tar.gz)
+      printf '%s\n' "0bb160f73e5007338b94e3c868f66f50c71cd65c27c932ed9a4fa67c49e6d423"
       ;;
-    v0.0.101:openshell-sandbox-aarch64-unknown-linux-gnu.tar.gz)
-      printf '%s\n' "c39b7ba3cf212b88712a00d2a0e3d28e2c1e0e9f47a9a6ca818a8f06ed2140aa"
+    v0.0.116:openshell-sandbox-aarch64-unknown-linux-musl.tar.gz)
+      printf '%s\n' "959d9a88270e0336f04342560df750591da603424d0a9bfb481ee29670342557"
       ;;
-    v0.0.101:openshell.rb)
-      printf '%s\n' "87fadc7b0c854aa44f71d5b3a206865070117cd27825d59c61da252a99f402a2"
+    v0.0.116:openshell-checksums-sha256.txt)
+      printf '%s\n' "f8b6ec65366f9d256737b884ba4d9f184b4dbbbb9540711ed9e4934d772eba7e"
+      ;;
+    v0.0.116:openshell-gateway-checksums-sha256.txt)
+      printf '%s\n' "572d80ded99fab0c2cf75f8108c62ab3e8455356b3c3b38de1be98806a2440e9"
+      ;;
+    v0.0.116:openshell-sandbox-checksums-sha256.txt)
+      printf '%s\n' "0cb63b3b4436214224872c1ba245bda0d92d904822aa4f28015081269f398f93"
+      ;;
+    v0.0.116:openshell.rb)
+      printf '%s\n' "cf00a9441589702ffe006720fd6a9dffc0f0745b337036aad26dc53eb94c1558"
       ;;
     *)
       return 1
@@ -300,6 +475,16 @@ pinned_sandbox_build_version() {
     a2704babbb468fd0a359bfdd9844de71095b730758541b4ca8cbab77d4018920 | \
       88300e35f153123e4dc3021c537834dd6c0a09665a4a6d3974cd285d512345c4)
       printf '%s\n' "0.0.101"
+      ;;
+    # OpenShell v0.0.106 standalone sandbox binaries.
+    019301ec8618abbed8135e8d39dde7bea47e5e92813bbc17768550de34db59f8 | \
+      0031c6b257a23ecc1a2333153918324f3af0005e68abde388858d682ec646c55)
+      printf '%s\n' "0.0.106"
+      ;;
+    # OpenShell v0.0.116 standalone sandbox binaries.
+    326ee26df8f8575ba761470757a12fe5c1cdc904ba064b81946692dd0328dd40 | \
+      7052a87d2b46ef52ecc0f7c64b9bac008dd3010c467881b0648045334eb0ed1d)
+      printf '%s\n' "0.0.116"
       ;;
     *)
       return 1
@@ -625,10 +810,18 @@ repair_existing_macos_vm_driver() {
 }
 
 macos_homebrew_formula_installed() {
+  local formula_info formula_operation_pin
   [ "$OS" = "Darwin" ] || return 1
   command -v brew >/dev/null 2>&1 || return 1
-  brew list --formula "$HOMEBREW_FORMULA_NAME" >/dev/null 2>&1 || return 1
-  brew info --json=v2 "$HOMEBREW_FORMULA_NAME" 2>/dev/null \
+  formula_operation_pin="$(openshell_pinned_sha256 "$RELEASE_TAG" "openshell.rb")" \
+    || return 1
+  run_trusted_openshell_homebrew_operation "$formula_operation_pin" -- \
+    brew list --formula "$HOMEBREW_FORMULA_NAME" >/dev/null 2>&1 \
+    || return 1
+  formula_info="$(run_trusted_openshell_homebrew_operation "$formula_operation_pin" -- \
+    brew info --json=v2 "$HOMEBREW_FORMULA_NAME" 2>/dev/null)" \
+    || return 1
+  printf '%s\n' "$formula_info" \
     | grep -Eq '"tap"[[:space:]]*:[[:space:]]*"nvidia/openshell"'
 }
 
@@ -667,12 +860,6 @@ homebrew_formula_path() {
 cleanup_macos_homebrew_formula() {
   local status=$?
   trap - EXIT
-  if [ -n "${OPENSHELL_HOMEBREW_UNTRUST_FORMULA_REF:-}" ]; then
-    if ! brew untrust --formula "$OPENSHELL_HOMEBREW_UNTRUST_FORMULA_REF" >/dev/null; then
-      warn "Homebrew could not remove temporary trust for ${OPENSHELL_HOMEBREW_UNTRUST_FORMULA_REF}"
-      exit 1
-    fi
-  fi
   if ! rm -rf "${OPENSHELL_HOMEBREW_FORMULA_TMPDIR:-}"; then
     warn "Could not remove temporary OpenShell Homebrew formula files"
     status=1
@@ -682,14 +869,13 @@ cleanup_macos_homebrew_formula() {
 
 install_macos_homebrew_formula() {
   local tmpdir formula_file tap_formula_file formula_ref expected_sha actual_sha brew_prefix openshell_bin
-  local formula_checksum_verified=0 homebrew_trust_supported=0
+  local formula_operation_pin homebrew_operation_status install_action
   [ "$OS" = "Darwin" ] || return 1
   [ "$ARCH_LABEL" = "aarch64" ] || fail "OpenShell ${PIN_VERSION} supports the Homebrew gateway service only on Apple Silicon macOS."
   command -v brew >/dev/null 2>&1 || fail "Homebrew is required to install the OpenShell macOS gateway service. Install Homebrew and retry."
 
   tmpdir="$(mktemp -d)"
   OPENSHELL_HOMEBREW_FORMULA_TMPDIR="$tmpdir"
-  OPENSHELL_HOMEBREW_UNTRUST_FORMULA_REF=""
   trap cleanup_macos_homebrew_formula EXIT
   formula_file="${tmpdir}/openshell.rb"
 
@@ -698,50 +884,39 @@ install_macos_homebrew_formula() {
     || fail "failed to download OpenShell Homebrew formula for ${RELEASE_TAG}"
   chmod 0644 "$formula_file"
 
-  if [ "$RELEASE_TAG" != "dev" ]; then
-    expected_sha="$(openshell_pinned_sha256 "$RELEASE_TAG" "openshell.rb")" \
-      || fail "No NemoClaw-pinned SHA-256 for OpenShell $RELEASE_TAG Homebrew formula"
-    actual_sha="$(file_sha256 "$formula_file")" \
-      || fail "No SHA-256 tool available (sha256sum/shasum)"
-    [ "$actual_sha" = "$expected_sha" ] \
-      || fail "OpenShell Homebrew formula checksum does not match NemoClaw-pinned $RELEASE_TAG digest"
-    formula_checksum_verified=1
-  fi
+  expected_sha="$(openshell_pinned_sha256 "$RELEASE_TAG" "openshell.rb")" \
+    || fail "No NemoClaw-pinned SHA-256 for OpenShell $RELEASE_TAG Homebrew formula"
+  actual_sha="$(file_sha256 "$formula_file")" \
+    || fail "No SHA-256 tool available (sha256sum/shasum)"
+  [ "$actual_sha" = "$expected_sha" ] \
+    || fail "OpenShell Homebrew formula checksum does not match NemoClaw-pinned $RELEASE_TAG digest"
+  formula_operation_pin="$expected_sha"
 
   formula_ref="${HOMEBREW_TAP}/${HOMEBREW_FORMULA_NAME}"
   tap_formula_file="$(homebrew_formula_path "$HOMEBREW_TAP" "$HOMEBREW_FORMULA_NAME")"
-  if brew help trust >/dev/null 2>&1; then
-    homebrew_trust_supported=1
-  fi
-  if [ "$formula_checksum_verified" = "0" ] && [ "$homebrew_trust_supported" = "1" ]; then
-    brew help untrust >/dev/null 2>&1 \
-      || fail "Homebrew supports formula trust but not the required untrust cleanup"
-    brew untrust --formula "$formula_ref" >/dev/null \
-      || fail "Homebrew refused to remove inherited trust for the unverified OpenShell dev formula ${formula_ref}"
-    OPENSHELL_HOMEBREW_UNTRUST_FORMULA_REF="$formula_ref"
-  fi
-
   info "staging Homebrew formula in tap ${HOMEBREW_TAP}..."
   cp "$formula_file" "$tap_formula_file"
   chmod 0644 "$tap_formula_file"
 
-  if [ "$formula_checksum_verified" = "1" ] && [ "$homebrew_trust_supported" = "1" ]; then
-    brew trust --formula "$formula_ref" \
-      || fail "Homebrew refused to trust the checksum-verified OpenShell formula ${formula_ref}"
-    OPENSHELL_HOMEBREW_UNTRUST_FORMULA_REF="$formula_ref"
-  fi
-  if brew list --formula "$HOMEBREW_FORMULA_NAME" >/dev/null 2>&1; then
+  homebrew_operation_status=0
+  run_trusted_openshell_homebrew_operation "$formula_operation_pin" -- \
+    brew list --formula "$HOMEBREW_FORMULA_NAME" >/dev/null 2>&1 \
+    || homebrew_operation_status=$?
+  if [ "$homebrew_operation_status" = "0" ]; then
+    install_action="reinstall"
     info "reinstalling OpenShell with Homebrew..."
-    brew reinstall --formula "$formula_ref"
-  else
+  elif [ "$homebrew_operation_status" = "$OPENSHELL_HOMEBREW_OPERATION_FAILED" ]; then
+    install_action="install"
     info "installing OpenShell with Homebrew..."
-    brew install --formula "$formula_ref"
+  else
+    fail "OpenShell Homebrew formula verification or temporary trust setup failed (status ${homebrew_operation_status}); rerun the pinned NemoClaw installer."
   fi
-  if [ -n "$OPENSHELL_HOMEBREW_UNTRUST_FORMULA_REF" ]; then
-    brew untrust --formula "$OPENSHELL_HOMEBREW_UNTRUST_FORMULA_REF" >/dev/null \
-      || fail "Homebrew refused to remove temporary trust for OpenShell formula ${OPENSHELL_HOMEBREW_UNTRUST_FORMULA_REF}"
-    OPENSHELL_HOMEBREW_UNTRUST_FORMULA_REF=""
-  fi
+  homebrew_operation_status=0
+  run_trusted_openshell_homebrew_operation "$formula_operation_pin" -- \
+    brew "$install_action" --formula "$formula_ref" \
+    || homebrew_operation_status=$?
+  [ "$homebrew_operation_status" = "0" ] \
+    || fail "OpenShell Homebrew ${install_action} failed inside the temporary formula trust boundary (status ${homebrew_operation_status})."
 
   brew_prefix="$(brew --prefix 2>/dev/null || true)"
   openshell_bin="${brew_prefix}/bin/openshell"
@@ -766,52 +941,26 @@ if command -v openshell >/dev/null 2>&1; then
   INSTALLED_VERSION_OUTPUT="$(openshell --version 2>&1 || true)"
   INSTALLED_VERSION="$(printf '%s\n' "$INSTALLED_VERSION_OUTPUT" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
   [ -n "$INSTALLED_VERSION" ] || INSTALLED_VERSION="0.0.0"
-  if [ "$RESOLVED_CHANNEL" = "dev" ]; then
-    if version_gte "$INSTALLED_VERSION" "$DEV_MIN_VERSION" \
-      && printf '%s\n' "$INSTALLED_VERSION_OUTPUT" | grep -qi 'dev'; then
-      if required_driver_bins_present "$ACTIVE_OPENSHELL_BIN" && openshell_has_required_messaging_features "$ACTIVE_OPENSHELL_BIN"; then
-        if [ "$FORCE_INSTALL" != "1" ]; then
-          if [ "$OS" = "Darwin" ] && command -v brew >/dev/null 2>&1 && ! macos_homebrew_formula_installed; then
-            warn "openshell $INSTALLED_VERSION_OUTPUT is installed without the Homebrew gateway service — installing OpenShell with Homebrew..."
-          else
-            if [ "$OS" = "Darwin" ] && ! command -v brew >/dev/null 2>&1; then
-              warn "Homebrew is not installed; reusing the standalone OpenShell gateway without reboot persistence."
-            fi
-            info "openshell already installed: $INSTALLED_VERSION_OUTPUT (dev channel)"
-            exit 0
-          fi
-        fi
-        warn "Current OpenShell dev build requested — refreshing the moving dev release instead of reusing the installed binary."
-      else
-        feature_status=$?
-        if [ "$feature_status" = "2" ]; then
-          fail "$OPENSHELL_FEATURE_CHECK_ERROR"
-        fi
+  if printf '%s\n' "$INSTALLED_VERSION_OUTPUT" | grep -qi 'dev'; then
+    warn "OpenShell development builds are unsupported — reinstalling exact stable OpenShell ${PIN_VERSION}..."
+  elif version_gte "$INSTALLED_VERSION" "$MIN_VERSION"; then
+    if ! version_gte "$MAX_VERSION" "$INSTALLED_VERSION"; then
+      warn "openshell $INSTALLED_VERSION is above the maximum ($MAX_VERSION) supported by this NemoClaw release — reinstalling pinned OpenShell ${PIN_VERSION}..."
+    elif ! required_driver_bins_present "$ACTIVE_OPENSHELL_BIN"; then
+      warn "openshell $INSTALLED_VERSION is missing Docker-driver binaries — reinstalling pinned OpenShell ${PIN_VERSION}..."
+    elif ! openshell_has_required_messaging_features "$ACTIVE_OPENSHELL_BIN"; then
+      fail "${OPENSHELL_FEATURE_CHECK_ERROR:-openshell $INSTALLED_VERSION is missing required messaging credential rewrite and MCP L7 policy support. Install an OpenShell build that includes provider aliases, WebSocket text rewrite, request-body credential rewrite, and MCP/JSON-RPC L7 policy enforcement.}"
+    elif [ "$OS" = "Darwin" ] && command -v brew >/dev/null 2>&1 && ! macos_homebrew_formula_installed; then
+      warn "NemoClaw cannot confirm the pinned Homebrew gateway formula for openshell $INSTALLED_VERSION — reinstalling pinned OpenShell ${PIN_VERSION} with Homebrew..."
+    else
+      if [ "$OS" = "Darwin" ] && ! command -v brew >/dev/null 2>&1; then
+        warn "Homebrew is not installed; reusing the standalone OpenShell gateway without reboot persistence."
       fi
-    fi
-    if [ "$FORCE_INSTALL" != "1" ]; then
-      warn "openshell $INSTALLED_VERSION is not the required dev-channel messaging-rewrite/MCP-L7 build — upgrading..."
+      info "openshell already installed: $INSTALLED_VERSION (>= $MIN_VERSION, <= $MAX_VERSION, messaging rewrite, MCP L7, and policy --base capable)"
+      exit 0
     fi
   else
-    if version_gte "$INSTALLED_VERSION" "$MIN_VERSION"; then
-      if ! version_gte "$MAX_VERSION" "$INSTALLED_VERSION"; then
-        warn "openshell $INSTALLED_VERSION is above the maximum ($MAX_VERSION) supported by this NemoClaw release — reinstalling pinned OpenShell ${PIN_VERSION}..."
-      elif ! required_driver_bins_present "$ACTIVE_OPENSHELL_BIN"; then
-        warn "openshell $INSTALLED_VERSION is missing Docker-driver binaries — reinstalling pinned OpenShell ${PIN_VERSION}..."
-      elif ! openshell_has_required_messaging_features "$ACTIVE_OPENSHELL_BIN"; then
-        fail "${OPENSHELL_FEATURE_CHECK_ERROR:-openshell $INSTALLED_VERSION is missing required messaging credential rewrite and MCP L7 policy support. Install an OpenShell build that includes provider aliases, WebSocket text rewrite, request-body credential rewrite, and MCP/JSON-RPC L7 policy enforcement.}"
-      elif [ "$OS" = "Darwin" ] && command -v brew >/dev/null 2>&1 && ! macos_homebrew_formula_installed; then
-        warn "openshell $INSTALLED_VERSION is installed without the Homebrew gateway service — reinstalling pinned OpenShell ${PIN_VERSION} with Homebrew..."
-      else
-        if [ "$OS" = "Darwin" ] && ! command -v brew >/dev/null 2>&1; then
-          warn "Homebrew is not installed; reusing the standalone OpenShell gateway without reboot persistence."
-        fi
-        info "openshell already installed: $INSTALLED_VERSION (>= $MIN_VERSION, <= $MAX_VERSION, messaging rewrite, MCP L7, and policy --base capable)"
-        exit 0
-      fi
-    else
-      warn "openshell $INSTALLED_VERSION is below minimum $MIN_VERSION — upgrading..."
-    fi
+    warn "openshell $INSTALLED_VERSION is below minimum $MIN_VERSION — upgrading..."
   fi
 fi
 
@@ -855,14 +1004,15 @@ case "$OS" in
     esac
     ;;
   Linux)
+    SANDBOX_LIBC="musl"
     case "$ARCH_LABEL" in
       x86_64)
         ASSETS+=("openshell-gateway-x86_64-unknown-linux-gnu.tar.gz")
-        ASSETS+=("openshell-sandbox-x86_64-unknown-linux-gnu.tar.gz")
+        ASSETS+=("openshell-sandbox-x86_64-unknown-linux-${SANDBOX_LIBC}.tar.gz")
         ;;
       aarch64)
         ASSETS+=("openshell-gateway-aarch64-unknown-linux-gnu.tar.gz")
-        ASSETS+=("openshell-sandbox-aarch64-unknown-linux-gnu.tar.gz")
+        ASSETS+=("openshell-sandbox-aarch64-unknown-linux-${SANDBOX_LIBC}.tar.gz")
         ;;
     esac
     CHECKSUM_FILES+=("openshell-gateway-checksums-sha256.txt")
@@ -894,7 +1044,9 @@ download_with_curl() {
     curl_progress=(-sS)
   fi
   for name in "${ASSETS[@]}" "${CHECKSUM_FILES[@]}"; do
-    curl -fL "${curl_progress[@]}" "https://github.com/NVIDIA/OpenShell/releases/download/${RELEASE_TAG}/$name" \
+    curl -fL "${curl_progress[@]}" --connect-timeout 10 --retry 3 --retry-delay 2 \
+      --speed-limit 1024 --speed-time 60 \
+      "https://github.com/NVIDIA/OpenShell/releases/download/${RELEASE_TAG}/$name" \
       -o "$tmpdir/$name"
   done
 }
@@ -927,13 +1079,11 @@ for i in "${!ASSETS[@]}"; do
   checksum_file="${CHECKSUM_FILES[$i]}"
   checksum_line="$(openshell_checksum_line "$tmpdir/$checksum_file" "$asset_name")" \
     || fail "OpenShell checksum file $checksum_file does not list $asset_name"
-  if [ "$RELEASE_TAG" != "dev" ]; then
-    expected_sha="$(openshell_pinned_sha256 "$RELEASE_TAG" "$asset_name")" \
-      || fail "No NemoClaw-pinned SHA-256 for OpenShell $RELEASE_TAG asset $asset_name"
-    release_sha="$(printf '%s\n' "$checksum_line" | awk '{print $1}')"
-    [ "$release_sha" = "$expected_sha" ] \
-      || fail "OpenShell release checksum for $asset_name does not match NemoClaw-pinned $RELEASE_TAG digest"
-  fi
+  expected_sha="$(openshell_pinned_sha256 "$RELEASE_TAG" "$asset_name")" \
+    || fail "No NemoClaw-pinned SHA-256 for OpenShell $RELEASE_TAG asset $asset_name"
+  release_sha="$(printf '%s\n' "$checksum_line" | awk '{print $1}')"
+  [ "$release_sha" = "$expected_sha" ] \
+    || fail "OpenShell release checksum for $asset_name does not match NemoClaw-pinned $RELEASE_TAG digest"
   (cd "$tmpdir" && printf '%s\n' "$checksum_line" | $SHA_CMD -c -) \
     || fail "SHA-256 checksum verification failed for $asset_name"
 done
@@ -952,14 +1102,6 @@ for asset_name in "${ASSETS[@]}"; do
   tar xzf "$tmpdir/$asset_name" -C "$tmpdir"
 done
 
-target_dir="/usr/local/bin"
-if [[ -n "$ACTIVE_OPENSHELL_BIN" && "$ACTIVE_OPENSHELL_BIN" = /* ]]; then
-  active_dir="$(dirname "$ACTIVE_OPENSHELL_BIN")"
-  if [ -d "$active_dir" ] && [ -w "$active_dir" ]; then
-    target_dir="$active_dir"
-  fi
-fi
-
 install_bins() {
   local dir="$1"
   install -m 755 "$tmpdir/openshell" "$dir/openshell"
@@ -975,15 +1117,17 @@ install_bins() {
   fi
 }
 
+# Recheck the prepared destination after downloads and immediately before writes.
+if ! target_dir="$(prepare_openshell_install_directory)"; then
+  exit 1
+fi
 if [ -w "$target_dir" ]; then
   install_bins "$target_dir"
-elif [ "${NEMOCLAW_NON_INTERACTIVE:-}" = "1" ] || [ ! -t 0 ]; then
-  target_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
-  mkdir -p "$target_dir"
-  install_bins "$target_dir"
-  warn "Installed openshell to $target_dir/openshell (user-local path)"
-  warn "For future shells, run: export PATH=\"$target_dir:\$PATH\""
-  warn "Add that export to your shell profile, or open a new shell before using openshell directly."
+  if [[ "$target_dir" == "${XDG_BIN_HOME:-$HOME/.local/bin}" ]]; then
+    warn "Installed openshell to $target_dir/openshell (user-local path)"
+    warn "For future shells, run: export PATH=\"$target_dir:\$PATH\""
+    warn "Add that export to your shell profile, or open a new shell before using openshell directly."
+  fi
 else
   sudo install -m 755 "$tmpdir/openshell" "$target_dir/openshell"
   if [ -x "$tmpdir/openshell-gateway" ]; then

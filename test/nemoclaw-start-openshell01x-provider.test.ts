@@ -3,7 +3,10 @@
 //
 // OpenShell 0.1.x images ship no inference provider or default model; the
 // platform attaches a provider and owns its config and credentials
-// (derekhsu/NemoClaw#33). Startup must not rewrite either.
+// (derekhsu/NemoClaw#33). Startup must not rewrite either. Upstream returned
+// config ownership to OpenClaw (#12120), so startup has no model override or
+// provider reconcile left to guard; the auth-profile writer still needs its
+// 0.1.x guard.
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -14,82 +17,19 @@ import { describe, expect, it } from "vitest";
 const START_SCRIPT = path.join(import.meta.dirname, "..", "scripts", "nemoclaw-start.sh");
 const src = fs.readFileSync(START_SCRIPT, "utf-8");
 
-function extractShellFunction(name: string): string {
-  const match = src.match(new RegExp(`${name}\\(\\) \\{([\\s\\S]*?)^\\}`, "m"));
-  expect(match, `Expected ${name} in scripts/nemoclaw-start.sh`).not.toBeNull();
-  return `${name}() {${match?.[1] ?? ""}\n}`;
-}
-
-function runApplyModelOverride(env: Record<string, string>, initialConfig: object) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-01x-model-override-"));
-  const openclawDir = path.join(root, ".openclaw");
-  fs.mkdirSync(openclawDir, { recursive: true });
-  const configPath = path.join(openclawDir, "openclaw.json");
-  const hashPath = path.join(openclawDir, ".config-hash");
-  fs.writeFileSync(configPath, JSON.stringify(initialConfig));
-  fs.writeFileSync(hashPath, "oldhash\n");
-  fs.chmodSync(openclawDir, 0o2770);
-  fs.chmodSync(configPath, 0o660);
-  fs.chmodSync(hashPath, 0o660);
-
-  const helperFns = [
-    extractShellFunction("openclaw_config_dir_owner"),
-    extractShellFunction("prepare_openclaw_config_for_write"),
-    extractShellFunction("restore_openclaw_config_after_write"),
-  ]
-    .join("\n")
-    .replaceAll("/sandbox", root);
-  const fn = extractShellFunction("apply_model_override").replaceAll("/sandbox", root);
-  const wrapper = [
-    "#!/usr/bin/env bash",
-    "set -euo pipefail",
-    "id() { echo 0; }",
-    "chown() { return 0; }",
-    `stat() { if [ "$1" = "-c" ] && [ "$2" = "%U" ] && [ "$3" = ${JSON.stringify(openclawDir)} ]; then echo sandbox; return 0; fi; command stat "$@"; }`,
-    'relax_config_for_write() { chmod 644 "$@"; }',
-    'lock_config_after_write() { chmod 444 "$@"; }',
-    helperFns,
-    fn,
-    "apply_model_override",
-  ].join("\n");
-  const script = path.join(root, "run.sh");
-  fs.writeFileSync(script, wrapper, { mode: 0o700 });
-  const result = spawnSync("bash", [script], {
-    encoding: "utf-8",
-    env: { ...process.env, ...env },
-  });
-  const config = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-  const hash = fs.readFileSync(hashPath, "utf-8");
-  fs.rmSync(root, { recursive: true, force: true });
-  return { result, config, hash };
-}
-
 describe("nemoclaw-start on OpenShell 0.1.x provider attachment (derekhsu/NemoClaw#33)", () => {
-  it("does not change the config or its hash before or after the platform attaches a provider", () => {
-    const overrides = {
-      NEMOCLAW_OPENSHELL_LINE: "0.1",
-      NEMOCLAW_MODEL_OVERRIDE: "new-model",
-      NEMOCLAW_INFERENCE_API_OVERRIDE: "anthropic-messages",
-    };
-    const imageConfig = { agents: { defaults: {} }, models: { providers: {} } };
-    const attachedConfig = {
-      agents: { defaults: { model: { primary: "platform/model-a" } } },
-      models: {
-        providers: {
-          platform: {
-            api: "openai-completions",
-            apiKey: "${PLATFORM_API_KEY}",
-            models: [{ id: "model-a", name: "model-a" }],
-          },
-        },
-      },
-    };
-    for (const initialConfig of [imageConfig, attachedConfig]) {
-      const { result, config, hash } = runApplyModelOverride(overrides, initialConfig);
-      expect(result.status, result.stderr).toBe(0);
-      expect(config).toEqual(initialConfig);
-      expect(hash).toBe("oldhash\n");
+  // source-shape-contract: security -- Startup must never rewrite the model or provider that the OpenShell 0.1.x platform owns in openclaw.json
+  it("has no startup step that rewrites the model or provider in openclaw.json", () => {
+    for (const name of [
+      "apply_model_override",
+      "reconcile_agent_model_with_provider",
+      "apply_cli_auth_to_config",
+    ]) {
+      expect(src, `${name} must not return to scripts/nemoclaw-start.sh`).not.toMatch(
+        new RegExp(`^${name}\\(\\) \\{`, "m"),
+      );
     }
+    expect(src).not.toContain("NEMOCLAW_MODEL_OVERRIDE");
   });
 
   it("keeps the existing auth profiles", () => {

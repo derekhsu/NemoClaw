@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 
 import { extractShellFunctionFromSource } from "./support/shell-function-extractor";
 
-const START_SCRIPT = path.join(import.meta.dirname, "..", "agents", "hermes", "start.sh");
+const START_SCRIPT = path.join(import.meta.dirname, "..", "agents", "hermes-01x", "start.sh");
 
 function runMarkedChild() {
   const fn = extractShellFunctionFromSource(
@@ -32,7 +32,7 @@ function runMarkedChild() {
   );
 }
 
-describe("agents/hermes/start.sh container marker", () => {
+describe("agents/hermes-01x/start.sh container marker", () => {
   // Hermes' _secure_dir() turns the baked sandbox:sandbox 3770 .hermes into 0700
   // when it cannot detect a container (OpenShell podman); root without
   // CAP_DAC_OVERRIDE then cannot write config there.

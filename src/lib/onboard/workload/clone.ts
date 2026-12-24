@@ -4,6 +4,9 @@
 import { isAbsolute, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
+import { normalizeNativeNvidiaProviderAttachment } from "../../inference/native-nvidia/contract";
+import { recordedNativeProviderAttachment } from "../../inference/native-provider/recorded-selection";
+
 import { cloneAndDeepFreeze } from "../../core/immutable";
 import { createBuiltInChannelManifestRegistry } from "../../messaging/channels/built-ins";
 import { parseSandboxMessagingPlan } from "../../messaging/plan-validation";
@@ -17,6 +20,7 @@ import {
   type SandboxRuntimeSnapshot,
 } from "../../state/registry/runtime-snapshot";
 import type { SandboxEntry, SandboxWorkloadReceipt } from "../../state/registry/types";
+import { registryEntryGatewayPort } from "../gateway-binding/identity";
 import { cloneSandboxWorkloadReceipt } from "../../state/registry/workload";
 import type { SandboxMessagingState } from "../../state/registry-messaging";
 import type { SnapshotRestoreAuthority } from "../../state/sandbox";
@@ -42,6 +46,8 @@ export interface ManagedWorkloadCloneSnapshot {
 }
 
 export interface ManagedWorkloadCloneRegistryFields {
+  readonly nativeNvidiaProviderAttachment?: SandboxEntry["nativeNvidiaProviderAttachment"];
+  readonly nativeHostedProviderAttachment?: SandboxEntry["nativeHostedProviderAttachment"];
   readonly provider: SandboxEntry["provider"];
   readonly model: SandboxEntry["model"];
   readonly endpointUrl: SandboxEntry["endpointUrl"];
@@ -160,10 +166,11 @@ function registryFields(
   profile: ManagedStartupProfile,
   source: SandboxEntry,
 ): ManagedWorkloadCloneRegistryFields {
+  if (profile.inference === null) fail("Cannot clone a sandbox without configured inference");
   const webSearch =
-    profile.agentConfig.agent === "langchain-deepagents-code"
-      ? null
-      : profile.agentConfig.webSearch;
+    profile.agentConfig.agent === "openclaw" || profile.agentConfig.agent === "hermes"
+      ? profile.agentConfig.webSearch
+      : null;
   const hermesDashboard = profile.dashboard.agent === "hermes" ? profile.dashboard : null;
   const dcodeConfig =
     profile.agentConfig.agent === "langchain-deepagents-code" ? profile.agentConfig : null;
@@ -177,9 +184,18 @@ function registryFields(
       : hermesDashboard?.mode === "loopback-forwarded"
         ? hermesDashboard.publicPort
         : undefined;
+  const nativeAttachment = recordedNativeProviderAttachment(source);
   return {
-    // Snapshot peers retain the source gateway route. The isolated Hermes
-    // provider owns only the destination sandbox's rotating runtime key.
+    ...(source.nativeNvidiaProviderAttachment === undefined
+      ? {}
+      : {
+          nativeNvidiaProviderAttachment: normalizeNativeNvidiaProviderAttachment(nativeAttachment),
+        }),
+    ...(source.nativeHostedProviderAttachment === undefined
+      ? {}
+      : { nativeHostedProviderAttachment: nativeAttachment }),
+    // Retain the selected inference authority for destination publication.
+    // Hermes tool credentials remain destination-scoped.
     provider:
       hermesInferenceProvider === undefined ? profile.inference.upstreamProvider : source.provider,
     model: profile.inference.model,
@@ -250,8 +266,8 @@ function reboundMessaging(
   destinationSandboxName: string,
 ): SandboxMessagingState | undefined {
   if (profile.messaging.plan === null) return undefined;
-  if (profile.agent === "langchain-deepagents-code") {
-    fail("DCode clone unexpectedly produced a messaging plan");
+  if (profile.agent === "langchain-deepagents-code" || profile.agent === "pi") {
+    fail(`${profile.agent} clone unexpectedly produced a messaging plan`);
   }
   const agent = profile.agent;
   const manifestRegistry = createBuiltInChannelManifestRegistry();
@@ -276,6 +292,11 @@ function reboundMessaging(
 export function prepareManagedWorkloadCloneHandoff(
   input: PrepareManagedWorkloadCloneHandoffInput,
 ): PreparedManagedWorkloadCloneHandoff {
+  if (input.source.nativeLocalProviderAttachment !== undefined) {
+    fail(
+      "Native local provider attachments cannot be cloned. Onboard the destination with its own provider.",
+    );
+  }
   const sourceSandboxName = requireSandboxName(input.source.name, "source");
   const snapshotSandboxName = requireSandboxName(input.snapshot.sandboxName, "snapshot source");
   const destinationSandboxName = requireSandboxName(input.destinationSandboxName, "destination");
@@ -352,6 +373,7 @@ export function prepareManagedWorkloadCloneHandoff(
   try {
     rebound = rebindManagedStartupProfileForClone({
       sourceSandboxName,
+      sourceGatewayPort: registryEntryGatewayPort(input.source),
       destinationSandboxName,
       expectedAgent: snapshotAuthority.agent,
       destinationDashboardPort: input.destinationDashboardPort,

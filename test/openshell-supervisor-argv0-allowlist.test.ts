@@ -15,7 +15,6 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 const REPO_ROOT = path.join(import.meta.dirname, "..");
-const OPENCLAW_GUARD = path.join(REPO_ROOT, "scripts", "openclaw-config-guard.py");
 const MANAGED_CONTROL = path.join(REPO_ROOT, "scripts", "managed-gateway-control.py");
 const CONTROL_HELPER = path.join(REPO_ROOT, "scripts", "gateway-control.sh");
 const VALID_NONCE = "a".repeat(64);
@@ -60,40 +59,6 @@ function runPython(source: string, args: readonly string[]) {
   return JSON.parse(result.stdout) as unknown;
 }
 
-const OPENCLAW_GUARD_PID1_FIXTURE = String.raw`
-import importlib.util
-import json
-import os
-import sys
-import tempfile
-
-spec = importlib.util.spec_from_file_location("guard", sys.argv[1])
-guard = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = guard
-spec.loader.exec_module(guard)
-
-def prove(argv0):
-    with tempfile.TemporaryDirectory() as root:
-        process_dir = os.path.join(root, "proc", "1")
-        os.makedirs(os.path.join(process_dir, "ns"))
-        namespace = os.path.join(root, "pid-namespace")
-        with open(namespace, "wb") as stream:
-            stream.write(b"ns")
-        os.link(namespace, os.path.join(process_dir, "ns", "pid"))
-        with open(os.path.join(process_dir, "cmdline"), "wb") as stream:
-            stream.write(argv0 + b"\0--bootstrap\0/.openshell/channel/sandbox/bootstrap.json\0")
-        fields = ["S", "0"] + (["0"] * 17) + ["424242"]
-        with open(os.path.join(process_dir, "stat"), "w", encoding="ascii") as stream:
-            stream.write(f"1 (openshell-sandbox) {' '.join(fields)}\n")
-        with open(os.path.join(process_dir, "status"), "w", encoding="ascii") as stream:
-            stream.write("Uid:\t0\t0\t0\t0\nNSpid:\t1\n")
-        guard.PROC_ROOT = os.path.join(root, "proc")
-        identity = guard._openshell_supervisor_identity(0)
-        return identity is not None and identity[0] == "424242"
-
-print(json.dumps([prove(value.encode()) for value in json.loads(sys.argv[2])]))
-`;
-
 const MANAGED_CONTROL_FIXTURE = String.raw`
 import importlib.util
 import json
@@ -120,20 +85,6 @@ def is_openshell(argv0):
 
 print(json.dumps([is_openshell(value.encode()) for value in json.loads(sys.argv[2])]))
 `;
-
-describe("OpenClaw config guard supervisor PID 1 identity (#72)", () => {
-  it("proves the supervisor for the Podman and the Docker/Kubernetes driver paths", () => {
-    expect(
-      runPython(OPENCLAW_GUARD_PID1_FIXTURE, [OPENCLAW_GUARD, JSON.stringify(ALLOWED_ARGV0)]),
-    ).toEqual([true, true]);
-  });
-
-  it("fails closed for every argv0 outside the exact allowlist", () => {
-    expect(
-      runPython(OPENCLAW_GUARD_PID1_FIXTURE, [OPENCLAW_GUARD, JSON.stringify(UNKNOWN_ARGV0)]),
-    ).toEqual(UNKNOWN_ARGV0.map(() => false));
-  });
-});
 
 describe("managed gateway control supervisor PID 1 identity (#72)", () => {
   it("accepts the Podman and the Docker/Kubernetes driver paths", () => {

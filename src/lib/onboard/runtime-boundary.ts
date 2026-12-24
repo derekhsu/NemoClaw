@@ -46,6 +46,7 @@ export class OnboardRuntimeBoundary {
       recordOnboardStarted: this.recordOnboardStarted.bind(this),
       startRecordedStep: this.startRecordedStep.bind(this),
       recordStepComplete: this.recordStepComplete.bind(this),
+      recordStepRejected: this.recordStepRejected.bind(this),
       recordStepSkipped: this.recordStepSkipped.bind(this),
       recordStateSkipped: this.recordStateSkipped.bind(this),
       recordRepairEvent: this.recordRepairEvent.bind(this),
@@ -72,19 +73,21 @@ export class OnboardRuntimeBoundary {
       sandboxName?: string | null;
       provider?: string | null;
       model?: string | null;
-      policyPresets?: string[] | null;
+      endpointUrl?: string | null;
+      credentialEnv?: string | null;
+      preferredInferenceApi?: string | null;
     } = {},
   ): Promise<void> {
-    const runtime = this.getRuntime();
-    await runtime.markStepStarted(stepName);
-    if (Object.keys(updates).length > 0) {
-      await runtime.updateContext(this.options.toSessionUpdates(updates));
-    }
+    await this.getRuntime().markStepStarted(stepName, this.options.toSessionUpdates(updates));
     this.options.maybeForceE2eStepFailure(stepName);
   }
 
   async recordStepComplete(stepName: string, updates: SessionUpdates = {}): Promise<Session> {
     return this.getRuntime().markStepComplete(stepName, updates);
+  }
+
+  async recordStepRejected(stepName: string): Promise<Session> {
+    return this.getRuntime().markStepRejected(stepName);
   }
 
   async recordStepSkipped(stepName: string): Promise<Session> {

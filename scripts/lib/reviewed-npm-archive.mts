@@ -1,4 +1,4 @@
-#!/usr/bin/env -S node --experimental-strip-types
+#!/usr/bin/env node
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -61,9 +61,22 @@ export type ReviewedNpmMetadata = Readonly<{
   tarballUrl: string;
 }>;
 
+export type ReviewedNpmPackageWithoutIntegrity = Readonly<{
+  label: string;
+  packageSpec: string;
+  tarballUrl: string;
+}>;
+
 export type ReviewedNpmArchive = Readonly<{
   archivePath: string;
   rootDirectory: string;
+}>;
+
+export type ReviewedNpmArchiveFileRequest = Readonly<{
+  archivePath: string;
+  expectedIntegrity: string;
+  label: string;
+  maximumBytes?: number;
 }>;
 
 type NpmRunner = (args: readonly string[], request: ReviewedNpmArchiveRequest) => string;
@@ -80,41 +93,6 @@ export function singleNpmPackResult(value: unknown): Record<string, unknown> | u
     : undefined;
 }
 
-const KNOWN_NPM_ERROR_CODES = new Set(
-  "ENOTCACHED EALLOWREMOTE EALLOWGIT ERESOLVE ETARGET E404 E403 E401 EINTEGRITY EBADPLATFORM EACCES EPERM ENOENT ENOSPC ETIMEDOUT".split(
-    " ",
-  ),
-);
-
-function emitReviewedNpmDiagnostic(
-  args: readonly string[],
-  result: ReturnType<typeof spawnSync>,
-): void {
-  const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
-  const npmCodes = [...output.matchAll(/\bnpm (?:ERR!|error) code (E[A-Z0-9_]+)\b/g)]
-    .map((match) => match[1]!)
-    .filter((code) => KNOWN_NPM_ERROR_CODES.has(code));
-  const registryPaths = [
-    ...output.matchAll(/https:\/\/registry\.npmjs\.org(\/[@a-zA-Z0-9%._/-]+)/g),
-  ]
-    .map((match) => match[1]!)
-    .filter((value) => value.length <= 250);
-  // Emit only fixed status fields and public registry paths. Child output can
-  // contain credentials or configuration and must never be printed verbatim.
-  console.error(
-    `Reviewed npm command diagnostic: ${JSON.stringify({
-      command: "npm",
-      args: [args[0], args[1]],
-      exitCode: result.status,
-      signal: result.signal,
-      errorCode: (result.error as NodeJS.ErrnoException | undefined)?.code ?? null,
-      npmCodes: [...new Set(npmCodes)],
-      timedOut: /\b(?:timed out|ETIMEDOUT|termination (?:no-output-)?timeout)\b/i.test(output),
-      registryPaths: [...new Set(registryPaths)].slice(0, 8),
-    })}`,
-  );
-}
-
 function runNpm(args: readonly string[], request: ReviewedNpmArchiveRequest): string {
   const result = spawnSync(request.npmExecutable ?? "npm", args, {
     encoding: "utf-8",
@@ -122,7 +100,6 @@ function runNpm(args: readonly string[], request: ReviewedNpmArchiveRequest): st
     maxBuffer: NPM_OUTPUT_MAX_BUFFER,
     stdio: ["ignore", "pipe", "pipe"],
   });
-  if (result.error || result.status !== 0) emitReviewedNpmDiagnostic(args, result);
   if (result.error) throw result.error;
   if (result.status !== 0) {
     const detail = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
@@ -142,6 +119,43 @@ function requireReviewedRequest(request: ReviewedNpmArchiveRequest): void {
   }
   if (!request.tarballUrl) {
     throw new Error(`${request.label} must use a committed npm tarball URL`);
+  }
+}
+
+export function readReviewedNpmArchiveFile(request: ReviewedNpmArchiveFileRequest): Buffer {
+  if (!isAbsolute(request.archivePath)) {
+    throw new Error(`${request.label} archive path must be absolute`);
+  }
+  let descriptor: number | undefined;
+  try {
+    const archivePath = resolve(request.archivePath);
+    descriptor = openSync(archivePath, "r");
+    const opened = fstatSync(descriptor);
+    const pathEntry = lstatSync(archivePath);
+    if (
+      !opened.isFile() ||
+      !pathEntry.isFile() ||
+      pathEntry.isSymbolicLink() ||
+      opened.dev !== pathEntry.dev ||
+      opened.ino !== pathEntry.ino
+    ) {
+      throw new Error("archive must be a non-symlink regular file");
+    }
+    if (request.maximumBytes !== undefined && opened.size > request.maximumBytes) {
+      throw new Error("archive must be a bounded regular file");
+    }
+    const archive = readFileSync(descriptor);
+    const actualIntegrity = `sha512-${createHash("sha512").update(archive).digest("base64")}`;
+    if (actualIntegrity !== request.expectedIntegrity) {
+      throw new Error(
+        `${request.label} archive integrity mismatch\nExpected: ${request.expectedIntegrity}\nActual:   ${actualIntegrity}`,
+      );
+    }
+    return archive;
+  } catch (error) {
+    throw new Error(`${request.label} archive is unreadable: ${String(error)}`);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
   }
 }
 
@@ -210,7 +224,13 @@ export function packReviewedNpmArchive(
   try {
     const packJson = npmRunner(
       ["pack", request.packageSpec, "--pack-destination", rootDirectory, "--json"],
-      request,
+      {
+        ...request,
+        env: {
+          ...(request.env ?? process.env),
+          NEMOCLAW_REVIEWED_NPM_INTEGRITY: request.expectedIntegrity,
+        },
+      },
     );
     let parsed: unknown;
     try {
@@ -290,12 +310,18 @@ function readReviewedLock(lockfilePath: string): Record<string, Record<string, u
   return packages as Record<string, Record<string, unknown>>;
 }
 
-function parseExactPackageSpec(packageSpec: string): { name: string; version: string } {
+function parseExactPackageSpec(packageSpec: string): {
+  name: string;
+  version: string;
+} {
   if (!EXACT_NPM_PACKAGE_SPEC.test(packageSpec)) {
     throw new Error(`reviewed npm lock must use an exact npm package spec: ${packageSpec}`);
   }
   const separator = packageSpec.lastIndexOf("@");
-  return { name: packageSpec.slice(0, separator), version: packageSpec.slice(separator + 1) };
+  return {
+    name: packageSpec.slice(0, separator),
+    version: packageSpec.slice(separator + 1),
+  };
 }
 
 function packageNameFromLockLocation(location: string): string {
@@ -413,6 +439,77 @@ function resolveLockDependencyLocation(
   }
 }
 
+function reviewedBundledLockLocations(
+  packages: Readonly<Record<string, Record<string, unknown>>>,
+): ReadonlySet<string> {
+  const bundledLocations = new Set<string>();
+  const pending: Array<Readonly<{ location: string; ownerLocation: string }>> = [];
+  for (const [location, value] of Object.entries(packages)) {
+    if (location === "") continue;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      throw new Error(`reviewed npm lock has an invalid package record: ${location}`);
+    }
+    const record = value as Record<string, unknown>;
+    const bundleDependencies = record.bundleDependencies;
+    if (bundleDependencies === undefined) continue;
+    if (
+      !Array.isArray(bundleDependencies) ||
+      bundleDependencies.some((name) => typeof name !== "string")
+    ) {
+      throw new Error(`reviewed npm lock has invalid bundleDependencies: ${location}`);
+    }
+    for (const name of bundleDependencies as string[]) {
+      if (!EXACT_NPM_PACKAGE_SPEC.test(`${name}@0.0.0`)) {
+        throw new Error(`reviewed npm lock has an invalid bundled dependency name: ${location}`);
+      }
+      const bundledLocation = `${location}/node_modules/${name}`;
+      const bundledRecord = packages[bundledLocation];
+      if (
+        typeof bundledRecord === "object" &&
+        bundledRecord !== null &&
+        !Array.isArray(bundledRecord) &&
+        bundledRecord.inBundle === true
+      ) {
+        pending.push({ location: bundledLocation, ownerLocation: location });
+      }
+    }
+  }
+
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!current || bundledLocations.has(current.location)) continue;
+    bundledLocations.add(current.location);
+    const record = packages[current.location];
+    if (typeof record !== "object" || record === null || Array.isArray(record)) continue;
+    for (const dependency of lockDependencies(record, current.location)) {
+      const dependencyLocation = resolveLockDependencyLocation(
+        packages,
+        current.location,
+        dependency.name,
+      );
+      if (!dependencyLocation) {
+        if (dependency.kind === "dependency") {
+          throw new Error(
+            `reviewed npm lock is missing a bundled dependency: ${current.location}: ${dependency.name}`,
+          );
+        }
+        continue;
+      }
+      if (
+        !dependencyLocation.startsWith(`${current.ownerLocation}/node_modules/`) ||
+        packages[dependencyLocation]?.inBundle !== true
+      ) {
+        continue;
+      }
+      pending.push({
+        location: dependencyLocation,
+        ownerLocation: current.ownerLocation,
+      });
+    }
+  }
+  return bundledLocations;
+}
+
 function productionLockLocations(
   packages: Readonly<Record<string, Record<string, unknown>>>,
 ): ReadonlySet<string> {
@@ -448,6 +545,14 @@ function productionLockLocations(
   return reachable;
 }
 
+/** Resolve one package's locked dependency graph with the shared npm resolution rules. */
+export function reviewedNpmDependencyLocations(
+  packages: Readonly<Record<string, Record<string, unknown>>>,
+  packageName: string,
+): ReadonlySet<string> {
+  return productionLockLocations({ ...packages, "": { dependencies: { [packageName]: "*" } } });
+}
+
 function verifyReviewedLockDigest(
   lockfilePath: string,
   expectedLockSha256: string,
@@ -471,10 +576,39 @@ function readReviewedLockPackages(
   omitDev = false,
   allowEmpty = false,
   allowNestedShrinkwrap = false,
+  reviewedRegistryPackages: readonly ReviewedNpmArchiveRequest[] = [],
+  allowedNestedShrinkwrapPackages: readonly string[] = [],
+  reviewedPackagesWithoutIntegrity: readonly ReviewedNpmPackageWithoutIntegrity[] = [],
 ): readonly ReviewedNpmArchiveRequest[] {
   const reviewed: ReviewedNpmArchiveRequest[] = [];
   const identities = new Map<string, ReviewedNpmArchiveRequest>();
+  const reviewedRegistryIdentities = new Map<string, ReviewedNpmArchiveRequest>();
+  const allowedNestedShrinkwrapIdentities = new Set(allowedNestedShrinkwrapPackages);
+  const reviewedPackagesWithoutIntegrityBySpec = new Map(
+    reviewedPackagesWithoutIntegrity.map((reviewed) => [reviewed.packageSpec, reviewed]),
+  );
+  for (const reviewedPackage of reviewedRegistryPackages) {
+    requireReviewedRequest(reviewedPackage);
+    let parsedTarball: URL;
+    try {
+      parsedTarball = new URL(reviewedPackage.tarballUrl);
+    } catch {
+      throw new Error(`${reviewedPackage.label} must use a valid reviewed npm tarball URL`);
+    }
+    if (
+      parsedTarball.protocol !== "https:" ||
+      parsedTarball.username ||
+      parsedTarball.password ||
+      reviewedRegistryIdentities.has(reviewedPackage.packageSpec)
+    ) {
+      throw new Error(
+        `${reviewedPackage.label} must use one credential-free HTTPS package identity`,
+      );
+    }
+    reviewedRegistryIdentities.set(reviewedPackage.packageSpec, reviewedPackage);
+  }
   const productionLocations = omitDev ? productionLockLocations(packages) : undefined;
+  const bundledLocations = reviewedBundledLockLocations(packages);
   for (const [location, value] of Object.entries(packages)) {
     if (location === "") continue;
     if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -483,55 +617,72 @@ function readReviewedLockPackages(
     const record = value as Record<string, unknown>;
     assertNotProductionDev(productionLocations, location, record);
     if (omitDev && record.dev === true) continue;
+    if (record.inBundle !== undefined && record.inBundle !== true) {
+      throw new Error(`reviewed npm lock has invalid inBundle metadata: ${location}`);
+    }
     if (record.inBundle === true) {
-      // Hoisted bundled dependencies belong to the enclosing verified tarball,
-      // not to separately fetched registry archives.
-      let ownerLocation = location;
-      let owner: Record<string, unknown> | undefined;
-      while (ownerLocation.includes("/node_modules/")) {
-        ownerLocation = ownerLocation.slice(0, ownerLocation.lastIndexOf("/node_modules/"));
-        const candidate = packages[ownerLocation];
-        if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) break;
-        if (candidate.inBundle === true) continue;
-        if (Array.isArray(candidate.bundleDependencies) && candidate.bundleDependencies.length > 0
-            && (!omitDev || candidate.dev !== true)) owner = candidate;
-        break;
-      }
-      if (!owner) {
-        // Root-level bundleDependencies hoist entries to the top of
-        // node_modules. They keep their own resolved/integrity identity in
-        // npm's lockfile, so validate them like independently pinned packages.
-        if (typeof record.resolved !== "string" || typeof record.integrity !== "string") {
-          throw new Error(`bundled package has no reviewed archive owner: ${location}`);
-        }
-      } else {
+      if (bundledLocations.has(location)) {
+        // npm ships this complete subtree inside the nearest reviewed parent
+        // tarball. The parent's committed SHA-512 authenticates these bytes,
+        // and npm intentionally omits per-entry resolved/integrity metadata here.
         continue;
       }
-    }
-    if (!allowNestedShrinkwrap && Object.prototype.hasOwnProperty.call(record, "hasShrinkwrap")) {
-      throw new Error(
-        `reviewed npm lock package must not delegate to nested shrinkwrap: ${location}`,
-      );
+      if (typeof record.resolved !== "string" || typeof record.integrity !== "string") {
+        throw new Error(`reviewed npm lock has an unowned bundled package: ${location}`);
+      }
+      // Root bundleDependencies retain their own registry identity in npm's
+      // lockfile, so validate them like any other independently pinned package.
     }
     const locationName = packageNameFromLockLocation(location);
     const packageName = typeof record.name === "string" ? record.name : locationName;
     const version = typeof record.version === "string" ? record.version : "";
     const packageSpec = `${packageName}@${version}`;
+    if (
+      !allowNestedShrinkwrap &&
+      Object.prototype.hasOwnProperty.call(record, "hasShrinkwrap") &&
+      !allowedNestedShrinkwrapIdentities.has(packageSpec)
+    ) {
+      throw new Error(
+        `reviewed npm lock package must not delegate to nested shrinkwrap: ${location}`,
+      );
+    }
     const expectedIntegrity = typeof record.integrity === "string" ? record.integrity : "";
     const tarballUrl = typeof record.resolved === "string" ? record.resolved : "";
-    requireReviewedRequest({
-      expectedIntegrity,
-      label: `locked npm package ${packageSpec}`,
-      packageSpec,
-      tarballUrl,
-    });
+    const reviewedPackageWithoutIntegrity = reviewedPackagesWithoutIntegrityBySpec.get(packageSpec);
+    if (expectedIntegrity) {
+      requireReviewedRequest({
+        expectedIntegrity,
+        label: `locked npm package ${packageSpec}`,
+        packageSpec,
+        tarballUrl,
+      });
+    } else if (
+      !reviewedPackageWithoutIntegrity ||
+      reviewedPackageWithoutIntegrity.tarballUrl !== tarballUrl
+    ) {
+      throw new Error(
+        `locked npm package ${packageSpec} must use a committed sha512 npm integrity value`,
+      );
+    }
     let parsedTarball: URL;
     try {
       parsedTarball = new URL(tarballUrl);
     } catch {
       throw new Error(`reviewed npm lock has an invalid tarball URL: ${location}`);
     }
-    if (
+    const reviewedRegistryIdentity = reviewedRegistryIdentities.get(packageSpec);
+    if (reviewedRegistryIdentity) {
+      if (
+        reviewedRegistryIdentity.expectedIntegrity !== expectedIntegrity ||
+        reviewedRegistryIdentity.tarballUrl !== tarballUrl ||
+        parsedTarball.username ||
+        parsedTarball.password
+      ) {
+        throw new Error(
+          `reviewed npm lock package does not match its approved registry identity: ${location}`,
+        );
+      }
+    } else if (
       parsedTarball.origin !== registryOrigin ||
       parsedTarball.username ||
       parsedTarball.password
@@ -552,7 +703,7 @@ function readReviewedLockPackages(
       tarballUrl,
     };
     identities.set(packageSpec, request);
-    reviewed.push(request);
+    if (!reviewedPackageWithoutIntegrity) reviewed.push(request);
   }
   if (!allowEmpty && reviewed.length === 0) {
     throw new Error(`reviewed npm lock contains no packages: ${lockfilePath}`);
@@ -562,9 +713,12 @@ function readReviewedLockPackages(
 
 export function verifyReviewedNpmLockPackages(
   request: Readonly<{
+    allowedNestedShrinkwrapPackages?: readonly string[];
     allowNestedShrinkwrap?: boolean;
     lockfilePath: string;
     omitDev?: boolean;
+    reviewedRegistryPackages?: readonly ReviewedNpmArchiveRequest[];
+    reviewedPackagesWithoutIntegrity?: readonly ReviewedNpmPackageWithoutIntegrity[];
     registryOrigin: string;
   }>,
 ): readonly string[] {
@@ -576,6 +730,9 @@ export function verifyReviewedNpmLockPackages(
     request.omitDev,
     true,
     request.allowNestedShrinkwrap,
+    request.reviewedRegistryPackages,
+    request.allowedNestedShrinkwrapPackages,
+    request.reviewedPackagesWithoutIntegrity,
   ).map(({ packageSpec }) => packageSpec);
 }
 

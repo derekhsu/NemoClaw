@@ -9,7 +9,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 const root = path.join(import.meta.dirname, "..");
-const patcher = path.join(root, "agents", "hermes", "patch-mcp-http-proxy.py");
+const patcher = path.join(root, "agents", "hermes-01x", "patch-mcp-http-proxy.py");
 const fixtures: string[] = [];
 
 // The Hermes v0.21.3 shapes the patch anchors on: the _present helper and the

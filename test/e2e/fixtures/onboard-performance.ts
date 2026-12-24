@@ -24,6 +24,7 @@ const COLD_ONBOARD_BUDGET_KEYS = new Set([
   "authoritativeLocalBaseBuildAllowanceMs",
   "rootStartToFirstTurnCompletionBudgetMs",
   "rootEndToFirstTurnCompletionBudgetMs",
+  "sandboxPhaseSingleObservationMaxOverageMs",
   "phaseBudgetsMs",
 ]);
 
@@ -39,6 +40,7 @@ export interface ColdOnboardPerformanceBudget {
   phaseBudgetsMs: Record<OnboardPhaseName, number>;
   rootEndToFirstTurnCompletionBudgetMs: number;
   rootStartToFirstTurnCompletionBudgetMs: number;
+  sandboxPhaseSingleObservationMaxOverageMs: number;
 }
 
 export interface ColdOnboardPerformanceEvaluation {
@@ -52,7 +54,7 @@ export interface ColdOnboardPerformanceEvaluation {
 
 export interface ColdOnboardPerformanceAnomaly {
   budgetMs: number;
-  kind: "first-turn-latency-tail";
+  kind: "first-turn-latency-tail" | "sandbox-phase-tail";
   measurementMs: number;
   overageMs: number;
 }
@@ -60,6 +62,7 @@ export interface ColdOnboardPerformanceAnomaly {
 interface ColdOnboardPerformanceFinding {
   kind: "phase" | "root-end-to-first-turn" | "root-start-to-first-turn";
   message: string;
+  phaseName?: OnboardPhaseName;
 }
 
 interface ParsedSpan {
@@ -137,9 +140,13 @@ function asColdOnboardBudget(value: unknown): ColdOnboardPerformanceBudget | nul
   const authoritativeLocalBaseBuildAllowanceMs = nonNegativeMilliseconds(
     record.authoritativeLocalBaseBuildAllowanceMs,
   );
+  const sandboxPhaseSingleObservationMaxOverageMs = nonNegativeMilliseconds(
+    record.sandboxPhaseSingleObservationMaxOverageMs,
+  );
   const phaseBudgets = asRecord(record.phaseBudgetsMs);
   if (
     authoritativeLocalBaseBuildAllowanceMs === null ||
+    sandboxPhaseSingleObservationMaxOverageMs === null ||
     rootStartToFirstTurnCompletionBudgetMs === null ||
     rootEndToFirstTurnCompletionBudgetMs === null ||
     rootEndToFirstTurnCompletionBudgetMs > rootStartToFirstTurnCompletionBudgetMs ||
@@ -160,6 +167,7 @@ function asColdOnboardBudget(value: unknown): ColdOnboardPerformanceBudget | nul
     authoritativeLocalBaseBuildAllowanceMs,
     rootStartToFirstTurnCompletionBudgetMs,
     rootEndToFirstTurnCompletionBudgetMs,
+    sandboxPhaseSingleObservationMaxOverageMs,
     phaseBudgetsMs,
   };
 }
@@ -302,19 +310,48 @@ export function evaluateColdOnboardPerformance(
       findings.push({
         kind: "phase",
         message: `${phaseName} ${phaseDurationMs}ms exceeds ${phaseBudgetMs}ms`,
+        phaseName,
       });
     }
   }
 
-  const soleFinding = findings.length === 1 ? findings[0] : null;
-  const anomalies: ColdOnboardPerformanceAnomaly[] =
-    soleFinding?.kind === "root-end-to-first-turn"
+  const firstTurnTailFinding = findings.find(
+    (finding) => finding.kind === "root-end-to-first-turn",
+  );
+  const onlyFirstTurnTailExceeded =
+    firstTurnTailFinding !== undefined &&
+    findings.every(
+      (finding) =>
+        finding.kind === "root-start-to-first-turn" || finding.kind === "root-end-to-first-turn",
+    ) &&
+    trace.finishedAtMs - trace.startedAtMs <=
+      rootStartBudgetMs - budget.rootEndToFirstTurnCompletionBudgetMs;
+  const sandboxPhaseName = "nemoclaw.onboard.phase.sandbox";
+  const sandboxPhaseMeasurementMs = trace.phaseDurationsMs[sandboxPhaseName];
+  const sandboxPhaseOverageMs = sandboxPhaseMeasurementMs - sandboxBudgetMs;
+  const onlyBoundedPublishedBaseSandboxTailExceeded =
+    !authoritativeLocalBaseBuild &&
+    findings.length === 1 &&
+    findings[0]?.kind === "phase" &&
+    findings[0].phaseName === sandboxPhaseName &&
+    sandboxPhaseOverageMs > 0 &&
+    sandboxPhaseOverageMs <= budget.sandboxPhaseSingleObservationMaxOverageMs;
+  const anomalies: ColdOnboardPerformanceAnomaly[] = onlyFirstTurnTailExceeded
+    ? [
+        {
+          budgetMs: budget.rootEndToFirstTurnCompletionBudgetMs,
+          kind: "first-turn-latency-tail",
+          measurementMs: rootEndToFirstTurnCompletionMs,
+          overageMs: rootEndToFirstTurnCompletionMs - budget.rootEndToFirstTurnCompletionBudgetMs,
+        },
+      ]
+    : onlyBoundedPublishedBaseSandboxTailExceeded
       ? [
           {
-            budgetMs: budget.rootEndToFirstTurnCompletionBudgetMs,
-            kind: "first-turn-latency-tail",
-            measurementMs: rootEndToFirstTurnCompletionMs,
-            overageMs: rootEndToFirstTurnCompletionMs - budget.rootEndToFirstTurnCompletionBudgetMs,
+            budgetMs: sandboxBudgetMs,
+            kind: "sandbox-phase-tail",
+            measurementMs: sandboxPhaseMeasurementMs,
+            overageMs: sandboxPhaseOverageMs,
           },
         ]
       : [];

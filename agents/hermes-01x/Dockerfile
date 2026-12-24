@@ -69,9 +69,14 @@ RUN set -eu; \
 FROM scratch AS hermes-npm-patch-payload
 
 COPY scripts/lib/reviewed-npm-archive.mts /scripts/lib/reviewed-npm-archive.mts
+COPY scripts/lib/bundled-npm-package.mts /scripts/lib/bundled-npm-package.mts
+COPY scripts/lib/reviewed-npm-identity.mts /scripts/lib/reviewed-npm-identity.mts
+COPY scripts/lib/reviewed-npm-audit.mts /scripts/lib/reviewed-npm-audit.mts
 COPY scripts/patch-bundled-npm-brace-expansion.mts /scripts/patch-bundled-npm-brace-expansion.mts
-COPY scripts/lib/patch-bundled-npm-ip-address.mts /scripts/lib/patch-bundled-npm-ip-address.mts
+COPY scripts/lib/patch-bundled-npm-ip-address.mts scripts/lib/patch-bundled-npm-http-cache-semantics.mts /scripts/lib/
+COPY scripts/lib/patch-npm-archive-ingress.mts scripts/lib/npm-tar8-migration.mts scripts/lib/managed-tar8.mts scripts/lib/managed-archive.mts /scripts/lib/
 COPY scripts/patch-bundled-npm-tar.mts /scripts/patch-bundled-npm-tar.mts
+COPY ci/reviewed-npm-audit.json /ci/reviewed-npm-audit.json
 
 FROM scratch AS hermes-agent-payload
 
@@ -92,9 +97,15 @@ COPY agents/hermes-01x/patch-cron-restore-drain.py /opt/nemoclaw-hermes-config/p
 COPY agents/hermes-01x/patch-neutral-platform-env-activation.py /opt/nemoclaw-hermes-config/patch-neutral-platform-env-activation.py
 COPY agents/hermes-01x/host/managed-tool-gateway-matrix.json /opt/nemoclaw-hermes-config/managed-tool-gateway-matrix.json
 COPY src/lib/hermes-managed-route.ts /src/lib/hermes-managed-route.ts
-COPY src/lib/tool-disclosure.ts /src/lib/tool-disclosure.ts
+COPY src/lib/tool-disclosure.ts src/lib/inference-credential.ts /src/lib/
+COPY src/lib/inference/native-provider/agent-config.ts src/lib/inference/native-provider/hosted.ts src/lib/inference/native-provider/contract.ts /src/lib/inference/native-provider/
+COPY src/lib/inference/native-nvidia/contract.ts /src/lib/inference/native-nvidia/contract.ts
+COPY src/lib/inference/native-local/agent-config.ts /src/lib/inference/native-local/
+COPY src/lib/core/endpoint-url-safety.ts /src/lib/core/
 COPY src/lib/messaging/ /src/lib/messaging/
+COPY agents/hermes-01x/messaging-constraints.py /usr/local/libexec/nemoclaw-hermes-messaging-constraints.py
 COPY scripts/lib/openclaw-npm-remediation.mts /scripts/lib/openclaw-npm-remediation.mts
+COPY scripts/lib/verify-openclaw-official-plugin.mts /scripts/lib/verify-openclaw-official-plugin.mts
 
 FROM scratch AS hermes-local-uploader-payload
 
@@ -248,6 +259,12 @@ RUN ( if [ -f /usr/local/share/nemoclaw/corporate-ca.pem ]; then \
     fi; \
     node --experimental-strip-types /scripts/lib/patch-bundled-npm-ip-address.mts \
       --npm-root /usr/local/lib/node_modules/npm ) \
+    # Reassert the npm-private http-cache-semantics fix (CVE-2026-93750) the same way.
+    && ( if [ -f /usr/local/share/nemoclaw/corporate-ca.pem ]; then \
+      export CURL_CA_BUNDLE=/usr/local/share/nemoclaw/corporate-ca.pem; \
+    fi; \
+    node --experimental-strip-types /scripts/lib/patch-bundled-npm-http-cache-semantics.mts \
+      --npm-root /usr/local/lib/node_modules/npm ) \
     # Keep the final image contract explicit even when the published base image
     # changes independently of this Dockerfile.
     && ( set -eu; \
@@ -374,6 +391,10 @@ RUN ( cd /opt/nemoclaw-sandbox-mcp-server \
     && find /opt/nemoclaw-hermes-config -type f -exec chmod 444 {} + \
     && chmod 444 /src/lib/hermes-managed-route.ts /src/lib/tool-disclosure.ts \
     && chmod 444 /scripts/lib/reviewed-npm-archive.mts /scripts/lib/openclaw-npm-remediation.mts \
+        /scripts/lib/bundled-npm-package.mts /scripts/lib/reviewed-npm-identity.mts \
+        /scripts/lib/reviewed-npm-audit.mts /scripts/lib/patch-npm-archive-ingress.mts \
+        /scripts/lib/npm-tar8-migration.mts /scripts/lib/managed-tar8.mts \
+        /scripts/lib/managed-archive.mts /ci/reviewed-npm-audit.json \
         /scripts/patch-bundled-npm-brace-expansion.mts /scripts/lib/patch-bundled-npm-ip-address.mts \
         /scripts/patch-bundled-npm-tar.mts \
     && chmod -R a+rX /src/lib/messaging ) \
@@ -423,7 +444,7 @@ ARG NEMOCLAW_HERMES_CRON_RESTORE_CONTROLLER_SHA256=e8593cf1580bffa4663e91c079ba0
 # following permissions block is replayed on the host by regression tests.
 # hadolint ignore=DL4006
 RUN ( discovery_contract="$(node /usr/local/lib/nemoclaw/mcp-tool-discovery-runtime/mcp-tool-discovery.mjs)" \
-    && node -e 'const result = JSON.parse(process.argv[1]); if (result.protocol !== 1 || result.ok !== false || result.detail !== "tool discovery received invalid runtime arguments") process.exit(1);' "$discovery_contract" \
+    && node -e 'const expected={protocol:2,ok:false,count:0,tools:[],truncated:false,detail:"tool discovery received invalid runtime arguments",failedStage:"preflight",failureClass:"precondition"}; const actual=JSON.parse(process.argv[1]); const canonical=(value)=>JSON.stringify(Object.entries(value).sort(([left],[right])=>left<right?-1:1)); if (canonical(actual)!==canonical(expected)) process.exit(1);' "$discovery_contract" \
     && discovery_unsafe="$(find -L /usr/local/lib/nemoclaw/mcp-tool-discovery-runtime \( ! -user root -o -perm /022 \) -print -quit)" \
     && test -z "$discovery_unsafe" \
     && test -f /usr/local/lib/nemoclaw/managed-startup-image-runtime.cjs \
@@ -835,7 +856,9 @@ RUN unset SSL_CERT_FILE REQUESTS_CA_BUNDLE; \
       export SSL_CERT_FILE=/usr/local/share/nemoclaw/corporate-ca.pem; \
       export REQUESTS_CA_BUNDLE=/usr/local/share/nemoclaw/corporate-ca.pem; \
     fi; \
-    node --experimental-strip-types /src/lib/messaging/applier/build/messaging-build-applier.mts --agent hermes --phase agent-install
+    /opt/hermes/.venv/bin/python -I /usr/local/libexec/nemoclaw-hermes-messaging-constraints.py \
+        > /usr/local/share/nemoclaw/hermes-messaging-constraints.txt \
+    && node --experimental-strip-types /src/lib/messaging/applier/build/messaging-build-applier.mts --agent hermes --phase agent-install
 
 # Managed images have no serialized messaging plan. Install their complete
 # reviewed package union from the read-only wheel set with registry access

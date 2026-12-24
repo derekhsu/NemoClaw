@@ -21,7 +21,7 @@ describe("assertDownloadedFile", () => {
   let dir: string;
 
   beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), "nc-7367-verify-"));
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nc-7367-verify-")));
   });
 
   afterEach(() => {
@@ -38,6 +38,42 @@ describe("assertDownloadedFile", () => {
         requireNonEmpty: true,
       }),
     ).not.toThrow();
+  });
+
+  it("rejects a downloaded link without changing its target", () => {
+    const victim = path.join(dir, "existing");
+    const staged = path.join(dir, "download");
+    fs.writeFileSync(victim, "original", { mode: 0o644 });
+    const victimFd = fs.openSync(victim, "r");
+    try {
+      const original = fs.fstatSync(victimFd);
+      fs.symlinkSync(victim, staged);
+      expect(() =>
+        assertDownloadedFile({ status: 0 }, staged, {
+          remoteLabel: "session",
+          sandboxName: "demo",
+        }),
+      ).toThrow(/not a regular file/);
+      expect(() => publishDownloadArtifact(staged, path.join(dir, "out"), "file", 0o600)).toThrow(
+        /symbolic link/,
+      );
+      expect(fs.readFileSync(victimFd, "utf8")).toBe("original");
+      expect(fs.fstatSync(victimFd).mode & 0o777).toBe(original.mode & 0o777);
+      expect(fs.statSync(victim).ino).toBe(original.ino);
+    } finally {
+      fs.closeSync(victimFd);
+    }
+  });
+
+  it("publishes owner-only sessions without changing the staged file mode", () => {
+    const staged = path.join(dir, "download");
+    const output = path.join(dir, "export");
+    fs.writeFileSync(staged, "session", { mode: 0o644 });
+    const stagedMode = fs.statSync(staged).mode & 0o777;
+    publishDownloadArtifact(staged, output, "file", 0o600);
+    expect(fs.readFileSync(output, "utf8")).toBe("session");
+    expect(fs.statSync(output).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(staged).mode & 0o777).toBe(stagedMode);
   });
 
   it("rejects a non-zero exit status with the exit code in the message", () => {
@@ -183,7 +219,9 @@ describe("publishDownloadArtifact", () => {
   let dir: string;
 
   beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), "nc-7367-publish-"));
+    // Canonical: the publication guard rejects a destination reached through a
+    // symbolic link, and the platform temporary root is itself a link on macOS.
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nc-7367-publish-")));
   });
 
   afterEach(() => {
@@ -202,6 +240,18 @@ describe("publishDownloadArtifact", () => {
 
     expect(fs.readFileSync(path.join(destination, "new.txt"), "utf8")).toBe("new");
     expect(fs.readFileSync(path.join(destination, "existing.txt"), "utf8")).toBe("existing");
+  });
+
+  it("preserves a 240-byte filename when publishing a directory", () => {
+    const staged = path.join(dir, "staged");
+    const destination = path.join(dir, "destination");
+    const filename = "a".repeat(240);
+    fs.mkdirSync(staged);
+    fs.writeFileSync(path.join(staged, filename), "payload");
+
+    publishDownloadArtifact(staged, destination, "dir");
+
+    expect(fs.readFileSync(path.join(destination, filename), "utf8")).toBe("payload");
   });
 
   it("rejects a destination path that traverses a symbolic link", () => {
@@ -238,6 +288,54 @@ describe("publishDownloadArtifact", () => {
     expect(fs.lstatSync(linkedParent).isSymbolicLink()).toBe(true);
     expect(fs.readlinkSync(linkedParent)).toBe(outside);
     expect(fs.existsSync(path.join(outside, "fresh.txt"))).toBe(false);
+  });
+
+  it("rejects a fresh destination whose symbolic-link parent chain already exists", () => {
+    const staged = path.join(dir, "staged.txt");
+    const outside = path.join(dir, "outside");
+    const destinationRoot = path.join(dir, "destination");
+    const linkedParent = path.join(destinationRoot, "symlink-parent");
+    const destination = path.join(linkedParent, "subdir", "newfile.txt");
+    fs.writeFileSync(staged, "payload");
+    // The directory below the link exists, so every component of the
+    // destination parent resolves and the walk has nothing left to create.
+    fs.mkdirSync(path.join(outside, "subdir"), { recursive: true });
+    fs.mkdirSync(destinationRoot);
+    fs.symlinkSync(outside, linkedParent);
+
+    expect(() => publishDownloadArtifact(staged, destination, "file")).toThrow(
+      /destination path '.*symlink-parent' is a symbolic link/,
+    );
+    expect(fs.lstatSync(linkedParent).isSymbolicLink()).toBe(true);
+    expect(fs.readdirSync(path.join(outside, "subdir"))).toEqual([]);
+  });
+
+  it("rejects a directory publication below an existing symbolic-link parent", () => {
+    const staged = path.join(dir, "staged");
+    const outside = path.join(dir, "outside");
+    const destinationRoot = path.join(dir, "destination");
+    const linkedParent = path.join(destinationRoot, "symlink-parent");
+    fs.mkdirSync(staged);
+    fs.writeFileSync(path.join(staged, "new.txt"), "new");
+    fs.mkdirSync(path.join(outside, "subdir"), { recursive: true });
+    fs.mkdirSync(destinationRoot);
+    fs.symlinkSync(outside, linkedParent);
+
+    expect(() => publishDownloadArtifact(staged, path.join(linkedParent, "subdir"), "dir")).toThrow(
+      /destination path '.*symlink-parent' is a symbolic link/,
+    );
+    expect(fs.readdirSync(path.join(outside, "subdir"))).toEqual([]);
+  });
+
+  it("publishes a fresh destination whose parent chain holds no symbolic link", () => {
+    const staged = path.join(dir, "staged.txt");
+    const destination = path.join(dir, "destination", "subdir", "newfile.txt");
+    fs.writeFileSync(staged, "payload");
+    fs.mkdirSync(path.join(dir, "destination", "subdir"), { recursive: true });
+
+    publishDownloadArtifact(staged, destination, "file");
+
+    expect(fs.readFileSync(destination, "utf8")).toBe("payload");
   });
 
   it("rejects a destination parent swapped for a symbolic link before publication", () => {
@@ -285,6 +383,9 @@ describe("publishDownloadArtifact", () => {
     expect(fs.readFileSync(outside, "utf8")).toBe("outside");
   });
 
+  // #10636: the destination directory used to be created before the staged
+  // members were inspected, so a rejected artifact still published a partial
+  // host destination.
   it("rejects a symbolic link in the staged artifact without publishing it", () => {
     const staged = path.join(dir, "staged");
     const outside = path.join(dir, "outside.txt");
@@ -296,9 +397,48 @@ describe("publishDownloadArtifact", () => {
     expect(() => publishDownloadArtifact(staged, destination, "dir")).toThrow(
       /Refusing to publish symbolic link from staged artifact/,
     );
+    expect(fs.existsSync(destination)).toBe(false);
     expect(fs.existsSync(path.join(destination, "linked.txt"))).toBe(false);
     expect(fs.readFileSync(outside, "utf8")).toBe("outside");
   });
+
+  it("leaves a fresh destination absent when a nested member is a symbolic link (#10636)", () => {
+    const staged = path.join(dir, "staged");
+    const outside = path.join(dir, "outside.txt");
+    const destination = path.join(dir, "destination");
+    fs.mkdirSync(path.join(staged, "nested"), { recursive: true });
+    fs.writeFileSync(outside, "outside");
+    fs.writeFileSync(path.join(staged, "keep.txt"), "keep");
+    fs.symlinkSync(outside, path.join(staged, "nested", "linked.txt"));
+
+    expect(() => publishDownloadArtifact(staged, destination, "dir")).toThrow(
+      /Refusing to publish symbolic link from staged artifact/,
+    );
+    expect(fs.existsSync(destination)).toBe(false);
+    expect(fs.readFileSync(outside, "utf8")).toBe("outside");
+  });
+
+  it.runIf(process.platform !== "win32")(
+    "leaves a fresh destination absent when a nested member is a FIFO (#10636)",
+    () => {
+      const staged = path.join(dir, "staged");
+      const destination = path.join(dir, "destination");
+      const fifo = path.join(staged, "nested", "input");
+      fs.mkdirSync(path.dirname(fifo), { recursive: true });
+      fs.writeFileSync(path.join(staged, "keep.txt"), "keep");
+      const created = actualChildProcess.spawnSync("mkfifo", [fifo], {
+        encoding: "utf8",
+        timeout: 5_000,
+      });
+      expect(created.status, created.stderr).toBe(0);
+      expect(fs.lstatSync(fifo).isFIFO()).toBe(true);
+
+      expect(() => publishDownloadArtifact(staged, destination, "dir")).toThrow(
+        /Refusing to publish unsupported staged artifact/,
+      );
+      expect(fs.existsSync(destination)).toBe(false);
+    },
+  );
 
   it("replaces an existing regular file", () => {
     const staged = path.join(dir, "staged.txt");

@@ -35,7 +35,10 @@ export function dockerBuild(
   const buildArgFlags = Array.isArray(buildArgs)
     ? buildArgs.flatMap((arg) => ["--build-arg", arg])
     : Object.entries(buildArgs ?? {})
-        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+        .sort(([left], [right]) => {
+          if (left < right) return -1;
+          return left > right ? 1 : 0;
+        })
         .flatMap(([key, value]) => ["--build-arg", `${key}=${value}`]);
   const platformFlags: string[] = platform ? ["--platform", platform] : [];
   const args = [
@@ -44,7 +47,10 @@ export function dockerBuild(
     ...platformFlags,
     ...buildArgFlags,
     ...Object.entries(labels ?? {})
-      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+      .sort(([left], [right]) => {
+        if (left < right) return -1;
+        return left > right ? 1 : 0;
+      })
       .flatMap(([key, value]) => ["--label", `${key}=${value}`]),
     "-f",
     dockerfilePath,

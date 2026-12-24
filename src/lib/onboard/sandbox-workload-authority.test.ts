@@ -11,8 +11,8 @@ import {
   MANAGED_IMAGE_CAPABILITY_CONTRACT_VERSION,
   MANAGED_IMAGE_REPOSITORIES,
   MANAGED_IMAGE_STARTUP_PROFILE_CONTRACT_VERSION,
+  type ManagedImageAgent,
   type ManagedImagePlatform,
-  type ShippedManagedImageAgent,
 } from "./managed-image/contract";
 import { encodeManagedStartupProfile } from "./managed-startup/profile";
 import { ManagedWorkloadAuthorityError, readManagedWorkloadAuthority } from "./workload/authority";
@@ -22,12 +22,12 @@ const PLATFORMS = ["linux/amd64", "linux/arm64"] as const;
 type ManagedWorkloadReceipt = Extract<SandboxWorkloadReceipt, { readonly kind: "managed-image" }>;
 
 function managedReceipt(
-  agent: ShippedManagedImageAgent,
+  agent: ManagedImageAgent,
   platform: ManagedImagePlatform,
-  profileAgent: ShippedManagedImageAgent = agent,
+  profileAgent: ManagedImageAgent = agent,
 ): ManagedWorkloadReceipt {
   const encodedProfile = encodeManagedStartupProfile(managedStartupE2eProfile(profileAgent));
-  const digest = agent === "openclaw" ? "a" : agent === "hermes" ? "b" : "c";
+  const digest = agent === "openclaw" ? "a" : agent === "hermes" ? "b" : agent === "pi" ? "e" : "c";
   return {
     schemaVersion: 1,
     kind: "managed-image",
@@ -46,7 +46,7 @@ function managedReceipt(
 }
 
 function managedEntry(
-  agent: ShippedManagedImageAgent,
+  agent: ManagedImageAgent,
   platform: ManagedImagePlatform = "linux/amd64",
   receipt: ManagedWorkloadReceipt = managedReceipt(agent, platform),
 ): SandboxEntry {
@@ -60,24 +60,25 @@ function managedEntry(
 }
 
 describe("managed workload authority", () => {
-  it.each(
-    AGENTS.flatMap((agent) => PLATFORMS.map((platform) => [agent, platform] as const)),
-  )("validates exact %s authority on %s", (agent, platform) => {
-    const row = managedEntry(agent, platform);
-    const authority = readManagedWorkloadAuthority(row);
+  it.each(AGENTS.flatMap((agent) => PLATFORMS.map((platform) => [agent, platform] as const)))(
+    "validates exact %s authority on %s",
+    (agent, platform) => {
+      const row = managedEntry(agent, platform);
+      const authority = readManagedWorkloadAuthority(row);
 
-    expect(authority).toMatchObject({
-      agent,
-      contract: { agent, platform },
-      profile: { agent },
-      receipt: { kind: "managed-image", platform },
-    });
-    expect(authority?.receipt).not.toBe(row.workload);
-    expect(Object.isFrozen(authority)).toBe(true);
-    expect(Object.isFrozen(authority?.receipt)).toBe(true);
-    expect(Object.isFrozen(authority?.contract.source)).toBe(true);
-    expect(Object.isFrozen(authority?.profile.proxy)).toBe(true);
-  });
+      expect(authority).toMatchObject({
+        agent,
+        contract: { agent, platform },
+        profile: { agent },
+        receipt: { kind: "managed-image", platform },
+      });
+      expect(authority?.receipt).not.toBe(row.workload);
+      expect(Object.isFrozen(authority)).toBe(true);
+      expect(Object.isFrozen(authority?.receipt)).toBe(true);
+      expect(Object.isFrozen(authority?.contract.source)).toBe(true);
+      expect(Object.isFrozen(authority?.profile.proxy)).toBe(true);
+    },
+  );
 
   it("returns null only for an unambiguously non-managed workload", () => {
     expect(
@@ -94,6 +95,42 @@ describe("managed workload authority", () => {
       }),
     ).toBeNull();
   });
+
+  it.each(["openclaw", "hermes"] as const)(
+    "preserves explicit external %s adoption only with a valid matching receipt",
+    (agent) => {
+      const reference = `${MANAGED_IMAGE_REPOSITORIES[agent]}@sha256:${"a".repeat(64)}`;
+      const external = {
+        agent,
+        imageTag: reference,
+        fromDockerfile: null,
+        workload: {
+          schemaVersion: 1,
+          kind: "external-image",
+          reference,
+          platform: "linux/amd64",
+          runtimeImageContentId: `sha256:${"b".repeat(64)}`,
+          shared: true,
+        },
+      } as const;
+      expect(readManagedWorkloadAuthority(external)).toBeNull();
+      expect(() =>
+        readManagedWorkloadAuthority({
+          ...external,
+          imageTag: `${MANAGED_IMAGE_REPOSITORIES[agent]}@sha256:${"c".repeat(64)}`,
+        }),
+      ).toThrow(ManagedWorkloadAuthorityError);
+      expect(() =>
+        readManagedWorkloadAuthority({ ...external, fromDockerfile: "/tmp/Dockerfile" }),
+      ).toThrow(ManagedWorkloadAuthorityError);
+      expect(() =>
+        readManagedWorkloadAuthority({
+          ...external,
+          workload: { ...external.workload, runtimeImageContentId: "invalid" },
+        }),
+      ).toThrow(ManagedWorkloadAuthorityError);
+    },
+  );
 
   it("rejects missing explicit agent identity", () => {
     expect(() =>
@@ -156,5 +193,36 @@ describe("managed workload authority", () => {
         fromDockerfile: "/tmp/Dockerfile",
       }),
     ).toThrow(/cannot be combined with a custom Dockerfile/u);
+  });
+
+  it.each(PLATFORMS)(
+    "restores an accepted candidate image identity from its durable receipt on %s (#7927)",
+    (platform) => {
+      const authority = readManagedWorkloadAuthority(managedEntry("pi", platform));
+
+      expect(authority).toMatchObject({
+        agent: "pi",
+        contract: { agent: "pi", platform, image: MANAGED_IMAGE_REPOSITORIES.pi },
+        profile: { agent: "pi" },
+      });
+    },
+  );
+
+  it("reads a candidate authority without consulting the candidate selection gate (#7927)", () => {
+    expect(readManagedWorkloadAuthority(managedEntry("pi"))?.agent).toBe("pi");
+  });
+
+  it("rejects a candidate receipt whose profile targets another agent (#7927)", () => {
+    expect(() =>
+      readManagedWorkloadAuthority(
+        managedEntry("pi", "linux/amd64", managedReceipt("pi", "linux/amd64", "hermes")),
+      ),
+    ).toThrow(ManagedWorkloadAuthorityError);
+  });
+
+  it("still rejects an agent outside the managed image set (#7927)", () => {
+    expect(() =>
+      readManagedWorkloadAuthority({ ...managedEntry("pi"), agent: "not-an-agent" }),
+    ).toThrow(/is not a managed-image agent/u);
   });
 });

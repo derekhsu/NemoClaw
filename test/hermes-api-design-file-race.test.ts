@@ -9,14 +9,16 @@ it.each([
   ["SOUL.md", "fifo"],
   ["skill", "symlink"],
   ["skill", "fifo"],
-])("refuses a %s %s swap without blocking or changing its target permissions", (surface, replacement) => {
-  const guard = path.resolve(import.meta.dirname, "../agents/hermes/runtime-config-guard.py");
-  const result = spawnSync(
-    "python3",
-    [
-      "-I",
-      "-c",
-      String.raw`
+])(
+  "refuses a %s %s swap without blocking or changing its target permissions",
+  (surface, replacement) => {
+    const guard = path.resolve(import.meta.dirname, "../agents/hermes-01x/runtime-config-guard.py");
+    const result = spawnSync(
+      "python3",
+      [
+        "-I",
+        "-c",
+        String.raw`
 import importlib.util, os, pathlib, stat, sys, tempfile
 replacement = sys.argv[2]
 surface = sys.argv[3]
@@ -78,27 +80,27 @@ with tempfile.TemporaryDirectory() as root:
     assert stat.S_IMODE(victim.stat().st_mode) == 0o600
 print("denied")
 `,
-      guard,
-      replacement,
-      surface,
-    ],
-    { encoding: "utf8", timeout: 3000 },
-  );
-  expect(result.status, result.stderr).toBe(0);
-  expect(result.stdout.trim()).toBe("denied");
-});
+        guard,
+        replacement,
+        surface,
+      ],
+      { encoding: "utf8", timeout: 3000 },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe("denied");
+  },
+);
 
-it.each([
-  "symlink",
-  "rename-out",
-])("does not follow a replaced skill ancestor into an unrelated file (%s)", (replacement) => {
-  const guard = path.resolve(import.meta.dirname, "../agents/hermes/runtime-config-guard.py");
-  const result = spawnSync(
-    "python3",
-    [
-      "-I",
-      "-c",
-      String.raw`
+it.each(["symlink", "rename-out"])(
+  "does not follow a replaced skill ancestor into an unrelated file (%s)",
+  (replacement) => {
+    const guard = path.resolve(import.meta.dirname, "../agents/hermes-01x/runtime-config-guard.py");
+    const result = spawnSync(
+      "python3",
+      [
+        "-I",
+        "-c",
+        String.raw`
 import importlib.util, os, pathlib, shutil, stat, sys, tempfile
 replacement = sys.argv[2]
 spec = importlib.util.spec_from_file_location("guard", sys.argv[1])
@@ -161,11 +163,12 @@ with tempfile.TemporaryDirectory() as root:
     assert victim.read_text() == "private"
 print("contained")
 `,
-      guard,
-      replacement,
-    ],
-    { encoding: "utf8", timeout: 3000 },
-  );
-  expect(result.status, result.stderr).toBe(0);
-  expect(result.stdout.trim()).toBe("contained");
-});
+        guard,
+        replacement,
+      ],
+      { encoding: "utf8", timeout: 3000 },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe("contained");
+  },
+);

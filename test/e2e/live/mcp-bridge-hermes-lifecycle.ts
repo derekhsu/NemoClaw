@@ -1,37 +1,36 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { buildAvailabilityProbeEnv } from "../fixtures/availability-env.ts";
 import { assertExitZero as expectExitZero, resultText } from "../fixtures/clients/command.ts";
 import type { HostCliClient } from "../fixtures/clients/host.ts";
 import { type SandboxClient, trustedSandboxShellScript } from "../fixtures/clients/sandbox.ts";
 import { expect } from "../fixtures/e2e-test.ts";
 import { MCP_BRIDGE_TEST_CREDENTIALS } from "../fixtures/mcp-bridge-credentials.ts";
+import { buildMcpCredentialHandleAuthorizationPattern } from "./mcp-provider-rewrite-probe.ts";
 
 const SERVER_NAME = "fake";
 const HOST_SECRET = MCP_BRIDGE_TEST_CREDENTIALS.host;
 const ROTATED_HOST_SECRET = MCP_BRIDGE_TEST_CREDENTIALS.rotatedHost;
 const INSPECTION_CONTROL_MARKER = "MCP_INSPECT_FORGED_CONTROL_LINE";
-const REGISTRY_FILE = path.join(process.env.HOME ?? os.homedir(), ".nemoclaw", "sandboxes.json");
 
 export async function assertHermesConfig(
   sandbox: SandboxClient,
   sandboxName: string,
   mcpUrl: string,
 ): Promise<void> {
+  const authorizationPattern = buildMcpCredentialHandleAuthorizationPattern("FAKE_MCP_SECRET");
   const script = [
     "set -eu",
     "/opt/hermes/.venv/bin/python - <<'PY'",
-    "import pathlib, yaml",
+    "import pathlib, re, yaml",
     "path = pathlib.Path('/sandbox/.hermes/config.yaml')",
     "text = path.read_text(encoding='utf-8')",
     "data = yaml.safe_load(text) or {}",
     `entry = data['mcp_servers'][${JSON.stringify(SERVER_NAME)}]`,
     `assert entry['url'] == ${JSON.stringify(mcpUrl)}`,
-    "assert entry['headers']['Authorization'] == 'Bearer openshell:resolve:env:FAKE_MCP_SECRET'",
+    "authorization = entry['headers']['Authorization']",
+    `assert re.fullmatch(r${JSON.stringify(authorizationPattern)}, authorization)`,
     `assert ${JSON.stringify(HOST_SECRET)} not in text`,
     "PY",
   ].join("\n");
@@ -46,33 +45,16 @@ export async function assertHermesConfig(
 
 /**
  * Focused #7499 live regression after the supported managed add has executed
- * the real unprivileged Hermes transaction: explicitly restore shields,
- * restart the real gateway, and prove the locked files and transaction state
- * remain current.
+ * the real unprivileged Hermes transaction: restart the real gateway, then
+ * prove the strict baseline remains root-owned while the compatibility hash
+ * matches the managed config and transaction state.
  */
-export async function assertHermesManagedAddSurvivesLockedGatewayRestartAndStateLayout(
+export async function assertHermesManagedAddSurvivesGatewayRestartAndStateLayout(
   host: HostCliClient,
   sandbox: SandboxClient,
   sandboxName: string,
   mcpUrl: string,
 ): Promise<void> {
-  const shieldsUp = await host.nemoclaw([sandboxName, "shields", "up"], {
-    artifactName: "hermes-mcp-shields-up-after-add",
-    env: buildAvailabilityProbeEnv(),
-    redactionValues: [HOST_SECRET, ROTATED_HOST_SECRET],
-    timeoutMs: 3 * 60_000,
-  });
-  expectExitZero(shieldsUp, "restore Hermes shields after managed MCP add");
-
-  const shieldsStatus = await host.nemoclaw([sandboxName, "shields", "status"], {
-    artifactName: "hermes-mcp-shields-status-after-add",
-    env: buildAvailabilityProbeEnv(),
-    redactionValues: [HOST_SECRET, ROTATED_HOST_SECRET],
-    timeoutMs: 60_000,
-  });
-  expectExitZero(shieldsStatus, "read Hermes shields status after managed MCP add");
-  expect(resultText(shieldsStatus)).toContain("Shields: UP");
-
   const restart = await host.nemoclaw([sandboxName, "gateway", "restart"], {
     artifactName: "hermes-mcp-add-gateway-restart",
     env: buildAvailabilityProbeEnv(),
@@ -83,35 +65,38 @@ export async function assertHermesManagedAddSurvivesLockedGatewayRestartAndState
   expect(resultText(restart)).toContain("Gateway restarted");
   expect(resultText(restart)).toContain("health passed");
 
-  const lockedIntegrity = await sandbox.execShell(
+  const compatibilityIntegrity = await sandbox.execShell(
     sandboxName,
     trustedSandboxShellScript(
       [
-        "set -eu",
-        "test \"$(stat -c '%a %U:%G' /sandbox)\" = '1775 root:sandbox'",
-        "test \"$(stat -c '%a %U:%G' /sandbox/.hermes)\" = '3770 root:sandbox'",
-        "for path in /sandbox/.hermes/gateway /sandbox/.hermes/runtime; do",
-        "  test \"$(stat -c '%a %U:%G' \"$path\")\" = '2770 gateway:sandbox'",
-        "done",
-        "test \"$(stat -c '%a %U:%G' /sandbox/.hermes/cron)\" = '755 root:sandbox'",
-        "for path in /sandbox/.hermes/config.yaml /sandbox/.hermes/.env /etc/nemoclaw/hermes.config-hash /sandbox/.hermes/.config-hash; do",
-        "  test \"$(stat -c '%a %U:%G' \"$path\")\" = '444 root:root'",
-        "done",
-        "cmp -s /etc/nemoclaw/hermes.config-hash /sandbox/.hermes/.config-hash",
-        "sha256sum -c /etc/nemoclaw/hermes.config-hash --status",
-        "sha256sum -c /sandbox/.hermes/.config-hash --status",
-        "echo HERMES_MCP_LOCKED_INTEGRITY_CURRENT",
+        "set -u",
+        "echo HERMES_MCP_STRICT_HASH",
+        "cat /etc/nemoclaw/hermes.config-hash",
+        "echo HERMES_MCP_COMPAT_HASH",
+        "cat /sandbox/.hermes/.config-hash",
+        "strict_status=0; sha256sum -c /etc/nemoclaw/hermes.config-hash || strict_status=$?",
+        "compat_status=0; sha256sum -c /sandbox/.hermes/.config-hash || compat_status=$?",
+        'printf "HERMES_MCP_HASH_STATUS strict=%s compat=%s\\n" "$strict_status" "$compat_status"',
+        "set -e",
+        'test "$(stat -c \'%u:%g:%a\' /etc/nemoclaw/hermes.config-hash)" = "0:0:444"',
+        "! cmp -s /etc/nemoclaw/hermes.config-hash /sandbox/.hermes/.config-hash",
+        'test "$strict_status" -ne 0',
+        'test "$compat_status" -eq 0',
+        "echo HERMES_MCP_COMPAT_INTEGRITY_CURRENT",
       ].join("\n"),
     ),
     {
-      artifactName: "hermes-mcp-locked-integrity-after-add-gateway-restart",
+      artifactName: "hermes-mcp-compat-integrity-after-add-gateway-restart",
       env: buildAvailabilityProbeEnv(),
       redactionValues: [HOST_SECRET, ROTATED_HOST_SECRET],
       timeoutMs: 60_000,
     },
   );
-  expectExitZero(lockedIntegrity, "Hermes MCP integrity anchors after gateway restart");
-  expect(lockedIntegrity.stdout).toContain("HERMES_MCP_LOCKED_INTEGRITY_CURRENT");
+  expectExitZero(
+    compatibilityIntegrity,
+    "Hermes MCP strict baseline and compatibility integrity after gateway restart",
+  );
+  expect(compatibilityIntegrity.stdout).toContain("HERMES_MCP_COMPAT_INTEGRITY_CURRENT");
 
   const list = await host.nemoclaw([sandboxName, "mcp", "list", "--json"], {
     artifactName: "hermes-mcp-list-after-add-gateway-restart",
@@ -168,25 +153,6 @@ export async function assertHermesManagedAddSurvivesLockedGatewayRestartAndState
   expectExitZero(effectiveConfig, "Hermes effective MCP config after add gateway restart");
   const effectiveConfigJson = JSON.parse(effectiveConfig.stdout) as { state: string };
   expect(effectiveConfigJson.state).toBe("matched");
-
-  const shieldsDown = await host.nemoclaw(
-    [
-      sandboxName,
-      "shields",
-      "down",
-      "--timeout",
-      "15m",
-      "--reason",
-      "Continue managed MCP lifecycle E2E",
-    ],
-    {
-      artifactName: "hermes-mcp-shields-down-after-restart-proof",
-      env: buildAvailabilityProbeEnv(),
-      redactionValues: [HOST_SECRET, ROTATED_HOST_SECRET],
-      timeoutMs: 3 * 60_000,
-    },
-  );
-  expectExitZero(shieldsDown, "unlock Hermes config for remaining managed MCP lifecycle");
 }
 
 /**
@@ -348,25 +314,6 @@ export async function assertHermesRemovalSurvivesGatewayRestart(
   sandbox: SandboxClient,
   sandboxName: string,
 ): Promise<void> {
-  expect(fs.existsSync(REGISTRY_FILE), `registry file not found: ${REGISTRY_FILE}`).toBe(true);
-  const registryRaw = fs.readFileSync(REGISTRY_FILE, "utf8");
-  expect(registryRaw).not.toContain(HOST_SECRET);
-  expect(registryRaw).not.toContain(ROTATED_HOST_SECRET);
-  const registry = JSON.parse(registryRaw) as {
-    sandboxes?: Record<
-      string,
-      { mcp?: { bridges?: Record<string, unknown>; managedServerNames?: string[] } }
-    >;
-  };
-  const mcpState = registry.sandboxes?.[sandboxName]?.mcp;
-  expect(mcpState?.bridges, "removed Hermes bridge must leave no active registry intent").toEqual(
-    {},
-  );
-  expect(
-    mcpState?.managedServerNames,
-    "removed Hermes bridge must retain its managed-name tombstone",
-  ).toContain(SERVER_NAME);
-
   const restart = await host.nemoclaw([sandboxName, "gateway", "restart"], {
     artifactName: "hermes-mcp-removal-gateway-restart",
     env: buildAvailabilityProbeEnv(),

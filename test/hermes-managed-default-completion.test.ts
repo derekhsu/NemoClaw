@@ -7,49 +7,48 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { extractShellFunction, runHermesBashHarness } from "./support/hermes-shell-harness";
 
-const start = path.join(import.meta.dirname, "../agents/hermes/start.sh");
-const guard = path.join(import.meta.dirname, "../agents/hermes/runtime-config-guard.py");
+const start = path.join(import.meta.dirname, "../agents/hermes-01x/start.sh");
+const guard = path.join(import.meta.dirname, "../agents/hermes-01x/runtime-config-guard.py");
 
-it.each([
-  "after-poll",
-  "before-poll",
-  "unfinished",
-])("recovers a completed transaction gateway exit %s", (scenario) => {
-  const source = fs.readFileSync(start, "utf8");
-  const result = runHermesBashHarness([
-    "GATEWAY_PID=21",
-    "GATEWAY_PID_START_IDENTITY=1200",
-    "INTERNAL_PORT=18642",
-    "HERMES_MANAGED_DEFAULT_PENDING=1",
-    "HERMES_MANAGED_GATEWAY_EXIT_COUNT=0",
-    scenario === "after-poll" ? "CHECKS=0" : "CHECKS=1",
-    'hermes_tracked_role_is_current() { (( CHECKS+=1 )); [ "$CHECKS" -le 1 ]; }',
-    // The real marker check must clear pending before the subsequent exit.
-    scenario === "unfinished"
-      ? '[() { case "$*" in *\'/sandbox/.hermes/.nemoclaw-hermes-restart-seal\'*) case "$1 $2" in "! -e") return 1 ;; *) return 0 ;; esac ;; *) builtin [ "$@" ;; esac; }'
-      : '[() { case "$*" in *\'/sandbox/.hermes/.nemoclaw-hermes-restart-seal\'*) builtin [ "$1" = "!" ]; return ;; *) builtin [ "$@" ;; esac; }',
-    "stat() { printf '0:0 600 1\\n'; }",
-    "hermes_gateway_healthy() { return 0; }",
-    "ensure_hermes_supervised_auxiliaries() { return 0; }",
-    "refresh_hermes_supervised_child_pids() { :; }",
-    "sleep() { :; }",
-    "mark_hermes_gateway_stopped() { :; }",
-    "hermes_managed_gateway_exit_was_host_authorized() { HERMES_MANAGED_DEFAULT_TOKEN=; return 1; }",
-    "record_hermes_managed_gateway_exit() { HERMES_MANAGED_GATEWAY_EXIT_COUNT=1; }",
-    "recover_hermes_gateway_current_user() { printf 'recovered pending=%s\\n' \"$HERMES_MANAGED_DEFAULT_PENDING\"; exit 0; }",
-    extractShellFunction(source, "hermes_managed_default_transaction_pending"),
-    extractShellFunction(source, "supervise_hermes_gateway_current_user"),
-    "supervise_hermes_gateway_current_user",
-  ]);
-  if (scenario === "unfinished") {
-    expect(result.status).toBe(1);
-    expect(result.stdout).toBe("");
-    expect(result.stderr).toContain("refusing automatic recovery");
-  } else {
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toBe("recovered pending=0\n");
-  }
-});
+it.each(["after-poll", "before-poll", "unfinished"])(
+  "recovers a completed transaction gateway exit %s",
+  (scenario) => {
+    const source = fs.readFileSync(start, "utf8");
+    const result = runHermesBashHarness([
+      "GATEWAY_PID=21",
+      "GATEWAY_PID_START_IDENTITY=1200",
+      "INTERNAL_PORT=18642",
+      "HERMES_MANAGED_DEFAULT_PENDING=1",
+      "HERMES_MANAGED_GATEWAY_EXIT_COUNT=0",
+      scenario === "after-poll" ? "CHECKS=0" : "CHECKS=1",
+      'hermes_tracked_role_is_current() { (( CHECKS+=1 )); [ "$CHECKS" -le 1 ]; }',
+      // The real marker check must clear pending before the subsequent exit.
+      scenario === "unfinished"
+        ? '[() { case "$*" in *\'/sandbox/.hermes/.nemoclaw-hermes-restart-seal\'*) case "$1 $2" in "! -e") return 1 ;; *) return 0 ;; esac ;; *) builtin [ "$@" ;; esac; }'
+        : '[() { case "$*" in *\'/sandbox/.hermes/.nemoclaw-hermes-restart-seal\'*) builtin [ "$1" = "!" ]; return ;; *) builtin [ "$@" ;; esac; }',
+      "stat() { printf '0:0 600 1\\n'; }",
+      "hermes_gateway_healthy() { return 0; }",
+      "ensure_hermes_supervised_auxiliaries() { return 0; }",
+      "refresh_hermes_supervised_child_pids() { :; }",
+      "sleep() { :; }",
+      "mark_hermes_gateway_stopped() { :; }",
+      "hermes_managed_gateway_exit_was_host_authorized() { HERMES_MANAGED_DEFAULT_TOKEN=; return 1; }",
+      "record_hermes_managed_gateway_exit() { HERMES_MANAGED_GATEWAY_EXIT_COUNT=1; }",
+      "recover_hermes_gateway_current_user() { printf 'recovered pending=%s\\n' \"$HERMES_MANAGED_DEFAULT_PENDING\"; exit 0; }",
+      extractShellFunction(source, "hermes_managed_default_transaction_pending"),
+      extractShellFunction(source, "supervise_hermes_gateway_current_user"),
+      "supervise_hermes_gateway_current_user",
+    ]);
+    if (scenario === "unfinished") {
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("refusing automatic recovery");
+    } else {
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toBe("recovered pending=0\n");
+    }
+  },
+);
 
 const finishHarness = String.raw`
 import importlib.util, json, pathlib, sys, tempfile

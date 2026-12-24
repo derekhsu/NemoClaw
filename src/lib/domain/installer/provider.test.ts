@@ -20,27 +20,29 @@ describe("installer provider helpers", () => {
     expect(normalizeInstallerProvider("anthropiccompatible")).toBe("anthropicCompatible");
     expect(normalizeInstallerProvider(" AnthropicCompatible ")).toBe("anthropicCompatible");
     expect(normalizeInstallerProvider("vllm")).toBe("vllm");
-    expect(normalizeInstallerProvider("routed")).toBe("routed");
+    expect(normalizeInstallerProvider("routed")).toBeNull();
     expect(normalizeInstallerProvider("")).toBeNull();
     expect(normalizeInstallerProvider("unsupported")).toBeNull();
   });
 
-  it("keeps provider values and aliases aligned with normalization", () => {
-    for (const provider of INSTALLER_PROVIDER_VALUES) {
-      expect(normalizeInstallerProvider(provider)).toBe(provider);
-    }
-    for (const [alias, provider] of Object.entries(INSTALLER_PROVIDER_ALIASES)) {
-      expect(normalizeInstallerProvider(alias)).toBe(provider);
-    }
+  it.each(INSTALLER_PROVIDER_VALUES)("preserves canonical provider %s", (provider) => {
+    expect(normalizeInstallerProvider(provider)).toBe(provider);
   });
+
+  it.each(Object.entries(INSTALLER_PROVIDER_ALIASES))(
+    "normalizes provider alias %s to %s",
+    (alias, provider) => {
+      expect(normalizeInstallerProvider(alias)).toBe(provider);
+    },
+  );
 
   it("keeps help text values aligned with install.sh usage", () => {
     expect(installerProviderHelpValues()).toBe(
-      "build, openrouter, openai, anthropic, anthropicCompatible, gemini, ollama, custom, nim-local, vllm, routed",
+      "build, openrouter, openai, anthropic, anthropicCompatible, gemini, ollama, custom, nim-local, vllm",
     );
     expect(installerProviderUsageLines()).toEqual([
       "build | openrouter | openai | anthropic",
-      "anthropicCompatible | gemini | ollama | custom | nim-local | vllm | routed",
+      "anthropicCompatible | gemini | ollama | custom | nim-local | vllm",
       "aliases: anthropiccompatible -> anthropicCompatible, cloud -> build, nim -> nim-local, open-router -> openrouter, openrouterai -> openrouter",
     ]);
   });

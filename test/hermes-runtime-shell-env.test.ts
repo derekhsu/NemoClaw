@@ -10,14 +10,14 @@ import { describe, expect, it } from "vitest";
 import { shellQuote } from "../src/lib/core/shell-quote";
 import { bashPrintfQ } from "./support/hermes-shell-harness";
 
-const START_SCRIPT = path.join(import.meta.dirname, "..", "agents", "hermes", "start.sh");
+const START_SCRIPT = path.join(import.meta.dirname, "..", "agents", "hermes-01x", "start.sh");
 
 function extractRuntimeShellEnvBlock(src: string): string {
   const start = src.indexOf("write_runtime_shell_env() {");
   const end = src.indexOf("\nwrite_runtime_shell_env\n", start);
   expect(
     start >= 0 && end >= 0,
-    "Expected write_runtime_shell_env block in agents/hermes/start.sh",
+    "Expected write_runtime_shell_env block in agents/hermes-01x/start.sh",
   ).toBe(true);
   return src.slice(start, end).trimEnd();
 }
@@ -107,7 +107,7 @@ function runRuntimeShellEnvBootstrap() {
   }
 }
 
-describe("agents/hermes/start.sh runtime shell env", () => {
+describe("agents/hermes-01x/start.sh runtime shell env", () => {
   it("puts the Hermes configure guard in the sourced proxy env file", () => {
     const run = runRuntimeShellEnvBootstrap();
     const escapedCaFile = bashPrintfQ(run.caFile);

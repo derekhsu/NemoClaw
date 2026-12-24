@@ -1,35 +1,23 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { expectNoSandboxDelete } from "../../../../test/helpers/rebuild-delete-assertions";
 import {
   createRebuildFlowHarness,
+  installRebuildFlowTestHooks,
   makePreparedRecoveryManifest,
-  resetRebuildFlowTestEnvironment,
-  restoreRebuildFlowTestEnvironment,
-  snapshotEnv,
-} from "../../../../test/helpers/rebuild-flow-harness";
-
-const restoreSandboxEnv = snapshotEnv([
-  "NEMOCLAW_SANDBOX_NAME",
-  "NEMOCLAW_ACCEPT_THIRD_PARTY_SOFTWARE",
-]);
+} from "../../../../test/helpers/rebuild-flow-generic-harness";
 
 describe("prepared rebuild recovery", () => {
-  beforeEach(() => {
-    resetRebuildFlowTestEnvironment();
-  });
-
-  afterEach(() => {
-    restoreRebuildFlowTestEnvironment();
-    restoreSandboxEnv();
-  });
+  installRebuildFlowTestHooks({ acceptThirdPartySoftware: true });
 
   it("restores the validated pre-upgrade manifest without taking a second backup (#6114)", async () => {
     const harness = createRebuildFlowHarness({
       applyPreset: () => true,
-      sandboxListOutput: "alpha Error",
+      sandboxInventory: {
+        sandboxes: [{ name: "alpha", phase: "Error", readiness: "terminal" }],
+      },
     });
     const recoveryManifest = makePreparedRecoveryManifest();
 
@@ -70,7 +58,9 @@ describe("prepared rebuild recovery", () => {
   it("carries confirmed legacy managed-image recovery through the delete edge (#6114)", async () => {
     const harness = createRebuildFlowHarness({
       applyPreset: () => true,
-      sandboxListOutput: "alpha Error",
+      sandboxInventory: {
+        sandboxes: [{ name: "alpha", phase: "Error", readiness: "terminal" }],
+      },
       sandboxEntry: { nemoclawVersion: null },
       managedImageEvidence: false,
     });
@@ -98,7 +88,9 @@ describe("prepared rebuild recovery", () => {
 
   it("rejects an ambiguous legacy image without the scoped recovery capability (#6114)", async () => {
     const harness = createRebuildFlowHarness({
-      sandboxListOutput: "alpha Error",
+      sandboxInventory: {
+        sandboxes: [{ name: "alpha", phase: "Error", readiness: "terminal" }],
+      },
       sandboxEntry: { nemoclawVersion: null },
       managedImageEvidence: false,
     });
@@ -116,7 +108,9 @@ describe("prepared rebuild recovery", () => {
 
   it("rejects recorded custom-image evidence despite the scoped recovery capability (#6114)", async () => {
     const harness = createRebuildFlowHarness({
-      sandboxListOutput: "alpha Error",
+      sandboxInventory: {
+        sandboxes: [{ name: "alpha", phase: "Error", readiness: "terminal" }],
+      },
       sandboxEntry: {
         nemoclawVersion: null,
         fromDockerfile: "/tmp/custom.Dockerfile",
@@ -185,7 +179,6 @@ describe("prepared rebuild recovery", () => {
         name: "alpha",
         provider: "compatible-endpoint",
         model: "new-model",
-        policies: ["npm", "github"],
         agent: null,
         agentVersion: "0.1.0",
         nemoclawVersion: "0.0.71",

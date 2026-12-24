@@ -2,21 +2,44 @@
 // SPDX-License-Identifier: Apache-2.0
 
 export type {
+  RuntimeProviderActivationCatalog,
+  RuntimeProviderActivationDeclaration,
+  RuntimeProviderActivationRegistration,
+} from "./activation";
+export {
+  composeActivatedRuntimeProviderBundles,
+  createRuntimeProviderActivationCatalog,
+  RuntimeProviderActivationError,
+} from "./activation";
+export type {
+  NativeRuntimeQualificationAuthority,
+  NativeRuntimeQualificationExpectedSource,
+  NativeRuntimeQualificationProtectedRun,
+} from "./native-qualification-authority";
+export type {
   RuntimeProviderBundle,
   RuntimeProviderBundleRegistry,
   RuntimeProviderChannelStopTransport,
   RuntimeProviderGatewayLauncher,
+  RuntimeProviderExternalImageSupport,
   RuntimeProviderManagedImageSupport,
-  RuntimeProviderPreparedStateMutationPlan,
-  RuntimeProviderStateMutationPlan,
-  RuntimeProviderStateMutationSelector,
-  RuntimeProviderStateMutationSurface,
+  RuntimeProviderWorkloadProfile,
   RuntimeProviderWorkloadCleanupPlan,
   RuntimeProviderWorkloadCleanupResult,
-  RuntimeProviderWorkloadProfile,
 } from "./contract";
+export type { PortableAgentRuntimeProviderSupport } from "../workload/portable-agent-runtime";
+export {
+  applyProviderManagedStartupRootRequest,
+  completeProviderManagedStartup,
+  finalizeProviderManagedStartupSharedState,
+  releaseProviderManagedStartupHold,
+  stageOpenClawManagedStartupBackupQuiesce,
+  refreshManagedStartupCorporateCaTrust,
+  type ProviderManagedStartupTransaction,
+} from "../managed-startup/provider-root-apply";
 export {
   CURRENT_RUNTIME_PROVIDER_BUNDLES,
+  createCurrentRuntimeProviderBundles,
   resolveCurrentRuntimeProviderBundle,
 } from "./current";
 export type { RuntimeProviderDestructiveCleanupAuthority } from "./registry";
@@ -28,7 +51,8 @@ export {
   requireRuntimeProviderDestructiveCleanupAuthority,
   requireRuntimeProviderHostLocalInferenceOperation,
   requireRuntimeProviderMutationAuthority,
+  requireRuntimeProviderReadOnlyHostMounts,
   resolveRuntimeProviderBundle,
   runtimeProviderContainerEngineIdentity,
+  runtimeProviderSupportsContainerEngineOperation,
 } from "./registry";
-export { prepareRuntimeProviderStateMutationPlan } from "./state-mutation";

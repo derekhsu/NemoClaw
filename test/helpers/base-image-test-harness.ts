@@ -25,7 +25,11 @@ export function makeAgent(overrides: Partial<AgentDefinition> = {}): AgentDefini
   return {
     name: "hermes",
     displayName: "Hermes Agent",
-    healthProbe: { url: "http://127.0.0.1:8642/health", port: 8642, timeout_seconds: 90 },
+    healthProbe: {
+      url: "http://127.0.0.1:8642/health",
+      port: 8642,
+      timeout_seconds: 90,
+    },
     forwardPort: 8642,
     dashboard: {
       kind: "api",
@@ -40,40 +44,21 @@ export function makeAgent(overrides: Partial<AgentDefinition> = {}): AgentDefini
       configFile: "config.yaml",
       envFile: ".env",
       format: "yaml",
-      shieldsFiles: [".env"],
     },
     inferenceProviderOptions: [],
     mcpCapability: {
       support: "disabled",
       reason: "test fixture",
     },
-    stateDirectories: [],
-    stateDirs: [],
-    stateDirPrefixes: [],
-    backupStateDirs: [],
-    backupStateDirPrefixes: [],
-    nonBackupStateDirs: [],
-    nonBackupStateDirPrefixes: [],
-    stateLockPlan: {
-      version: 1,
-      readOnlyRoots: [],
-      confidentialRoots: [],
-      readOnlyPrefixes: [],
-      confidentialPrefixes: [],
-      writableSubpaths: [],
-    },
-    stateLockPlanInImage: true,
-    stateFiles: [],
     userManagedFiles: [],
     versionCommand: "hermes --version",
-    expectedVersion: "2026.4.30",
+    expectedVersion: "0.21.3",
     hasDevicePairing: false,
     phoneHomeHosts: [],
     dockerfileBasePath: "/test/root/agents/hermes/Dockerfile.base",
     dockerfilePath: path.resolve(import.meta.dirname, "../../agents/hermes/Dockerfile"),
     startScriptPath: null,
     policyAdditionsPath: null,
-    policyPermissivePath: null,
     pluginDir: null,
     legacyPaths: null,
     agentDir: "/repo/root/agents/hermes",
@@ -86,6 +71,7 @@ export function makeAgent(overrides: Partial<AgentDefinition> = {}): AgentDefini
 export function withMockedDocker<T>(
   run: (deps: {
     ensureAgentBaseImage: AgentOnboardModule["ensureAgentBaseImage"];
+    createAgentSandbox: AgentOnboardModule["createAgentSandbox"];
     bindLocalAgentBaseImageToPinnedProvenance: AgentOnboardModule["bindLocalAgentBaseImageToPinnedProvenance"];
     pinTrustedAgentBaseImageOverrideForOperation: AgentOnboardModule["pinTrustedAgentBaseImageOverrideForOperation"];
     pinAgentSandboxBaseImageRef: AgentOnboardModule["pinAgentSandboxBaseImageRef"];
@@ -102,8 +88,17 @@ export function withMockedDocker<T>(
 ): T {
   const dockerRunModule = requireSource("../adapters/docker/run.js") as DockerRunModule;
   const originalDockerCapture = dockerRunModule.dockerCapture;
-  const dockerCaptureMock = vi.fn().mockReturnValue("nemoclaw-hermes-mcp-runtime-ok");
+  const originalDockerRun = dockerRunModule.dockerRun;
+  const dockerCaptureMock = vi.fn((args: readonly string[], _options?: unknown) =>
+    args.includes("/opt/hermes/.venv/bin/python")
+      ? "nemoclaw-hermes-mcp-runtime-ok"
+      : "nemoclaw-security-inventory-ok",
+  );
   dockerRunModule.dockerCapture = dockerCaptureMock as DockerRunModule["dockerCapture"];
+  dockerRunModule.dockerRun = ((...args) => ({
+    status: 0,
+    stdout: dockerCaptureMock(...args),
+  })) as DockerRunModule["dockerRun"];
 
   const dockerImageModule = requireSource("../adapters/docker/image.js") as DockerImageModule;
   const dockerInfoModule = requireSource("../adapters/docker/info.js") as DockerInfoModule;
@@ -162,6 +157,7 @@ export function withMockedDocker<T>(
     const agentOnboardModule = requireSource("./onboard.js") as AgentOnboardModule;
     return run({
       ensureAgentBaseImage: agentOnboardModule.ensureAgentBaseImage,
+      createAgentSandbox: agentOnboardModule.createAgentSandbox,
       bindLocalAgentBaseImageToPinnedProvenance:
         agentOnboardModule.bindLocalAgentBaseImageToPinnedProvenance,
       pinTrustedAgentBaseImageOverrideForOperation:
@@ -179,6 +175,7 @@ export function withMockedDocker<T>(
     });
   } finally {
     dockerRunModule.dockerCapture = originalDockerCapture;
+    dockerRunModule.dockerRun = originalDockerRun;
     dockerImageModule.dockerBuild = originalDockerBuild;
     dockerImageModule.dockerRmi = originalDockerRmi;
     dockerImageModule.dockerTag = originalDockerTag;

@@ -3,6 +3,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { patchOpenClawInternalContextSse } from "../scripts/lib/patch-openclaw-internal-context-sse.mts";
 import {
@@ -25,6 +26,14 @@ function content(frames: NativeFrames) {
     .join("");
 }
 describe("native OpenClaw SSE internal context", () => {
+  it("shows the unpatched 2026.10.5 handler still sends internal context (#9)", async () => {
+    const frames = await probe(runtime(false), [
+      { text: internal + "VISIBLE", delta: internal + "VISIBLE" },
+      { text: "VISIBLE", delta: "", replace: true },
+    ]);
+    expect(content(frames)).toContain("OPENCLAW_INTERNAL_CONTEXT");
+    expect(dataFrames(frames).some((frame) => frame.error)).toBe(true);
+  });
   it("withholds internal context before a sanitized replacement (#9)", async () => {
     const frames = await probe(runtime(), [
       { text: internal + "VISIBLE", delta: internal + "VISIBLE" },
@@ -42,11 +51,11 @@ describe("native OpenClaw SSE internal context", () => {
       [
         { itemId: "a", text: "Before", delta: "Before" },
         { itemId: "b", text: block + "VISIBLE", delta: block + "VISIBLE" },
-        { text: "BeforeVISIBLE", delta: "", replace: true },
+        { text: "Before\n\nVISIBLE", delta: "", replace: true },
       ],
-      { payloads: [{ text: "BeforeVISIBLE" }], meta: {} },
+      { payloads: [{ text: "Before\n\nVISIBLE" }], meta: {} },
     );
-    expect(content(frames)).toBe("BeforeVISIBLE");
+    expect(content(frames)).toBe("Before\n\nVISIBLE");
     expect(content(frames)).not.toContain("PRIVATE_SENTINEL");
     expect(content(frames)).not.toContain("OPENCLAW_INTERNAL_CONTEXT");
     expect(dataFrames(frames).some((frame) => frame.error)).toBe(false);
@@ -106,28 +115,28 @@ describe("native OpenClaw SSE internal context", () => {
     expect(content(frames)).toBe("VISIBLE");
     expect(dataFrames(frames).some((frame) => frame.error)).toBe(false);
   });
-  it("preserves buffered ordinary whitespace at an item boundary (#9)", async () => {
+  it("separates assistant items with one blank line and drops whitespace before it (#9)", async () => {
     const frames = await probe(
       runtime(),
       [
         { itemId: "a", text: "Hello ", delta: "Hello " },
         { itemId: "b", text: "world", delta: "world" },
       ],
-      { payloads: [{ text: "Hello world" }], meta: {} },
+      { payloads: [{ text: "Hello\n\nworld" }], meta: {} },
     );
-    expect(content(frames)).toBe("Hello world");
+    expect(content(frames)).toBe("Hello\n\nworld");
     expect(dataFrames(frames).some((frame) => frame.error)).toBe(false);
   });
-  it("preserves delta-only text across assistant items (#9)", async () => {
+  it("separates delta-only assistant items with one blank line (#9)", async () => {
     const frames = await probe(
       runtime(),
       [
         { itemId: "a", delta: "Hello " },
         { itemId: "b", delta: "world" },
       ],
-      { payloads: [{ text: "Hello world" }], meta: {} },
+      { payloads: [{ text: "Hello\n\nworld" }], meta: {} },
     );
-    expect(content(frames)).toBe("Hello world");
+    expect(content(frames)).toBe("Hello\n\nworld");
     expect(dataFrames(frames).some((frame) => frame.error)).toBe(false);
   });
   it("preserves deferred whitespace before an unkeyed additive snapshot (#9)", async () => {
@@ -210,12 +219,13 @@ describe("OpenClaw SSE patch integrity", () => {
     expect(patchOpenClawInternalContextSse(dist)).toBe("already-patched");
   });
   it.each([
-    "openai-http-BuR2TEnw.js",
-    "internal-runtime-context-UgZVJlox.js",
-    "regexp-BZyMFTlj.js",
+    "openai-http-DOcjcMkY.mjs",
+    "internal-runtime-context-D5iQhnLo.mjs",
+    "server-chat-state-CXDho8sm.mjs",
+    "regexp-BZyMFTlj.mjs",
   ])("rejects drift in %s before mutation (#9)", (name) => {
     const dist = runtime(false);
-    const target = path.join(dist, "openai-http-BuR2TEnw.js");
+    const target = path.join(dist, "openai-http-DOcjcMkY.mjs");
     fs.appendFileSync(path.join(dist, name), "\n// drift");
     const original = fs.readFileSync(target, "utf8");
     expect(() => patchOpenClawInternalContextSse(dist)).toThrow(/differs/);
@@ -223,7 +233,7 @@ describe("OpenClaw SSE patch integrity", () => {
   });
   it("rejects a partially edited applied patch (#9)", () => {
     const dist = runtime();
-    const target = path.join(dist, "openai-http-BuR2TEnw.js");
+    const target = path.join(dist, "openai-http-DOcjcMkY.mjs");
     fs.writeFileSync(
       target,
       fs.readFileSync(target, "utf8").replace("cleaned.trimEnd()", "cleaned.trim()"),
@@ -238,9 +248,31 @@ describe("OpenClaw SSE patch integrity", () => {
   it("rejects duplicate HTTP handler targets (#9)", () => {
     const dist = runtime(false);
     fs.copyFileSync(
-      path.join(dist, "openai-http-BuR2TEnw.js"),
-      path.join(dist, "openai-http-duplicate.js"),
+      path.join(dist, "openai-http-DOcjcMkY.mjs"),
+      path.join(dist, "openai-http-duplicate.mjs"),
     );
     expect(() => patchOpenClawInternalContextSse(dist)).toThrow(/one reviewed/);
+  });
+});
+
+describe("OpenClaw SSE patch image wiring", () => {
+  const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const dockerfile = fs.readFileSync(path.join(root, "Dockerfile"), "utf8");
+  const script = "patch-openclaw-internal-context-sse.mts";
+  const installed = `/usr/local/lib/nemoclaw/${script}`;
+
+  it("copies, marks executable, and runs the patch once before the final image checks (#9)", () => {
+    expect(dockerfile).toContain(`COPY scripts/lib/${script} ${installed}\n`);
+    expect(dockerfile.split(`        ${installed} \\\n`)).toHaveLength(2);
+    const run = `    && node ${installed} \\\n        /usr/local/lib/node_modules/openclaw/dist \\\n`;
+    expect(dockerfile.split(run)).toHaveLength(2);
+    const timeout = dockerfile.indexOf(
+      "    && node /usr/local/lib/nemoclaw/patch-openclaw-mcp-tools-list-timeout.mts",
+    );
+    const patch = dockerfile.indexOf(run);
+    const finalChecks = dockerfile.indexOf("RUN managed_runtime_assertion_failed()");
+    expect(timeout).toBeGreaterThan(0);
+    expect(patch).toBeGreaterThan(timeout);
+    expect(finalChecks).toBeGreaterThan(patch);
   });
 });

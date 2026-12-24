@@ -125,9 +125,14 @@ describe("patchOpenClawQrTerminalRendererSource (#4522)", () => {
     expect(isOpenClawQrTerminalRendererSource("const unrelated = true;")).toBe(false);
   });
 
-  it("recognizes the reviewed OpenClaw 2026.7.1 renderer integrity", () => {
+  it("recognizes the reviewed current and installed-sandbox renderer integrities", () => {
     expect(
       isReviewedOpenClawQrTerminalRendererIntegrity(REVIEWED_OPENCLAW_QR_TERMINAL_RENDERER_SHA256),
+    ).toBe(true);
+    expect(
+      isReviewedOpenClawQrTerminalRendererIntegrity(
+        "7e4170e51d7b2fed7bb974a2ae4a50b878e68c17365b90722b146c2bf5428ebe",
+      ),
     ).toBe(true);
     expect(isReviewedOpenClawQrTerminalRendererIntegrity("0".repeat(64))).toBe(false);
   });
@@ -206,20 +211,22 @@ describe("patchOpenClawQrTerminalRendererSource (#4522)", () => {
     });
   });
 
-  it("rewrites reviewed Uint8Array and ArrayBuffer module sources", () => {
-    const load = createOpenClawQrTerminalLoadHook(
-      () => REVIEWED_OPENCLAW_QR_TERMINAL_RENDERER_SHA256,
-    );
-    const bytes = new TextEncoder().encode(OPENCLAW_QR_RENDERER_SOURCE);
+  it.each([{ scenario: "Uint8Array" }, { scenario: "ArrayBuffer" }])(
+    "rewrites reviewed Uint8Array and ArrayBuffer module sources [$scenario]",
+    ({ scenario }) => {
+      const load = createOpenClawQrTerminalLoadHook(
+        () => REVIEWED_OPENCLAW_QR_TERMINAL_RENDERER_SHA256,
+      );
+      const bytes = new TextEncoder().encode(OPENCLAW_QR_RENDERER_SOURCE);
 
-    for (const source of [bytes, bytes.buffer]) {
+      const source = ({ Uint8Array: bytes, ArrayBuffer: bytes.buffer } as const)[scenario]!;
       const result = { format: "module", source };
       expect(load("file:///tmp/openclaw-renderer.mjs", {}, () => result)).toMatchObject({
         format: "module",
         source: expect.stringContaining("const COMPACT_MARGIN_MODULES = 4;"),
       });
-    }
-  });
+    },
+  );
 
   it("registers a synchronous source hook for OpenClaw module loading (#6467)", () => {
     const registerHooks = vi.fn();

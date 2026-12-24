@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DUAL_STATION_VLLM_RUNTIME } from "./vllm-station-cluster";
+import { UnsafeLegacyVllmBindingsError } from "./serving/vllm-host-local-lifecycle";
 
 interface ManagedBaseUrlOverrides {
   loadApiKey?: () => string | null;
@@ -17,6 +18,13 @@ const lifecycle = vi.hoisted(() => ({
 const managedClusterRecovery = vi.hoisted(() => ({
   endpoint: vi.fn(),
 }));
+const hostLocalRecovery = vi.hoisted(() => ({
+  endpoint: vi.fn(),
+  bridgeHost: vi.fn<() => string | null>(() => null),
+}));
+const managedBridge = vi.hoisted(() => ({
+  host: vi.fn(() => "172.18.0.1"),
+}));
 const managedKey = vi.hoisted(() => ({
   load: vi.fn(),
 }));
@@ -27,6 +35,12 @@ vi.mock("./vllm-station-cluster-lifecycle", () => ({
 vi.mock("./serving/managed-cluster-runtime-receipt", () => ({
   recoverInstalledManagedClusterVllmEndpoint: managedClusterRecovery.endpoint,
 }));
+vi.mock("./serving/vllm-host-local-lifecycle", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./serving/vllm-host-local-lifecycle")>()),
+  recoverHostLocalManagedVllmEndpoint: hostLocalRecovery.endpoint,
+  getLegacyHostLocalManagedVllmBridgeHost: hostLocalRecovery.bridgeHost,
+  resolveManagedVllmBridgeHost: managedBridge.host,
+}));
 vi.mock("./vllm-api-key", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./vllm-api-key")>()),
   loadManagedVllmApiKey: managedKey.load,
@@ -35,6 +49,8 @@ vi.mock("./vllm-api-key", async (importOriginal) => ({
 import {
   CONTAINER_REACHABILITY_IMAGE,
   getLocalProviderBaseUrl,
+  getLocalProviderAvailabilityEndpoint,
+  getLocalProviderValidationBaseUrl,
   getLocalProviderContainerReachabilityCheck,
   getLocalProviderHealthCheck,
   getLocalProviderHealthEndpoint,
@@ -75,7 +91,7 @@ function productionManagedBaseUrlResolver(
     BASE_URL,
     "b".repeat(64),
     "GPU-12345678",
-    "2",
+    actualLifecycle.DUAL_STATION_VLLM_LAUNCH_SCHEMA,
     "c".repeat(64),
     apiKeyFingerprint,
     "d".repeat(32),
@@ -91,10 +107,26 @@ function productionManagedBaseUrlResolver(
     });
 }
 
+function hostLocalDiagnosticCapture(argv: readonly string[]): string {
+  return argv[0] === "curl"
+    ? "200"
+    : argv.at(-1) === "/etc/hosts"
+      ? "172.18.0.1\thost.openshell.internal"
+      : argv.includes("-o")
+        ? "503"
+        : "";
+}
+
 beforeEach(() => {
   vi.stubEnv(LOCAL_INFERENCE_SANDBOX_HOST_URL_ENV, undefined);
   managedClusterRecovery.endpoint.mockReset();
   managedClusterRecovery.endpoint.mockReturnValue(null);
+  hostLocalRecovery.endpoint.mockReset();
+  hostLocalRecovery.endpoint.mockReturnValue(null);
+  hostLocalRecovery.bridgeHost.mockReset();
+  hostLocalRecovery.bridgeHost.mockReturnValue(null);
+  managedBridge.host.mockReset();
+  managedBridge.host.mockReturnValue("172.18.0.1");
   managedKey.load.mockReset();
   managedKey.load.mockReturnValue(API_KEY);
   lifecycle.baseUrl.mockReset();
@@ -106,6 +138,75 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("managed vLLM authentication", () => {
+  it("refuses all default routes to an owned legacy container with unsafe bindings (#14083)", () => {
+    lifecycle.baseUrl.mockReturnValue(null);
+    hostLocalRecovery.bridgeHost.mockImplementation(() => {
+      throw new UnsafeLegacyVllmBindingsError();
+    });
+    const capture = vi.fn(() => JSON.stringify({ data: [{ id: "test/model" }] }));
+    expect(() => getManagedVllmProviderBinding()).toThrow("Handle a Running vLLM Server");
+    expect(getLocalProviderBaseUrl("vllm-local")).toBeNull();
+    expect(getLocalProviderValidationBaseUrl("vllm-local")).toBeNull();
+    expect(getLocalProviderHealthEndpoint("vllm-local")).toBeNull();
+    expect(getLocalProviderAvailabilityEndpoint("vllm-local")).toBeNull();
+    expect(getLocalProviderContainerReachabilityCheck("vllm-local")).toBeNull();
+    expect(probeLocalProviderHealth("vllm-local")?.detail).toContain(
+      "Handle a Running vLLM Server",
+    );
+    expect(validateLocalProvider("vllm-local", capture).ok).toBe(false);
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it("probes bearerless managed vLLM on the OpenShell bridge instead of Docker's default gateway (#14083)", () => {
+    vi.stubEnv("DOCKER_CONTEXT", "remote-builder");
+    vi.stubEnv("DOCKER_HOST", "ssh://remote.example.test");
+    lifecycle.baseUrl.mockReturnValue(null);
+    hostLocalRecovery.bridgeHost.mockReturnValue("172.18.0.1");
+    const capture = vi.fn((argv: readonly string[]) =>
+      argv[0] === "curl" || argv.includes("host.openshell.internal:172.18.0.1")
+        ? `${JSON.stringify({ data: [{ id: "test/model" }] })}\n200`
+        : "",
+    );
+
+    expect(validateLocalProvider("vllm-local", capture, vi.fn())).toEqual({ ok: true });
+    const command = capture.mock.calls.find(([argv]) => argv[0] === "docker")?.[0];
+    expect(command?.slice(0, 4)).toEqual(["docker", "--context", "default", "run"]);
+    expect(command).toContain("host.openshell.internal:172.18.0.1");
+    expect(command).not.toContain("host.openshell.internal:host-gateway");
+    expect(command).not.toContain("host.openshell.internal:172.17.0.1");
+  });
+
+  it.each([
+    { state: "unsafe bindings", failure: new UnsafeLegacyVllmBindingsError() },
+    {
+      state: "an unavailable bridge",
+      failure: new Error("Managed host-local vLLM could not inspect the OpenShell bridge"),
+    },
+  ])("returns a validation failure when a later inspection finds $state", ({ failure }) => {
+    lifecycle.baseUrl.mockReturnValue(null);
+    hostLocalRecovery.bridgeHost
+      .mockReturnValueOnce(null)
+      .mockReturnValueOnce(null)
+      .mockImplementation(() => {
+        throw failure;
+      });
+    const capture = vi.fn(() => `${JSON.stringify({ data: [{ id: "test/model" }] })}\n200`);
+    const prepareDockerEnvironment = vi.fn();
+
+    expect(validateLocalProvider("vllm-local", capture, vi.fn(), prepareDockerEnvironment)).toEqual(
+      {
+        ok: false,
+        message:
+          "Managed vLLM state could not be inspected safely. Re-run `nemoclaw onboard` to repair the provider.",
+      },
+    );
+    expect(hostLocalRecovery.bridgeHost).toHaveBeenCalledTimes(3);
+    expect(capture).toHaveBeenCalledExactlyOnceWith(expect.arrayContaining(["curl"]), {
+      ignoreError: true,
+    });
+    expect(prepareDockerEnvironment).not.toHaveBeenCalled();
+  });
+
   it("keeps an explicit sandbox host override ahead of managed endpoint recovery", () => {
     const loadApiKeyImpl = vi.fn(() => API_KEY);
     expect(getLocalProviderBaseUrl("vllm-local", { hostUrl: "http://explicit-host" })).toBe(
@@ -242,6 +343,94 @@ describe("managed vLLM authentication", () => {
     });
   });
 
+  it("separates the host-local validation URL from the sandbox route (#8379)", () => {
+    lifecycle.baseUrl.mockReturnValue(null);
+    const serving = {
+      catalogDigest: `sha256:${"a".repeat(64)}`,
+      presetId: "test-profile",
+      presetDigest: `sha256:${"b".repeat(64)}`,
+      recipeId: "test-recipe",
+      recipeDigest: `sha256:${"c".repeat(64)}`,
+    };
+    const recoverHostLocalManagedVllmEndpointImpl = vi.fn(() => ({
+      baseUrl: "http://127.0.0.1:19000",
+      apiKey: API_KEY,
+      serving,
+    }));
+
+    expect(
+      getManagedVllmProviderBinding({
+        loadApiKeyImpl: () => API_KEY,
+        recoverHostLocalManagedVllmEndpointImpl,
+      }),
+    ).toEqual({
+      baseUrl: "http://host.openshell.internal:19000/v1",
+      validationBaseUrl: "http://127.0.0.1:19000/v1",
+      apiKey: API_KEY,
+      serving,
+    });
+  });
+
+  it.each([
+    "https://127.0.0.1:19000",
+    "http://example.invalid:19000",
+    "http://127.0.0.1:80",
+    "http://user:password@127.0.0.1:19000",
+    "http://127.0.0.1:19000/unexpected",
+    "http://127.0.0.1:19000?unexpected=true",
+    "http://127.0.0.1:19000#unexpected",
+    "http://127.0.0.1:65536",
+  ])("rejects an unsafe recovered host-local endpoint %s", (baseUrl) => {
+    lifecycle.baseUrl.mockReturnValue(null);
+
+    expect(() =>
+      getManagedVllmProviderBinding({
+        recoverHostLocalManagedVllmEndpointImpl: () => ({ baseUrl, apiKey: API_KEY }),
+      }),
+    ).toThrow("Managed host-local vLLM returned an invalid loopback endpoint");
+  });
+
+  it("pins host-local reachability to the exact OpenShell bridge (#8379)", () => {
+    lifecycle.baseUrl.mockReturnValue(null);
+    hostLocalRecovery.endpoint.mockReturnValue({
+      baseUrl: "http://127.0.0.1:8000",
+      apiKey: API_KEY,
+    });
+
+    const command = getLocalProviderContainerReachabilityCheck("vllm-local");
+
+    expect(command).toContain("host.openshell.internal:172.18.0.1");
+    expect(command).not.toContain("host.openshell.internal:host-gateway");
+    expect(command?.at(-1)).toBe("http://host.openshell.internal:8000/health");
+    expect(managedBridge.host).toHaveBeenCalledOnce();
+  });
+
+  it("pins host-local diagnostics to the exact OpenShell bridge (#8379)", () => {
+    lifecycle.baseUrl.mockReturnValue(null);
+    hostLocalRecovery.endpoint.mockReturnValue({
+      baseUrl: "http://127.0.0.1:8000",
+      apiKey: API_KEY,
+    });
+    const capture = vi.fn(hostLocalDiagnosticCapture);
+
+    const result = validateLocalProvider("vllm-local", capture, () => undefined);
+    const dockerCommands = capture.mock.calls
+      .map(([argv]) => argv)
+      .filter((argv) => argv[0] === "docker");
+
+    expect(result.ok).toBe(false);
+    expect(result.diagnostic).toContain("Container curl returned HTTP 503");
+    expect(result.diagnostic).toContain("host.openshell.internal resolved to: 172.18.0.1");
+    expect(dockerCommands).toHaveLength(5);
+    expect(
+      dockerCommands.every((argv) => argv.includes("host.openshell.internal:172.18.0.1")),
+    ).toBe(true);
+    expect(
+      dockerCommands.every((argv) => !argv.includes("host.openshell.internal:host-gateway")),
+    ).toBe(true);
+    expect(managedBridge.host).toHaveBeenCalledOnce();
+  });
+
   it("uses /health only for unauthenticated availability checks", () => {
     expect(getLocalProviderHealthEndpoint("vllm-local")).toBe(`${BASE_URL}/v1/models`);
     expect(getLocalProviderHealthCheck("vllm-local")).toEqual([
@@ -288,7 +477,9 @@ describe("managed vLLM authentication", () => {
       .filter((argv) => argv[0] === "docker");
 
     expect(result.ok).toBe(false);
-    expect(dockerCommands).toHaveLength(5);
+    // 3 reachability probes, 2 diagnostic re-probes, and the daemon probe of
+    // the image-pull classifier (#9308) — every one context-pinned.
+    expect(dockerCommands).toHaveLength(6);
     expect(
       dockerCommands.every((argv) => argv.slice(0, 3).join(" ") === "docker --context default"),
     ).toBe(true);
@@ -322,7 +513,7 @@ describe("managed vLLM authentication", () => {
   });
 
   it("keeps authenticated model inventory authoritative for configured-model health", () => {
-    const runCurlProbeImpl = vi.fn((argv: string[]) => ({
+    const runCurlProbeImpl = vi.fn((_argv: string[]) => ({
       ok: true,
       httpStatus: 200,
       curlStatus: 0,

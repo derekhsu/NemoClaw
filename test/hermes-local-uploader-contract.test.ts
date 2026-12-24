@@ -10,7 +10,7 @@ const TRANSACTION = path.join(
   import.meta.dirname,
   "..",
   "agents",
-  "hermes",
+  "hermes-01x",
   "mcp-config-transaction.py",
 );
 

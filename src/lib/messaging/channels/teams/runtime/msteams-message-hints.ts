@@ -103,21 +103,19 @@ type MSTeamsModuleLike = {
     parent?: MSTeamsModuleLoadParent,
   ): boolean {
     var normalizedRequest = normalizePathLike(request);
-    if (
-      normalizedRequest === "@openclaw/msteams/dist/channel-plugin-api.js" ||
-      normalizedRequest === "@openclaw/msteams/dist/channel-plugin-api.cjs"
-    )
+    if (/^@openclaw\/msteams\/dist\/channel-plugin-api\.(?:cjs|js)$/.test(normalizedRequest)) {
       return true;
+    }
     if (
-      normalizedRequest.endsWith("/node_modules/@openclaw/msteams/dist/channel-plugin-api.js") ||
-      normalizedRequest.endsWith("/node_modules/@openclaw/msteams/dist/channel-plugin-api.cjs")
+      /\/node_modules\/@openclaw\/msteams\/dist\/channel-plugin-api\.(?:cjs|js)$/.test(
+        normalizedRequest,
+      )
     ) {
       return true;
     }
     var parentFile = normalizePathLike(parent && parent.filename);
     return (
-      (normalizedRequest === "./channel-plugin-api.js" ||
-        normalizedRequest === "./channel-plugin-api.cjs") &&
+      /^\.\/channel-plugin-api\.(?:cjs|js)$/.test(normalizedRequest) &&
       isOpenClawMSTeamsPackagePath(parentFile)
     );
   }

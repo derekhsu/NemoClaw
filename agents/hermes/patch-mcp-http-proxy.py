@@ -1,34 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Keep the sandbox egress proxy on Hermes' remote MCP HTTP clients.
+"""Keep pinned Hermes MCP HTTP transports on the managed egress proxy.
 
-Source-of-truth note for this localized Hermes runtime patch:
-  - Invalid state: Hermes v0.21.3 builds its Streamable HTTP and SSE MCP clients
-    with a custom ``transport=`` (to cap response bodies and carry TLS
-    settings). httpx ignores HTTP(S)_PROXY/NO_PROXY whenever a transport is
-    passed, so these clients connect directly. An OpenShell sandbox network
-    namespace has no DNS and reaches the network only through the egress
-    proxy, so every remote MCP server fails with
-    ``[Errno -3] Temporary failure in name resolution`` while the rest of the
-    gateway, which uses default clients, reaches the same host (#53).
-  - Value being patched: pinned/prebuilt ``/opt/hermes/tools/mcp_tool_transport.py``.
-    A helper after ``_present`` resolves the environment proxy for the server
-    URL with the standard library's proxy rules (scheme then ``all_proxy``,
-    honoring ``no_proxy``). The inner ``AsyncHTTPTransport`` of both client
-    factories receives it as ``proxy=``. Without a proxy variable, or for a
-    ``no_proxy`` host, the transport is built exactly as before.
-  - Source-fix constraint: NemoClaw layers a sandbox image on top of the
-    published Hermes runtime; the source fix belongs upstream in Hermes, not in
-    NemoClaw's TypeScript or wrapper code.
-  - Regression evidence: on first application, this patcher accepts exactly one
-    unpatched helper anchor and two unpatched transport constructions, with no
-    proxy helper. A later application accepts exactly the complete patched
-    shape. Every other source shape fails without writing. The image-build
-    ``mcp-http-proxy`` probe imports the patched module and checks the proxy
-    selection for proxied and ``no_proxy`` URLs.
-  - Removal condition: delete this patch when the pinned Hermes runtime keeps
-    environment proxies on its MCP HTTP transports.
+Hermes v0.21.3 wraps a caller-owned ``httpx.AsyncHTTPTransport`` to enforce
+the MCP response-body limit. Supplying that transport disables httpx's normal
+environment-proxy discovery, so Streamable HTTP and SSE sessions bypass
+``HTTPS_PROXY`` even though Hermes' preliminary HTTP client honors it. In an
+OpenShell sandbox the bypass cannot reach the configured server and also
+misses policy enforcement and credential rewriting.
+
+Patch both caller-owned MCP transports to let the pinned httpx client build its
+standard environment proxy mounts, then wrap the direct transport and every
+proxy mount with the existing body cap. This preserves exact ``NO_PROXY`` and
+redirect routing instead of selecting one proxy for the initial URL. The exact
+source-shape checks fail closed when the pinned Hermes transport changes.
+
+Remove this patch when the minimum supported Hermes release passes an
+environment-selected proxy into its caller-owned MCP HTTP transports.
 """
 
 from __future__ import annotations
@@ -36,83 +25,92 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-HELPER_ANCHOR = '''def _present(**kwargs) -> dict:
+OLD_HELPER_ANCHOR = '''def _present(**kwargs) -> dict:
     """*kwargs* minus the ``None`` values (optional httpx client arguments)."""
     return {k: v for k, v in kwargs.items() if v is not None}
 '''
-HELPER_NAME = "_nemoclaw_env_proxy"
-HELPER = f'''
 
-def {HELPER_NAME}(url) -> dict:
-    """NemoClaw: a custom ``transport=`` makes httpx skip HTTP(S)_PROXY/NO_PROXY.
+NEW_HELPER_BLOCK = '''
 
-    OpenShell sandboxes reach the network only through the egress proxy, so
-    resolve it for *url* (scheme, then ``all``; ``no_proxy`` bypasses) and pass
-    it to the inner transport explicitly.
-    """
-    import urllib.parse
-    import urllib.request
-
-    parts = urllib.parse.urlsplit(str(url))
-    host = parts.hostname or ""
-    if not host:
-        return {{}}
-    try:
-        port = parts.port
-    except ValueError:
-        port = None
-    # no_proxy entries may name a port (host:port); IPv6 keeps the bare host.
-    target = host if port is None or ":" in host else f"{{host}}:{{port}}"
-    if urllib.request.proxy_bypass_environment(target):
-        return {{}}
-    proxies = urllib.request.getproxies_environment()
-    proxy = proxies.get(parts.scheme.lower()) or proxies.get("all")
-    return {{"proxy": proxy}} if proxy else {{}}
+def _body_capped_httpx_client(httpx_module, **kwargs):
+    """Build a proxy-aware client and retain the MCP body cap on every route."""
+    client = httpx_module.AsyncClient(trust_env=True, **kwargs)
+    client._transport = _make_mcp_body_cap_transport(httpx_module, client._transport)
+    client._mounts = {
+        pattern: (
+            None
+            if transport is None
+            else _make_mcp_body_cap_transport(httpx_module, transport)
+        )
+        for pattern, transport in client._mounts.items()
+    }
+    return client
 '''
-SSE_OLD = "_httpx_mod.AsyncHTTPTransport(verify=ssl_verify, **_present(cert=client_cert))"
-SSE_NEW = (
-    "_httpx_mod.AsyncHTTPTransport(verify=ssl_verify, **_present(cert=client_cert),"
-    f" **{HELPER_NAME}(url))"
-)
-HTTP_OLD = "httpx.AsyncHTTPTransport(verify=ssl_verify, **_present(cert=client_cert))"
-HTTP_NEW = (
-    "httpx.AsyncHTTPTransport(verify=ssl_verify, **_present(cert=client_cert),"
-    f" **{HELPER_NAME}(url))"
-)
 
+OLD_SSE_FACTORY = '''sse_kwargs["httpx_client_factory"] = lambda headers=None, timeout=None, auth=None: _httpx_mod.AsyncClient(
+            follow_redirects=True,
+            timeout=timeout if timeout is not None else _httpx_mod.Timeout(30.0, read=300.0),
+            transport=_make_mcp_body_cap_transport(
+                _httpx_mod, _httpx_mod.AsyncHTTPTransport(verify=ssl_verify, **_present(cert=client_cert))),
+            **_present(headers=headers, auth=auth))'''
+NEW_SSE_FACTORY = '''sse_kwargs["httpx_client_factory"] = lambda headers=None, timeout=None, auth=None: _body_capped_httpx_client(
+            _httpx_mod,
+            follow_redirects=True,
+            timeout=timeout if timeout is not None else _httpx_mod.Timeout(30.0, read=300.0),
+            verify=ssl_verify,
+            **_present(cert=client_cert, headers=headers, auth=auth))'''
 
-def _counts(source: str) -> tuple[int, int, int, int, int, int]:
-    # "_httpx_mod.AsyncHTTPTransport" does not contain "httpx.AsyncHTTPTransport",
-    # so the SSE and Streamable HTTP constructions are counted independently.
-    return (
-        source.count(HELPER_ANCHOR),
-        source.count(f"def {HELPER_NAME}("),
-        source.count(SSE_OLD),
-        source.count(HTTP_OLD),
-        source.count(SSE_NEW),
-        source.count(HTTP_NEW),
-    )
+OLD_STREAMABLE_CLIENT = '''client_kwargs: dict = {"follow_redirects": True, "timeout": httpx.Timeout(float(connect_timeout), read=300.0),
+                               **({"headers": headers} if headers else {}),
+                               "event_hooks": {"response": [_strip_auth_on_cross_origin_redirect]},
+                               "transport": _make_mcp_body_cap_transport(
+                                   httpx, httpx.AsyncHTTPTransport(verify=ssl_verify, **_present(cert=client_cert))),
+                               **_present(auth=oauth_auth)}'''
+NEW_STREAMABLE_CLIENT = '''client_kwargs: dict = {"follow_redirects": True, "timeout": httpx.Timeout(float(connect_timeout), read=300.0),
+                               **({"headers": headers} if headers else {}),
+                               "event_hooks": {"response": [_strip_auth_on_cross_origin_redirect]},
+                               "verify": ssl_verify,
+                               **_present(cert=client_cert, auth=oauth_auth)}'''
+
+OLD_OWNED_CLIENT = '''async with httpx.AsyncClient(**client_kwargs) as http_client:'''
+NEW_OWNED_CLIENT = '''async with _body_capped_httpx_client(httpx, **client_kwargs) as http_client:'''
 
 
 def patch_file(path: Path) -> None:
     source = path.read_text(encoding="utf-8")
-    anchor, helper, sse_old, http_old, sse_new, http_new = _counts(source)
-    if (anchor, helper, sse_old, http_old, sse_new, http_new) == (1, 1, 0, 0, 1, 1) and (
-        source.count(HELPER_ANCHOR + HELPER) == 1
+    transport_replacements = (
+        ("SSE client factory", OLD_SSE_FACTORY, NEW_SSE_FACTORY),
+        ("Streamable HTTP client config", OLD_STREAMABLE_CLIENT, NEW_STREAMABLE_CLIENT),
+        ("Streamable HTTP client construction", OLD_OWNED_CLIENT, NEW_OWNED_CLIENT),
+    )
+
+    if source.count(NEW_HELPER_BLOCK) == 1 and all(
+        source.count(old) == 0 and source.count(new) == 1
+        for _, old, new in transport_replacements
     ):
         return
-    if (anchor, helper, sse_old, http_old, sse_new, http_new) != (1, 0, 1, 1, 0, 0):
+
+    if source.count(OLD_HELPER_ANCHOR) != 1 or source.count(NEW_HELPER_BLOCK) != 0:
         raise SystemExit(
-            "ERROR: Hermes MCP HTTP transport shape changed; expected one _present "
-            "helper, one SSE and one Streamable HTTP AsyncHTTPTransport construction, "
-            f"and no proxy helper; found anchor={anchor} helper={helper} "
-            f"sse={sse_old}/{sse_new} http={http_old}/{http_new} (unpatched/patched)"
+            "ERROR: Hermes MCP HTTP proxy source shape changed; "
+            f"expected one helper anchor, found {source.count(OLD_HELPER_ANCHOR)} "
+            f"(already patched helpers: {source.count(NEW_HELPER_BLOCK)})"
         )
-    patched = source.replace(HELPER_ANCHOR, HELPER_ANCHOR + HELPER, 1)
-    patched = patched.replace(SSE_OLD, SSE_NEW, 1)
-    patched = patched.replace(HTTP_OLD, HTTP_NEW, 1)
-    compile(patched, str(path), "exec")
-    path.write_text(patched, encoding="utf-8")
+
+    for label, old, new in transport_replacements:
+        old_count = source.count(old)
+        new_count = source.count(new)
+        if old_count != 1 or new_count != 0:
+            raise SystemExit(
+                "ERROR: Hermes MCP HTTP proxy source shape changed; "
+                f"expected one unpatched {label}, found {old_count} "
+                f"(already patched shapes: {new_count})"
+            )
+
+    source = source.replace(OLD_HELPER_ANCHOR, OLD_HELPER_ANCHOR + NEW_HELPER_BLOCK)
+    for _, old, new in transport_replacements:
+        source = source.replace(old, new)
+    path.write_text(source, encoding="utf-8")
 
 
 def main() -> int:

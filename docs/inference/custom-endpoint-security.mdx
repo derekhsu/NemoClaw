@@ -13,12 +13,37 @@ NemoClaw keeps provider credentials on the host and validates explicit custom en
 
 ## Protect Provider Credentials
 
-The agent inside the sandbox sends requests to `inference.local` instead of connecting to the upstream endpoint directly.
-OpenShell forwards the traffic and injects the provider credential at egress.
+<AgentOnly variant="openclaw">
+New direct hosted custom selections outside the Personal policy tier use the recorded endpoint through a sandbox-attached OpenShell provider.
+Fresh Personal-tier selections and retained shared routes use `inference.local`.
+</AgentOnly>
+<AgentOnly variant="deepagents">
+New Deep Agents Code sandboxes normally use the recorded endpoint through a sandbox-attached OpenShell provider for direct hosted compatible endpoints and qualified host-local endpoints.
+Bedrock selections use a host-local adapter endpoint instead.
+A fresh Personal-tier hosted compatible selection instead uses `inference.local` without creating a native attachment.
+Other retained shared routes and owned Local NVIDIA NIM also use `inference.local`.
+Refer to [How Inference Routing Works](../about-inference-routing) for the qualification boundary.
+</AgentOnly>
+<AgentOnly variant="hermes">
+New Hermes sandboxes use the recorded endpoint through a sandbox-attached OpenShell provider for direct hosted compatible endpoints outside the Personal policy tier and qualified host-local endpoints.
+Bedrock selections use a host-local adapter endpoint instead.
+Fresh Personal-tier hosted selections and retained custom routes without an attachment use `inference.local`.
+Refer to [How Inference Routing Works](../about-inference-routing) for the qualification boundary.
+</AgentOnly>
+<AgentOnly variant="hermes">
+Live qualification of the Hermes native local lifecycle is pending.
+</AgentOnly>
+OpenShell mediates inference traffic and injects the direct provider credential or Bedrock adapter token at egress.
 The sandbox does not receive the raw API key.
 
 Use `COMPATIBLE_API_KEY` for an OpenAI-compatible endpoint that requires authentication.
-For an HTTP endpoint on `localhost`, `127.0.0.1`, or `[::1]` and port `8000`, `11434`, or `11435`, you can select no authentication.
+For an HTTP endpoint on `localhost`, `127.0.0.1`, or `[::1]`, you can select no authentication on the port selected by `NEMOCLAW_VLLM_PORT` (`8000` by default) or port `11434`.
+Port `11435` is reserved for the proxy and is unavailable for new no-authentication endpoints.
+Recovery can retain an existing no-authentication route on `11435` only when the proxy has moved and no other protected service owns that port.
+NemoClaw rejects no-authentication endpoints on configured or recorded gateway, dashboard, agent API, retained Model Router, and credential-adapter ports.
+The shared protected proxy stays pinned to its existing backend; reuse that endpoint.
+Moving or removing a sandbox does not release the host-global binding.
+To select a different no-authentication backend, back up the sandboxes and remove the final NemoClaw gateway with the uninstaller before reinstalling.
 For non-interactive onboarding of that OpenAI-compatible endpoint, set `NEMOCLAW_COMPATIBLE_AUTH_MODE=none`.
 Use `COMPATIBLE_ANTHROPIC_API_KEY` for a custom Anthropic-compatible endpoint.
 Anthropic-compatible onboarding requires a non-empty value even when the upstream server does not authenticate requests.
@@ -26,27 +51,37 @@ Use a non-empty placeholder such as `dummy` for an unauthenticated Anthropic-com
 
 ## Understand URL Validation
 
-Explicit endpoint URLs saved through Hermes Provider setup, `inference set`, host-side `config set`, or a direct blueprint run must pass host-side server-side request forgery validation.
+Explicit endpoint URLs saved through Hermes Provider setup, `inference set`, Hermes host-side `config set`, or a direct blueprint run must pass host-side server-side request forgery validation.
 NemoClaw rejects loopback, link-local, private, internal, reserved, and special-purpose addresses in these paths.
 Blocked special-purpose targets include documentation, translation, benchmarking, multicast, and metadata destinations.
 It also rejects public hostnames that resolve to a blocked address.
 
 A direct blueprint run rejects endpoint URLs that contain userinfo, such as an embedded username or password, before DNS resolution.
+Custom endpoint onboarding rejects endpoint URLs that contain userinfo, query, or fragment components instead of stripping those components.
+NemoClaw does not forward those components to the endpoint.
 Configure the provider credential separately instead of putting it in the endpoint URL.
+
+Custom endpoint onboarding also rejects an endpoint URL that contains control characters, percent-encoded control characters, spaces within the URL, shell metacharacters, or other characters outside the URL-safe ASCII set.
+The URL-safe ASCII set is ASCII letters, digits, and the characters `_ . / : = , @ % + - [ ] ~`.
+NemoClaw trims ASCII spaces at the start and end of the URL before it applies these checks.
+It also rejects an input that is not an absolute HTTP or HTTPS URL.
+This rejection happens before any network request, provider registration, registry write, or sandbox and image mutation, so a rejected input changes no NemoClaw state.
+The `inference set` command applies the same rejection classes to `--endpoint-url` before DNS resolution.
+Sandbox rebuild applies the same rejection classes to recorded custom endpoint metadata and treats a violating value as unknown.
 
 Managed provider defaults that do not provide an explicit custom endpoint through these paths are unaffected.
 
 Custom endpoint onboarding has one narrower operator-controlled exception for corporate inference gateways.
 Set `NEMOCLAW_TRUSTED_PRIVATE_HOSTS` to a comma-separated list of exact hostnames or IP literals to admit an endpoint on RFC1918, carrier-grade network address translation (CGNAT), or IPv6 unique local address space.
 NemoClaw still resolves DNS and pins outbound validation to the complete canonical address set.
-An exact trusted host can return both public and supported private addresses.
+A trusted host can return both public and supported private addresses.
 NemoClaw pins every canonical answer.
 If any answer is a disallowed private, reserved, or special-purpose address, validation rejects the endpoint instead of discarding that answer.
 Wildcard or suffix matches and resolver failures also remain blocked.
-This allowlist does not relax direct blueprint, `config set`, or unrelated persisted-URL validation.
+This allowlist does not relax direct blueprint, Hermes host-side `config set`, or unrelated persisted-URL validation.
 
 `NEMOCLAW_TRUSTED_PRIVATE_INFERENCE_HOSTS` remains an inference-only compatibility alias.
-Inference onboarding combines exact entries from the generic variable and the compatibility alias.
+Inference onboarding combines entries from the generic variable and the compatibility alias.
 New configurations should use `NEMOCLAW_TRUSTED_PRIVATE_HOSTS`.
 
 After onboarding records an admitted custom endpoint, `inference set` accepts that same canonical URL for a model change without resolving it again.
@@ -57,7 +92,7 @@ Legacy entries without a source, endpoints recorded by `inference set`, and diff
 
 For a public HTTP URL, NemoClaw stores the validated IP address so the downstream runtime cannot resolve the hostname again and reach another address.
 
-NemoClaw rejects DNS-backed HTTPS URLs for Hermes Provider setup, host-side `config set`, and a direct blueprint run because it cannot pin the downstream peer address while preserving TLS Server Name Indication and host validation across the OpenShell runtime boundary.
+NemoClaw rejects DNS-backed HTTPS URLs for Hermes Provider setup, Hermes host-side `config set`, and a direct blueprint run because it cannot pin the downstream peer address while preserving TLS Server Name Indication and host validation across the OpenShell runtime boundary.
 For those paths, use an HTTPS IP-literal endpoint with a certificate valid for that address, or use a public HTTP endpoint if your deployment permits unencrypted traffic.
 
 <AgentOnly variant="openclaw,hermes">
@@ -78,7 +113,7 @@ One 30-second total upstream deadline covers connection setup, TLS negotiation, 
 Each opaque route has its own sandbox-facing adapter credential, distinct from both the real upstream credential and the host-only control credential; a credential issued for one route cannot authorize another route.
 NemoClaw does not place upstream route credentials in the adapter child-process environment.
 After startup, the host CLI registers each route and its credential in adapter memory through an authenticated loopback-only control plane.
-Before starting or reusing the adapter, NemoClaw inspects the exact IPAM subnets assigned to the `openshell-docker` network.
+Before starting or reusing the adapter, NemoClaw inspects the IPAM subnets assigned to the `openshell-docker` network.
 The adapter accepts route-forwarding and non-control health requests only from loopback or those inspected subnets and returns a not-found response to peers on other private or LAN networks.
 Authenticated control health and route-registration requests remain loopback-only.
 NemoClaw refuses to expose the adapter when it cannot discover a valid bridge subnet.
@@ -110,13 +145,10 @@ The first command records the source-subnet policy for the running adapter.
 NemoClaw retries revocation during the second command.
 When no other sandbox references the route, a completed switch without a revocation warning confirms that the adapter removed it.
 
-<Warning title="Create Snapshots Before Cleanup">
-NemoClaw attempts to wipe manifest-defined agent state before it deletes a sandbox.
-OpenShell can retain the per-name persistent volume after sandbox deletion.
-If the wipe cannot complete, onboarding with the same name can make old files available again.
-Do not rely on a retained volume as a backup.
-Before you destroy a remaining sandbox, create a snapshot of any state that you must keep.
-Refer to [Create and Restore Snapshots](../../manage-sandboxes/state-and-backups/create-and-restore-snapshots) for instructions.
+<Warning title="Download State Before Cleanup">
+Sandbox deletion is an OpenShell lifecycle operation and removes the sandbox's native storage.
+Before you destroy a remaining sandbox, download any state that you must keep to an independently managed location.
+Refer to [Transfer State Manually](../../manage-sandboxes/state-and-backups/transfer-state-manually) for instructions.
 </Warning>
 
 If the affected sandbox was destroyed or revocation continues to fail, destroy all remaining sandboxes before adapter cleanup.
@@ -125,22 +157,22 @@ After you destroy all sandboxes, run `$$nemoclaw uninstall --all-gateway-ports` 
 Do not treat its in-memory credentials as purged until the command succeeds, the adapter PID has exited, and no listener remains on `NEMOCLAW_HTTPS_PIN_RUNTIME_ADAPTER_PORT` (default `11438`).
 
 This support is specific to `inference set` on an already-onboarded sandbox.
-Hermes Provider setup, host-side `config set`, and a direct blueprint run still reject DNS-backed HTTPS URLs as described above.
+Hermes Provider setup, Hermes host-side `config set`, and a direct blueprint run still reject DNS-backed HTTPS URLs as described above.
 
 </AgentOnly>
 
 ## Use the Sandbox Host Alias
 
 NemoClaw accepts `http://host.openshell.internal:<port>` only when the URL includes an explicit port from `1024` through `65535`.
-This narrow exception supports NemoClaw-managed sandbox-to-host inference routes and host-side `config set` writes to supported provider `baseUrl` fields that already use the OpenShell host bridge, including OpenClaw memory-search embedding providers.
-Generic `config set` keys continue to reject the bridge host.
+This narrow exception supports NemoClaw-managed sandbox-to-host inference routes and Hermes host-side `config set` writes to supported provider `baseUrl` fields that already use the OpenShell host bridge.
+Other Hermes `config set` keys continue to reject the bridge host.
 Accepting this URL shape does not by itself make an arbitrary local service, embedding provider, config key, or network route a supported NemoClaw integration.
 
 For example, a containerized gateway can commonly reach a local server at `http://host.openshell.internal:8000/v1`.
 Because this name is a sandbox-internal alias, onboarding skips the host-side endpoint probe.
 Verify the runtime route after onboarding when you use it.
 
-The exception is intentionally exact: use HTTP, the literal `host.openshell.internal` name, and an explicit unprivileged port.
+The exception permits only HTTP, the literal `host.openshell.internal` name, and an explicit unprivileged port.
 NemoClaw still rejects HTTPS, privileged ports, subdomains, loopback names, private IP literals, userinfo, query strings, and fragments through this path.
 
 ## Related Topics

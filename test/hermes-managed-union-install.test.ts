@@ -11,7 +11,7 @@ it.each([0, 23])("preserves managed package installation exit status %s", (statu
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-union-install-"));
   try {
     const dockerfile = fs.readFileSync(
-      path.resolve(import.meta.dirname, "../agents/hermes/Dockerfile"),
+      path.resolve(import.meta.dirname, "../agents/hermes-01x/Dockerfile"),
       "utf8",
     );
     const instruction = dockerfile.match(

@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { expect, it } from "vitest";
 
-const helper = path.resolve(import.meta.dirname, "../agents/hermes/mcp-config-transaction.py");
+const helper = path.resolve(import.meta.dirname, "../agents/hermes-01x/mcp-config-transaction.py");
 it("checks fixed uploader intent without mutating config or accepting drift", () => {
   const result = spawnSync(
     "python3",

@@ -23,6 +23,9 @@ export interface FakeOpenAiCompatibleRequest {
   readonly model?: string;
   readonly stream?: boolean;
   readonly forbiddenMarkerMatches?: number;
+  /** Presence only; the configured non-secret canary is never persisted. */
+  readonly requestCanaryPresent?: boolean;
+  readonly toolResultPresent?: boolean;
 }
 
 export interface FakeOpenAiCompatibleServer {
@@ -35,18 +38,27 @@ export interface FakeOpenAiCompatibleServer {
 }
 
 export interface FakeOpenAiCompatibleServerOptions {
+  readonly additionalModels?: readonly string[];
   readonly apiKey?: string;
   readonly chatContent?: string;
   readonly forbiddenMarkers?: readonly string[];
+  readonly replyFromPrompt?: boolean;
+  /** Non-secret marker expected in a request under test. */
+  readonly requestCanaryMarker?: string;
   readonly host?: string;
   readonly maxModelLen?: number;
+  /** Advertise the bounded native fingerprint used by existing-server llama.cpp attachment. */
+  readonly llamaCppFingerprint?: boolean;
   readonly model?: string;
   readonly port?: number;
   readonly progress: Pick<TestProgress, "activity" | "event" | "onOutput"> & TestProgressCapability;
   readonly publicHost?: string;
   readonly requireAuth?: boolean;
+  /** Permit credentialless host preflight but validate any supplied bearer token. */
+  readonly allowMissingAuth?: boolean;
   readonly requireAuthModels?: boolean;
   readonly responseText?: string;
+  readonly toolCallOnCanary?: { readonly name: string; readonly arguments: string };
 }
 
 function readPort(portFile: string): number | null {
@@ -167,7 +179,7 @@ export async function startFakeOpenAiCompatibleServer(
   const host = options.host ?? "127.0.0.1";
   let child: ChildProcess;
   try {
-    child = spawnObservedChild(process.execPath, ["--experimental-strip-types", SERVER_SCRIPT], {
+    child = spawnObservedChild(process.execPath, [SERVER_SCRIPT], {
       activityLabel: "command: fake-openai-compatible-server",
       progress: options.progress,
       spawn: {
@@ -175,20 +187,28 @@ export async function startFakeOpenAiCompatibleServer(
           PATH: process.env.PATH ?? "",
           HOME: process.env.HOME ?? "",
           NEMOCLAW_FAKE_OPENAI_API_KEY: options.apiKey ?? "",
+          NEMOCLAW_FAKE_OPENAI_ADDITIONAL_MODELS: JSON.stringify(options.additionalModels ?? []),
           NEMOCLAW_FAKE_OPENAI_CHAT_CONTENT: options.chatContent ?? "ok",
           NEMOCLAW_FAKE_OPENAI_ENVIRONMENT_FILE: environmentFile,
           NEMOCLAW_FAKE_OPENAI_FORBIDDEN_MARKERS: JSON.stringify(options.forbiddenMarkers ?? []),
           NEMOCLAW_FAKE_OPENAI_HOST: host,
           NEMOCLAW_FAKE_OPENAI_LOG_FILE: logFile,
+          NEMOCLAW_FAKE_OPENAI_REPLY_FROM_PROMPT: options.replyFromPrompt ? "1" : "0",
           NEMOCLAW_FAKE_OPENAI_MAX_MODEL_LEN:
             options.maxModelLen !== undefined ? String(options.maxModelLen) : "",
+          NEMOCLAW_FAKE_OPENAI_LLAMA_CPP_FINGERPRINT: options.llamaCppFingerprint ? "1" : "0",
           NEMOCLAW_FAKE_OPENAI_MODEL: options.model ?? "test-model",
           NEMOCLAW_FAKE_OPENAI_PORT: String(options.port ?? 0),
           NEMOCLAW_FAKE_OPENAI_PORT_FILE: portFile,
+          NEMOCLAW_FAKE_OPENAI_REQUEST_CANARY_MARKER: options.requestCanaryMarker ?? "",
           NEMOCLAW_FAKE_OPENAI_REQUESTS_FILE: requestsFile,
           NEMOCLAW_FAKE_OPENAI_REQUIRE_AUTH: options.requireAuth ? "1" : "0",
+          NEMOCLAW_FAKE_OPENAI_ALLOW_MISSING_AUTH: options.allowMissingAuth ? "1" : "0",
           NEMOCLAW_FAKE_OPENAI_REQUIRE_AUTH_MODELS: options.requireAuthModels ? "1" : "0",
           NEMOCLAW_FAKE_OPENAI_RESPONSE_TEXT: options.responseText ?? options.chatContent ?? "ok",
+          NEMOCLAW_FAKE_OPENAI_TOOL_CALL_ON_CANARY: JSON.stringify(
+            options.toolCallOnCanary ?? null,
+          ),
         },
         stdio: "ignore",
       },

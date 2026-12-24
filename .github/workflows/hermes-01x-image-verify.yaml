@@ -24,6 +24,26 @@ on:
       - scripts/checks/resolve-hermes-pr-source-base.sh
       - scripts/check-production-build-args.sh
       - scripts/check-image-layer-count.sh
+      # Shared files the 0.1.x Dockerfiles copy or import into the image.
+      - ci/reviewed-npm-audit.json
+      - nemoclaw-blueprint/**
+      - scripts/gateway-control.sh
+      - scripts/lib/**
+      - scripts/managed-bootstrap-*
+      - scripts/managed-gateway-control.py
+      - scripts/managed-startup-hold.sh
+      - scripts/state-dir-guard.py
+      - scripts/patch-bundled-npm-*.mts
+      - scripts/upgrade-bundled-npm.mts
+      - src/lib/actions/sandbox/openshell-child-visible-credentials.v0.1.7.json
+      - src/lib/core/endpoint-url-safety.ts
+      - src/lib/hermes-managed-route.ts
+      - src/lib/inference-credential.ts
+      - src/lib/inference/**
+      - src/lib/messaging/**
+      - src/lib/tool-disclosure.ts
+      - tools/mcp-tool-discovery-runtime/reviewed-runtime-bundle/**
+      - vendor/clawshell/sandbox-mcp-server/**
       - .github/workflows/hermes-01x-image-verify.yaml
   workflow_dispatch:
 

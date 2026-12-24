@@ -6,6 +6,11 @@
 # feat/image-only-cli (#19).
 # Fork-only verification: this workflow never logs in to a registry and never
 # pushes an image. openclaw-sandbox-image.yaml publishes the release.
+#
+# A manual run can export the arm64 image for acceptance testing before a
+# release. With export_image on, the arm64 job uploads the image file it built,
+# loaded, and checked as a workflow artifact that expires after 3 days. Pull
+# requests and the amd64 job never export an image.
 
 name: Images / OpenClaw Standard Verify
 
@@ -19,19 +24,30 @@ on:
       - .github/workflows/openclaw-standard-image-verify.yaml
       - scripts/patch-bundled-npm-*.mts
       - scripts/lib/patch-bundled-npm-*.mts
+      - scripts/lib/managed-tar8.mts
+      - scripts/lib/openclaw-tar8-*.mts
       - scripts/upgrade-bundled-npm.mts
       - scripts/security/**
       - scripts/check-brew-nested-landlock.sh
+      - scripts/check-image-layer-count.sh
       - scripts/lib/landlock-no-root-readdir.pl
       - scripts/generate-openclaw-config.mts
+      - scripts/lib/patch-openclaw-internal-context-sse.mts
       - scripts/nemoclaw-start.sh
       - ci/trivy-standard-image-exceptions.json
       - agents/openclaw/openclaw-runtime/package.json
       - agents/openclaw/openclaw-runtime/package-lock.json
       - agents/openclaw/mcporter-runtime/package.json
       - agents/openclaw/mcporter-runtime/package-lock.json
+      - agents/openclaw/managed-image-messaging-runtime/**
       - nemoclaw/package-lock.json
   workflow_dispatch:
+    inputs:
+      export_image:
+        description: "Upload the checked arm64 image as a 3-day artifact for acceptance testing before a release"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -55,9 +71,12 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     env:
-      BASE_IMAGE: nemoclaw-openclaw-sandbox-base:verify
+      # The name resolve-hermes-pr-source-base.sh gives the base build context.
+      BASE_IMAGE: nemoclaw-hermes-pr-base
       STANDARD_IMAGE: nemoclaw-openclaw-standard:verify
       OUT: ${{ github.workspace }}/standard-image-evidence
+      # "true" only for the arm64 job of a manual run with export_image on.
+      EXPORT_IMAGE: ${{ github.event_name == 'workflow_dispatch' && inputs.export_image && matrix.arch == 'arm64' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -69,12 +88,14 @@ jobs:
           docker system prune -af >/dev/null
           df -h /
 
-      # The docker driver keeps both builds in the runner's image store, so the
-      # "Build standard image" step reads the image that "Build base image" loaded.
+      # The docker-container driver runs BuildKit in its own container, so the
+      # builds do not go through the runner's Docker daemon. The base image goes
+      # to an OCI layout on disk and reaches the standard build as a named build
+      # context. The standard image is written to a file and loaded afterwards.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
         with:
-          driver: docker
+          driver: docker-container
 
       - name: Check production build args
         run: |
@@ -83,30 +104,204 @@ jobs:
           scripts/check-production-build-args.sh --build-arg "BASE_IMAGE=${BASE_IMAGE}"
           mkdir -p "$OUT"
 
-      # Same Dockerfiles and build order as the standard job in
-      # openclaw-sandbox-image.yaml, without a registry push.
+      # One sampler for the build and load steps. It prints only process names.
+      # The sampler never calls docker, so a stalled daemon cannot stop it from
+      # printing. Its own failures do not stop the step that sources it.
+      - name: Write the resource sampler
+        run: |
+          set -euo pipefail
+          cat >"$RUNNER_TEMP/sampler.sh" <<'SAMPLER'
+          sampler() {
+            set +e
+            while true; do
+              {
+                echo "[sampler] $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                free -m
+                df -h /
+                echo '[sampler] top 5 processes by memory (name, RSS KiB)'
+                ps -eo comm=,rss= --sort=-rss | head -n 5
+              } 2>&1
+              sleep 5
+            done
+          }
+          SAMPLER
+
+      # Same Dockerfile.base and build order as the standard job in
+      # openclaw-sandbox-image.yaml, with no registry push and no cache service.
       - name: Build base image
+        id: base_build
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
           file: Dockerfile.base
           platforms: linux/${{ matrix.arch }}
-          tags: ${{ env.BASE_IMAGE }}
-          load: true
+          outputs: type=oci,dest=${{ runner.temp }}/openclaw-base,tar=false
+          push: false
+          provenance: false
+          sbom: false
 
+      # Checks the layout against the digest BuildKit exported and writes
+      # ref=nemoclaw-hermes-pr-base and the oci-layout build context. The script
+      # name says Hermes, but it checks any single-platform OCI image layout.
+      - name: Resolve base image
+        id: base
+        env:
+          DIGEST: ${{ steps.base_build.outputs.digest }}
+          PLATFORM: linux/${{ matrix.arch }}
+        run: bash scripts/checks/resolve-hermes-pr-source-base.sh "$RUNNER_TEMP/openclaw-base" "$DIGEST" "$PLATFORM"
+
+      # BASE_IMAGE must be the name of the build context made from the layout
+      # above. Any other value would make the build pull the Dockerfile default,
+      # ghcr.io/nvidia/nemoclaw/sandbox-base:latest, from a registry.
+      - name: Check the base image is the one just built
+        env:
+          BASE_REF: ${{ steps.base.outputs.ref }}
+          BASE_CONTEXT: ${{ steps.base.outputs.context }}
+        run: |
+          set -euo pipefail
+          test "$BASE_IMAGE" = "$BASE_REF"
+          case "$BASE_CONTEXT" in
+            "${BASE_REF}=oci-layout://${RUNNER_TEMP}/openclaw-base@sha256:"*) ;;
+            *) echo "::error::The base build context is not the OCI layout built in this job."; exit 1 ;;
+          esac
+
+      # The base build's cache is not needed by the standard build. The
+      # docker-container builder keeps its own cache, which `docker builder
+      # prune` does not reach, so prune the buildx builder. The base OCI layout
+      # is a directory under RUNNER_TEMP and is not part of that cache.
+      - name: Free build cache before the standard build
+        run: |
+          set -euo pipefail
+          df -h /
+          docker buildx prune --all --force >/dev/null
+          df -h /
+          test -f "$RUNNER_TEMP/openclaw-base/index.json"
+
+      # An earlier standard build stopped without an error message and the runner
+      # lost communication (#141). Add 8 GiB of swap before it, in a file of its
+      # own, on the mount with the most free space. The job fails if there is not
+      # enough space or any step fails; it never skips the swap.
+      - name: Add 8 GiB swap
+        run: |
+          set -euo pipefail
+          need_kib=$((12 * 1024 * 1024))
+          echo '--- before'; swapon --show; free -m; df -h / /mnt || true
+          swapfile=
+          for dir in /mnt /; do
+            [ -d "$dir" ] || continue
+            avail_kib="$(df --output=avail -k "$dir" | tail -n 1 | tr -d ' ')"
+            if [ "$avail_kib" -ge "$need_kib" ]; then
+              swapfile="${dir%/}/nemoclaw-ci-swapfile"
+              break
+            fi
+          done
+          if [ -z "$swapfile" ]; then
+            echo "::error::No mount has the 12 GiB free that an 8 GiB swap file needs."
+            exit 1
+          fi
+          sudo fallocate -l 8G "$swapfile"
+          sudo chmod 600 "$swapfile"
+          sudo mkswap "$swapfile"
+          sudo swapon "$swapfile"
+          echo "swap file: $swapfile"
+          echo '--- after'; swapon --show; free -m
+
+      # Same Dockerfile, platform, tag, and build args as before. The image goes
+      # to a file instead of --load. This is a run step so the sampler can print
+      # to the step log while BuildKit works. The build is the last command, so
+      # its exit code is the step's exit code.
       - name: Build standard image
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: .
-          file: Dockerfile
-          platforms: linux/${{ matrix.arch }}
+        env:
+          BASE_CONTEXT: ${{ steps.base.outputs.context }}
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/sampler.sh"
+          sampler &
+          sampler_pid=$!
+          trap 'kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true' EXIT
           # Only the OpenShell 0.1.x line is maintained (#24), so this
           # workflow verifies the 0.1.x build; it no longer builds 0.0.x.
-          build-args: |
-            BASE_IMAGE=${{ env.BASE_IMAGE }}
-            NEMOCLAW_OPENSHELL_LINE=0.1
-          tags: ${{ env.STANDARD_IMAGE }}
-          load: true
+          docker buildx build \
+            --progress=plain \
+            --file Dockerfile \
+            --platform "linux/${{ matrix.arch }}" \
+            --build-context "$BASE_CONTEXT" \
+            --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
+            --build-arg NEMOCLAW_OPENSHELL_LINE=0.1 \
+            --provenance=false \
+            --sbom=false \
+            --tag "$STANDARD_IMAGE" \
+            --output "type=docker,dest=${RUNNER_TEMP}/openclaw-standard.tar" \
+            .
+
+      # Loading is its own step so a failure here is not mistaken for a build
+      # failure. The image file is deleted after a successful load, unless this
+      # run exports it. For an export, record the file's SHA-256 before the load
+      # and the image ID after it, so the export step can check both.
+      - name: Load standard image into Docker
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/sampler.sh"
+          sampler &
+          sampler_pid=$!
+          trap 'kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true' EXIT
+          ls -l "$RUNNER_TEMP/openclaw-standard.tar"
+          export_dir="$RUNNER_TEMP/openclaw-acceptance-image"
+          if [ "$EXPORT_IMAGE" = "true" ]; then
+            mkdir "$export_dir"
+            (cd "$RUNNER_TEMP" && sha256sum openclaw-standard.tar) >"$export_dir/SHA256SUMS"
+          fi
+          start=$SECONDS
+          docker load --input "$RUNNER_TEMP/openclaw-standard.tar"
+          echo "docker load took $((SECONDS - start)) seconds"
+          architecture="$(docker image inspect --format '{{.Architecture}}' "$STANDARD_IMAGE")"
+          test "$architecture" = "${{ matrix.arch }}"
+          if [ "$EXPORT_IMAGE" = "true" ]; then
+            docker image inspect --format '{{.Id}}' "$STANDARD_IMAGE" >"$export_dir/image-id.txt"
+          else
+            rm -f "$RUNNER_TEMP/openclaw-standard.tar"
+          fi
+          df -h /
+
+      # The release refuses an image above MAX_LAYERS in
+      # scripts/check-image-layer-count.sh, because Docker's overlay2 storage
+      # driver refuses more than 125 layers (#70). The tools image adds
+      # TOOLS_LAYERS layers to this one, so keep room for them. The workflow
+      # contract test compares TOOLS_LAYERS with Dockerfile.tools.
+      - name: Check standard image layer count
+        env:
+          TOOLS_LAYERS: "9"
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          max="$(sed -n 's/^MAX_LAYERS=//p' scripts/check-image-layer-count.sh)"
+          [[ "$max" =~ ^[0-9]+$ ]] || { echo "::error::Cannot read MAX_LAYERS."; exit 1; }
+          [[ "$TOOLS_LAYERS" =~ ^[0-9]+$ ]] || { echo "::error::Cannot read TOOLS_LAYERS."; exit 1; }
+          count="$(docker image inspect --format '{{len .RootFS.Layers}}' "$STANDARD_IMAGE")"
+          [[ "$count" =~ ^[0-9]+$ ]] || { echo "::error::Cannot read the image layer count."; exit 1; }
+          limit=$((max - TOOLS_LAYERS))
+          echo "linux/${ARCH}: $count layers (limit $limit: $max minus $TOOLS_LAYERS for the tools image)"
+          if [ "$count" -gt "$limit" ]; then
+            echo "::error::The standard image has $count layers; the limit is $limit."
+            exit 1
+          fi
+
+      # The standard build has ended without an error message and the runner
+      # lost communication (#141). The cause is not established. Record disk,
+      # memory, and kernel messages after the build and load, also on failure,
+      # so the next failure carries evidence. These commands only read state.
+      - name: Record runner state after the standard build
+        if: always()
+        run: |
+          mkdir -p "$OUT"
+          {
+            echo "## Runner state after the standard build (${{ matrix.arch }})"
+            echo '--- df -h'; df -h
+            echo '--- docker system df'; docker system df || true
+            echo '--- docker images'; docker images || true
+            echo '--- free -m'; free -m || true
+            echo '--- dmesg (last 80 lines)'; (sudo dmesg 2>&1 | tail -n 80) || true
+          } | tee "$OUT/runner-state-after-standard-build.txt" >>"$GITHUB_STEP_SUMMARY"
 
       # A 0.1.x image ships no inference provider, API key, or default model;
       # the platform writes them after it attaches a provider (#33).
@@ -120,7 +315,9 @@ jobs:
           config = json.load(open(sys.argv[1]))
           defaults = config["agents"]["defaults"]
           checks = {
-              "models.providers is empty": config["models"]["providers"] == {},
+              # The generator omits `models` for a providerless image; an empty
+              # provider map is also accepted.
+              "no model providers": not config.get("models", {}).get("providers"),
               "no default model": "model" not in defaults,
               "Tool Search is off": config["tools"]["toolSearch"] is False,
               "safeguard compaction": defaults["compaction"]["mode"] == "safeguard"
@@ -179,3 +376,33 @@ jobs:
           name: standard-image-evidence-${{ matrix.arch }}
           path: standard-image-evidence
           retention-days: 30
+
+      # Acceptance testing before a release uses the image that passed every
+      # check above, not a rebuild. These two steps run only if all earlier steps
+      # succeeded. Fail if the file or the loaded image changed since the load.
+      - name: Prepare the arm64 acceptance image
+        if: env.EXPORT_IMAGE == 'true'
+        run: |
+          set -euo pipefail
+          export_dir="$RUNNER_TEMP/openclaw-acceptance-image"
+          mv "$RUNNER_TEMP/openclaw-standard.tar" "$export_dir/"
+          (cd "$export_dir" && sha256sum --check SHA256SUMS)
+          image_id="$(docker image inspect --format '{{.Id}}' "$STANDARD_IMAGE")"
+          test "$image_id" = "$(cat "$export_dir/image-id.txt")"
+          ls -l "$export_dir"
+          {
+            echo "## arm64 acceptance image"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Image ID: $image_id"
+            echo "- SHA-256: $(cat "$export_dir/SHA256SUMS")"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the arm64 acceptance image
+        if: env.EXPORT_IMAGE == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: openclaw-acceptance-image-arm64
+          path: ${{ runner.temp }}/openclaw-acceptance-image
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

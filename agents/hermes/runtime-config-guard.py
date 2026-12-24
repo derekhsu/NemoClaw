@@ -8,12 +8,10 @@ from __future__ import annotations
 
 import argparse
 import base64
-import copy
 import errno
 import fcntl
 import grp
 import hashlib
-import importlib.util
 import json
 import os
 import pwd
@@ -24,11 +22,16 @@ import stat
 import struct
 import subprocess
 import sys
-import tempfile
-import time
 from dataclasses import dataclass, field
 
 import yaml
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from managed_policy import (  # noqa: E402
+    NVIDIA_INFERENCE_PLACEHOLDER,
+    NVIDIA_SCOPED_CREDENTIAL_HANDLE,
+)
 
 
 API_SERVER_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -55,12 +58,12 @@ MCP_HASH_STATE_RE = re.compile(
 )
 NEMOCLAW_START_ARGV = (b"nemoclaw-start", b"/usr/local/bin/nemoclaw-start")
 OPENSHELL_SUPERVISOR_ARGV0 = b"/opt/openshell/bin/openshell-sandbox"
-# Keep this in exact parity with manifest config_file + config.shields_files +
-# .config-hash. The host manifest remains authoritative for host transitions;
-# the integration test protects this separate in-image recovery boundary.
+# Keep this in parity with the generated config, environment, and hash files.
+# The integration test protects this separate in-image recovery boundary.
 SEALED_FILE_NAMES = ("config.yaml", ".env", ".config-hash")
+NATIVE_LOCAL_STARTUP_CONFIG = ".native-local-startup-config"
+PROVIDER_STARTUP_ENV = ".provider-startup-env"
 RESTART_ORPHAN_MARKER_NAME = ".nemoclaw-hermes-restart-seal"
-SHIELDS_TRANSITION_LEASE_SECONDS = 300
 STATE_WORKER_LEASE_SECONDS = 15 * 60
 HERMES_STARTUP_READY_FILE = "/run/nemoclaw/hermes-startup-ready"
 HERMES_ROOT_LIFECYCLE_MARKER = "/run/nemoclaw/hermes-root-lifecycle"
@@ -72,7 +75,6 @@ DIRECTORY_FSYNC_UNSUPPORTED_ERRNOS = frozenset(
     {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP}
 )
 _DIRECTORY_FSYNC_WARNING_EMITTED = False
-_DIRECTORY_METADATA_FSYNC_WARNING_EMITTED = False
 INSTALLED_RUNTIME_CONFIG_GUARD = (
     "/usr/local/lib/nemoclaw/hermes-runtime-config-guard.py"
 )
@@ -95,6 +97,10 @@ LEGACY_PROVIDER_PLACEHOLDER_KEYS = frozenset(
 
 class UnsafePathError(RuntimeError):
     """Raised when a mutable runtime config path is unsafe to trust."""
+
+
+class NvidiaCredentialRejectedError(UnsafePathError):
+    """The persisted credential failed validation against an available generation."""
 
 
 class StrictHashMismatchError(UnsafePathError):
@@ -591,7 +597,7 @@ def _pinned_process_matches_supervised_nonroot_start(
     supervisor_identity: tuple[str, int | None],
     expected_effective_uid: int,
 ) -> bool:
-    # OpenShell 0.0.101 keeps its supervisor at PID 1 and launches the non-root
+    # OpenShell 0.0.116 keeps its supervisor at PID 1 and launches the non-root
     # NemoClaw entrypoint as a child, so startup authority must be proved from
     # pinned procfs identity rather than a PID-1 equality check. Remove this
     # compatibility proof when #6256 provides authenticated supervisor/runtime
@@ -745,66 +751,46 @@ def _startup_ready_marker_absent() -> bool:
     return False
 
 
-def _root_lifecycle_marker_state() -> str:
-    try:
-        opened = _open_regular(HERMES_ROOT_LIFECYCLE_MARKER)
-    except FileNotFoundError:
-        return "absent"
-    except (OSError, UnsafePathError) as exc:
-        raise UnsafePathError("Hermes root lifecycle marker is unsafe") from exc
-    try:
-        marker = opened.snapshot
-        if (
-            marker.uid != 0
-            or marker.gid != 0
-            or marker.mode != 0o444
-            or marker.nlink != 1
-            or not secrets.compare_digest(opened.read_bytes(64), b"root-separated\n")
-        ):
-            raise UnsafePathError("Hermes root lifecycle marker is unsafe")
-    finally:
-        opened.close()
-    return "root-separated"
+def inspect_private_mutable_topology() -> None:
+    """Attest the same-UID runtime that may keep its Hermes home private."""
+    def require_markerless_runtime() -> None:
+        try:
+            os.stat(HERMES_ROOT_LIFECYCLE_MARKER, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise UnsafePathError("private Hermes root has a root lifecycle marker")
+        if not _startup_ready_marker_absent():
+            raise UnsafePathError("private Hermes root has a startup readiness marker")
 
-
-def _attested_shields_runtime_topology() -> str:
-    marker_state = _root_lifecycle_marker_state()
-    if marker_state == "root-separated":
-        if (
-            os.geteuid() == 0
-            and _pid1_is_nemoclaw_start()
-            and _process_effective_uid(1) == 0
-        ):
-            return marker_state
-        raise UnsafePathError(
-            "Hermes root lifecycle marker does not match the live PID 1 topology"
-        )
-
-    if (
-        os.path.abspath(__file__) != INSTALLED_RUNTIME_CONFIG_GUARD
-        or os.geteuid() != 0
-        or not _startup_ready_marker_absent()
-    ):
-        return "unknown"
+    require_markerless_runtime()
     try:
         sandbox_uid = pwd.getpwnam("sandbox").pw_uid
-    except KeyError:
-        return "unknown"
-    if sandbox_uid <= 0:
-        return "unknown"
-    if _openshell_supervised_nonroot_start_is_live(0, sandbox_uid):
-        if (
-            _root_lifecycle_marker_state() != marker_state
-            or not _startup_ready_marker_absent()
-        ):
-            raise UnsafePathError(
-                "Hermes runtime topology changed during attestation"
-            )
-        return "same-uid-nonroot"
-    return "unknown"
+    except KeyError as exc:
+        raise UnsafePathError("sandbox account lookup failed") from exc
+    if sandbox_uid == 0:
+        raise UnsafePathError("private Hermes root requires a non-root sandbox identity")
+    if _pid1_is_nemoclaw_start():
+        before = _process_start_time(1)
+        allowed = (
+            before is not None
+            and _process_effective_uid(1) == sandbox_uid
+            and _pid1_is_nemoclaw_start()
+            and _process_effective_uid(1) == sandbox_uid
+            and _process_start_time(1) == before
+        )
+    else:
+        allowed = _openshell_supervised_nonroot_start_is_live(0, sandbox_uid)
+    if not allowed:
+        raise UnsafePathError("private Hermes root lacks an attested same-UID runtime")
+    require_markerless_runtime()
+
+
 
 
 def _validate_action_readiness(action: str, startup_owner: bool) -> None:
+    if action in {"inspect-private-mutable-topology", "verify-nvidia-credential"}:
+        return
     installed_current = os.path.abspath(__file__) == INSTALLED_RUNTIME_CONFIG_GUARD
     try:
         sandbox_uid = pwd.getpwnam("sandbox").pw_uid
@@ -846,23 +832,7 @@ def _validate_action_readiness(action: str, startup_owner: bool) -> None:
         return
     host_actions = {
         "seal-restart",
-        "inspect-managed-default-capability",
-        "write-managed-default",
-        "inspect-managed-default-transaction",
-        "mark-managed-default-healthy",
-        "finish-managed-default",
         "write-config",
-        "register-api-uploader",
-        "inspect-api-uploader",
-        "bootstrap-api-profile",
-        "verify-api-profile",
-        "normalize-api-profile",
-        "begin-shields-transition",
-        "apply-shields-transition",
-        "finish-shields-transition",
-        "prepare-shields-abort",
-        "abort-shields-transition",
-        "run-state-dir-transition",
     }
     pid1_is_nemoclaw_start = _pid1_is_nemoclaw_start()
     startup_ready = _startup_ready_for_current_pid1()
@@ -882,18 +852,6 @@ def _validate_action_readiness(action: str, startup_owner: bool) -> None:
             raise UnsafePathError(
                 "Hermes runtime config guard refuses mutation under a foreign PID 1"
             )
-        return
-    if (
-        action
-        in {
-            "begin-shields-transition",
-            "apply-shields-transition",
-            "finish-shields-transition",
-            "run-state-dir-transition",
-        }
-        and startup_owner
-        and os.getppid() == 1
-    ):
         return
     if action in host_actions and not startup_ready:
         # The macOS VM compatibility path runs NemoClaw PID 1 without root and
@@ -1140,21 +1098,6 @@ def _fsync_directory_after_replace(dir_fd: int) -> None:
             _DIRECTORY_FSYNC_WARNING_EMITTED = True
 
 
-def _fsync_directory_metadata(dir_fd: int) -> None:
-    global _DIRECTORY_METADATA_FSYNC_WARNING_EMITTED
-
-    try:
-        os.fsync(dir_fd)
-    except OSError as exc:
-        if exc.errno not in DIRECTORY_FSYNC_UNSUPPORTED_ERRNOS:
-            raise
-        if not _DIRECTORY_METADATA_FSYNC_WARNING_EMITTED:
-            print(
-                "[security] directory fsync is unsupported; the Hermes root metadata update completed without a directory durability barrier",
-                file=sys.stderr,
-            )
-            _DIRECTORY_METADATA_FSYNC_WARNING_EMITTED = True
-
 
 def _atomic_replace_preserving_flags(
     path: str, data: bytes, expected: FileSnapshot
@@ -1298,11 +1241,8 @@ def _hash_text_and_mcp_digest(
     env_entry, env_snapshot = _sha256_entry(env_path, MAX_ENV_BYTES)
     current_mcp = _canonical_mcp_servers_digest(config_text)
     state = mcp_state or McpHashState(current_mcp, current_mcp)
-    state_entry = (
-        f"{MCP_HASH_STATE_PREFIX} intended={state.intended} applied={state.applied}\n"
-    )
     return (
-        config_entry + env_entry + state_entry,
+        config_entry + env_entry,
         config_snapshot,
         env_snapshot,
         current_mcp,
@@ -1323,76 +1263,6 @@ def _hash_text(
         _config_text,
     ) = _hash_text_and_mcp_digest(config_path, env_path, mcp_state)
     return text, config_snapshot, env_snapshot
-
-
-def _applied_mcp_hash_text(
-    config_path: str,
-    env_path: str,
-    compat_hash: str,
-    source_hash_text: str,
-    current_mcp: str,
-    state: McpHashState,
-    mode: str,
-) -> tuple[str, FileSnapshot, FileSnapshot]:
-    """Build the metadata-only MCP applied-state commit from one stable input."""
-    if not secrets.compare_digest(current_mcp, state.intended):
-        raise UnsafePathError("Hermes MCP config changed before applied-state commit")
-    # Applying intent is a metadata-only commit. Require the complete
-    # config/env snapshot to still match the pending trust anchor rather than
-    # re-hashing and blessing unrelated concurrent changes.
-    pending_hash_text, config_snapshot, env_snapshot = _hash_text(
-        config_path, env_path, state
-    )
-    if not secrets.compare_digest(pending_hash_text, source_hash_text):
-        raise UnsafePathError(
-            "Hermes config or env changed before applied-state commit"
-        )
-    if mode == "both" and not secrets.compare_digest(
-        _read_hash_file(compat_hash), source_hash_text
-    ):
-        raise UnsafePathError(
-            "Hermes strict and compatibility MCP state differ before "
-            "applied-state commit"
-        )
-    applied_state = McpHashState(state.intended, state.intended)
-    lines = pending_hash_text.splitlines(keepends=True)
-    state_line = (
-        f"{MCP_HASH_STATE_PREFIX} intended={applied_state.intended} "
-        f"applied={applied_state.applied}\n"
-    )
-    for index, line in enumerate(lines):
-        if line.startswith(MCP_HASH_STATE_PREFIX):
-            lines[index] = state_line
-            break
-    else:
-        raise UnsafePathError(
-            "Hermes MCP state marker missing before applied-state commit"
-        )
-    return "".join(lines), config_snapshot, env_snapshot
-
-
-def _hash_text_for_refresh(
-    config_path: str,
-    env_path: str,
-    compat_hash: str,
-    source_hash_text: str,
-    current_mcp: str,
-    state: McpHashState,
-    mode: str,
-    mcp_transition: str,
-) -> tuple[str, FileSnapshot, FileSnapshot]:
-    """Resolve the hash refresh payload and its input snapshots in one step."""
-    if mcp_transition == "apply":
-        return _applied_mcp_hash_text(
-            config_path,
-            env_path,
-            compat_hash,
-            source_hash_text,
-            current_mcp,
-            state,
-            mode,
-        )
-    return _hash_text(config_path, env_path, state)
 
 
 def _sealed_file_limit(name: str) -> int:
@@ -1432,78 +1302,37 @@ def refresh_hashes(
     mode: str,
     mcp_transition: str = "preserve",
 ) -> None:
-    """Advance the durable MCP intended/applied state without blessing drift.
-
-    ``preserve`` requires current config to equal intended. ``intend`` records
-    current config as the next intent while retaining the last applied digest.
-    ``rollback`` requires restored config to equal the prior applied digest,
-    then conservatively records restored/failed-candidate until reload health is
-    proven. ``apply`` is a metadata-only intended/intended commit and requires
-    the complete pending config/env anchor to remain byte-identical. Thus a new
-    image begins current/current, add/remove moves to new/old, rollback moves to
-    old/new, and only a healthy replacement advances either pending state to
-    current/current; concurrent config or env changes fail closed.
-    """
+    """Refresh the config/env integrity anchors without recording MCP state."""
     config_path = os.path.join(hermes_dir, "config.yaml")
     env_path = os.path.join(hermes_dir, ".env")
     compat_hash = os.path.join(hermes_dir, ".config-hash")
-    if mcp_transition not in {"preserve", "intend", "rollback", "apply"}:
+    if mcp_transition not in {"preserve", "adopt", "intend", "rollback", "apply"}:
         raise UnsafePathError("refusing unsupported Hermes MCP hash transition")
 
-    # Snapshot-stability/TOCTOU contract: derive the config hash and canonical
-    # MCP digest from one `_read_text` result, retain both config/env inode
-    # snapshots, and reopen/compare them before each anchor write and once after
-    # the final write. For `apply`, the complete pending anchor must also remain
-    # byte-identical, so advancing only the metadata line cannot bless unrelated
-    # config/env drift between gateway health and commit.
+    # The transition argument remains accepted for old callers, but all values
+    # now mean the same source-owned operation. The complete config bytes still
+    # participate in the integrity hash; there is no separate MCP digest.
     state_path = hash_file if mode in ("strict", "both") else compat_hash
-    # Runtime refresh is allowed to advance an existing trust anchor, never to
-    # create one from the mutable config it is supposed to authenticate. Image
-    # construction emits the initial intended/applied marker; missing or
-    # malformed metadata must therefore fail closed.
-    source_hash_text = _read_hash_file(state_path)
-    _config_digest, _env_digest, state = _parse_config_hash(
-        source_hash_text, config_path, env_path
+    raw_source_hash_text = _read_hash_file(state_path)
+    source_hash_text = _canonical_config_hash_text(
+        raw_source_hash_text, config_path, env_path
     )
-    current_mcp, _ = _current_mcp_servers_digest(config_path)
-    if mcp_transition == "preserve":
-        if not secrets.compare_digest(current_mcp, state.intended):
-            raise UnsafePathError(
-                "Hermes MCP config differs from persisted intended state"
+    if mode == "both":
+        try:
+            compatibility_hash_text = _canonical_config_hash_text(
+                _read_hash_file(compat_hash), config_path, env_path
             )
-    elif mcp_transition == "intend":
-        if state.intended != state.applied and not secrets.compare_digest(
-            current_mcp, state.intended
+        except FileNotFoundError:
+            compatibility_hash_text = None
+        if (
+            mcp_transition == "apply"
+            and compatibility_hash_text is not None
+            and not secrets.compare_digest(compatibility_hash_text, source_hash_text)
         ):
             raise UnsafePathError(
-                "Hermes MCP configuration has an incomplete prior transaction"
+                "Hermes strict and compatibility config hashes differ before refresh"
             )
-        state = McpHashState(current_mcp, state.applied)
-    elif mcp_transition == "rollback":
-        # A failed desired-config reload leaves the runtime identity uncertain.
-        # Re-anchor the restored config as intended, but retain the failed
-        # candidate digest as the conservative applied value until a healthy
-        # old-config replacement is observed.  This keeps startup/recovery
-        # fail-closed if the rollback reload also fails.
-        if secrets.compare_digest(state.intended, state.applied):
-            raise UnsafePathError(
-                "Hermes MCP rollback requires a pending desired configuration"
-            )
-        if not secrets.compare_digest(current_mcp, state.applied):
-            raise UnsafePathError(
-                "Hermes MCP rollback config does not match the previously applied state"
-            )
-        state = McpHashState(current_mcp, state.intended)
-    hash_text, config_snapshot, env_snapshot = _hash_text_for_refresh(
-        config_path,
-        env_path,
-        compat_hash,
-        source_hash_text,
-        current_mcp,
-        state,
-        mode,
-        mcp_transition,
-    )
+    hash_text, config_snapshot, env_snapshot = _hash_text(config_path, env_path)
 
     def assert_inputs_stable() -> None:
         config = _open_regular(config_path)
@@ -1517,20 +1346,26 @@ def refresh_hashes(
             config.close()
             env.close()
 
+    if (
+        mcp_transition == "adopt"
+        and secrets.compare_digest(hash_text, source_hash_text)
+        and secrets.compare_digest(raw_source_hash_text, source_hash_text)
+    ):
+        integrity = inspect_mcp_integrity_snapshot(
+            hermes_dir,
+            state_path,
+            compat_hash if mode == "both" else None,
+        )
+        assert_mcp_integrity_snapshot_current(integrity)
+        return
+
     # `both` is the transaction contract: both trust anchors must advance or
     # the caller rolls the config write back. `compat` remains best-effort for
-    # legacy startup paths where an old locked image can expose a read-only
-    # in-tree anchor.
-    # Hash refresh is an atomic rename, so directory write authority is what
-    # matters; a correctly shields-locked compatibility file is itself 0444.
+    # legacy startup paths where an old image can expose a read-only in-tree
+    # anchor. Hash refresh is an atomic rename, so directory write authority
+    # is what matters.
     compat_writable = os.access(hermes_dir, os.W_OK)
-    # Applying a healthy gateway's intent must use the real atomic write as
-    # the authority check. `os.access` is only a best-effort legacy probe and
-    # can disagree with the effective credentials used by the write itself.
-    compat_commit_required = mcp_transition == "apply" and mode == "compat"
-    if mode == "both" or (
-        mode == "compat" and (compat_writable or compat_commit_required)
-    ):
+    if mode == "both" or (mode == "compat" and compat_writable):
         assert_inputs_stable()
         _write_hash(compat_hash, hash_text)
 
@@ -1560,12 +1395,18 @@ def inspect_mcp_integrity_snapshot(
         compatibility_text, compatibility_snapshot = _read_text(
             compatibility_hash_file, MAX_HASH_BYTES
         )
-        if not secrets.compare_digest(compatibility_text, text):
+        if not secrets.compare_digest(
+            _canonical_config_hash_text(
+                compatibility_text, config_path, env_path
+            ),
+            _canonical_config_hash_text(text, config_path, env_path),
+        ):
             raise UnsafePathError(
                 "Hermes strict and compatibility MCP integrity anchors differ"
             )
         hash_snapshots.append((compatibility_hash_file, compatibility_snapshot))
     _config_digest, _env_digest, state = _parse_config_hash(text, config_path, env_path)
+    canonical_text = _canonical_config_hash_text(text, config_path, env_path)
     (
         actual,
         config_snapshot,
@@ -1573,7 +1414,7 @@ def inspect_mcp_integrity_snapshot(
         current_mcp,
         config_text,
     ) = _hash_text_and_mcp_digest(config_path, env_path, state)
-    if not secrets.compare_digest(actual, text):
+    if not secrets.compare_digest(actual, canonical_text):
         raise UnsafePathError("Hermes config hash does not match persisted inputs")
     if not secrets.compare_digest(current_mcp, state.intended):
         raise UnsafePathError("Hermes MCP config differs from persisted intended state")
@@ -1686,14 +1527,28 @@ def _verify_strict_hash(hermes_dir: str, hash_file: str) -> None:
         strict, config_path, env_path
     )
     actual, _config_snapshot, _env_snapshot = _hash_text(config_path, env_path, state)
-    if actual != strict:
+    if actual != _canonical_config_hash_text(strict, config_path, env_path):
         raise StrictHashMismatchError(
             "strict hash verification failed for Hermes restart seal"
         )
 
 
 def _verify_compat_hash(hash_file: str, compat_hash_file: str) -> None:
-    if _read_hash_file(compat_hash_file) != _read_hash_file(hash_file):
+    hermes_dir = os.path.dirname(compat_hash_file)
+    config_path = os.path.join(hermes_dir, "config.yaml")
+    env_path = os.path.join(hermes_dir, ".env")
+    try:
+        compatibility = _canonical_config_hash_text(
+            _read_hash_file(compat_hash_file), config_path, env_path
+        )
+        strict = _canonical_config_hash_text(
+            _read_hash_file(hash_file), config_path, env_path
+        )
+    except UnsafePathError as exc:
+        raise UnsafePathError(
+            "compat hash verification failed for Hermes restart seal"
+        ) from exc
+    if compatibility != strict:
         raise UnsafePathError("compat hash verification failed for Hermes restart seal")
 
 
@@ -1701,7 +1556,7 @@ def _parse_config_hash(
     text: str, config_path: str, env_path: str
 ) -> tuple[str, str, McpHashState]:
     parts = text.split("\n")
-    if len(parts) != 4 or parts[-1] != "":
+    if len(parts) not in {3, 4} or parts[-1] != "":
         raise UnsafePathError("refusing malformed Hermes config hash")
     lines = parts[:2]
     expected_paths = (config_path, env_path)
@@ -1713,14 +1568,20 @@ def _parse_config_hash(
         if match is None or match.group(2) != expected_path:
             raise UnsafePathError("refusing malformed Hermes config hash")
         digests.append(match.group(1))
-    state_match = MCP_HASH_STATE_RE.fullmatch(parts[2])
-    if state_match is None:
-        raise UnsafePathError("refusing malformed Hermes MCP hash state")
+    if len(parts) == 4 and MCP_HASH_STATE_RE.fullmatch(parts[2]) is None:
+        raise UnsafePathError("refusing malformed legacy Hermes MCP hash state")
+    current_mcp, _snapshot = _current_mcp_servers_digest(config_path)
     return (
         digests[0],
         digests[1],
-        McpHashState(state_match.group(1), state_match.group(2)),
+        McpHashState(current_mcp, current_mcp),
     )
+
+
+def _canonical_config_hash_text(text: str, config_path: str, env_path: str) -> str:
+    """Validate a current or legacy anchor and drop retired MCP metadata."""
+    _parse_config_hash(text, config_path, env_path)
+    return "".join(text.splitlines(keepends=True)[:2])
 
 
 def _without_single_generated_api_server_key(text: str) -> str:
@@ -1766,11 +1627,8 @@ def _mutable_nonroot_reconciliation_posture_is_allowed(
         return False
 
     # OpenShell can present the live non-root home as private 0700 after the
-    # managed supervisor/dashboard has started. Shields-down transitions use
-    # the canonical set-id 03770 form. Both are sandbox-owned mutable roots;
-    # a shields-up posture must never be reconciled here. The locked root also
-    # carries 03770 since #7865, so the sandbox-owner check below — not the
-    # mode — is what keeps the two apart.
+    # managed supervisor/dashboard has started. The canonical root uses 03770.
+    # Both are sandbox-owned mutable roots.
     if (
         hermes_meta.get("uid") != sandbox_uid
         or hermes_meta.get("gid") != sandbox_gid
@@ -1797,13 +1655,14 @@ def _reconcile_nonroot_startup_api_key_hash(
     hermes_meta: dict[str, int],
     file_states: dict[str, dict[str, object]],
 ) -> None:
-    """Advance strict trust across the one non-root startup mutation we permit.
+    """Advance strict trust across authenticated non-root startup mutations.
 
     OpenShell starts the Hermes entrypoint as ``sandbox``. That process must
     mint a per-sandbox API bearer token, but it cannot update the root-owned
-    strict hash. A later root config write may reconcile that exact append only
-    after the namespace has been frozen. Every other config or env difference
-    remains a hard refusal.
+    strict hash. Native local startup also refreshes three managed credential
+    slots. Messaging startup refreshes scoped provider references in .env.
+    Each untrusted preimage must match its strict digest and replay exactly
+    to the frozen current bytes. All other drift remains a refusal.
     """
 
     if not _managed_nonroot_reconciliation_is_allowed():
@@ -1831,27 +1690,57 @@ def _reconcile_nonroot_startup_api_key_hash(
         actual_text, config_path, env_path
     )
 
-    if not secrets.compare_digest(_read_hash_file(compat_hash_path), actual_text):
+    if not secrets.compare_digest(
+        _canonical_config_hash_text(
+            _read_hash_file(compat_hash_path), config_path, env_path
+        ),
+        actual_text,
+    ):
         raise UnsafePathError(
             "compat hash does not match frozen Hermes inputs during non-root reconciliation"
         )
     if not secrets.compare_digest(actual_config_sha256, expected_config_sha256):
         raise UnsafePathError("Hermes config changed after the host read it; retry the command")
+    witnesses: list[tuple[str, FileSnapshot]] = []
     if not secrets.compare_digest(actual_config_sha256, strict_config_sha256):
-        raise UnsafePathError(
-            "refusing config drift during non-root strict hash reconciliation"
+        config_text, read_snapshot = _read_text(config_path, MAX_CONFIG_INPUT_BYTES)
+        if read_snapshot != config_snapshot:
+            raise UnsafePathError("refusing raced Hermes config during strict reconciliation")
+        witness_path = os.path.join(hermes_dir, NATIVE_LOCAL_STARTUP_CONFIG)
+        _preimage, witness_snapshot = _prove_native_local_startup_config(
+            witness_path, config_text, strict_config_sha256, config_snapshot
         )
+        witnesses.append((witness_path, witness_snapshot))
 
     env_text, env_read_snapshot = _read_text(env_path, MAX_ENV_BYTES)
     if env_read_snapshot != env_snapshot:
         raise UnsafePathError("refusing raced Hermes env during strict hash reconciliation")
-    prior_env_text = _without_single_generated_api_server_key(env_text)
     if not secrets.compare_digest(
-        hashlib.sha256(prior_env_text.encode("utf-8")).hexdigest(), strict_env_sha256
+        hashlib.sha256(env_text.encode("utf-8")).hexdigest(), strict_env_sha256
     ):
-        raise UnsafePathError(
-            "refusing non-API-key env drift during non-root strict hash reconciliation"
-        )
+        api_key_error = None
+        try:
+            prior_env_text = _without_single_generated_api_server_key(env_text)
+        except UnsafePathError as exc:
+            api_key_error = exc
+            prior_env_text = env_text
+        if not secrets.compare_digest(
+            hashlib.sha256(prior_env_text.encode("utf-8")).hexdigest(), strict_env_sha256
+        ):
+            witness_path = os.path.join(hermes_dir, PROVIDER_STARTUP_ENV)
+            try:
+                preimage, witness_snapshot = _read_provider_startup_env(witness_path, env_snapshot)
+            except FileNotFoundError as exc:
+                if api_key_error is not None:
+                    raise api_key_error
+                raise UnsafePathError(
+                    "refusing non-API-key env drift during non-root strict hash reconciliation"
+                ) from exc
+            if not _provider_startup_env_matches(preimage, env_text, strict_env_sha256):
+                raise UnsafePathError(
+                    "refusing non-API-key env drift during non-root strict hash reconciliation"
+                )
+            witnesses.append((witness_path, witness_snapshot))
 
     # Recheck both path snapshots immediately before the root-owned commit.
     # A writable descriptor retained before the namespace freeze must not race
@@ -1859,7 +1748,7 @@ def _reconcile_nonroot_startup_api_key_hash(
     for path, expected_snapshot in (
         (config_path, config_snapshot),
         (env_path, env_snapshot),
-    ):
+    ) + tuple(witnesses):
         opened = _open_regular(path)
         try:
             if opened.snapshot != expected_snapshot:
@@ -1873,6 +1762,21 @@ def _reconcile_nonroot_startup_api_key_hash(
     # Advance the root-owned strict anchor last, then let the ordinary seal
     # verification and inode replacement path re-prove both anchors.
     _write_hash(hash_file, actual_text)
+    for witness in witnesses:
+        # Strict trust is already committed. A crash or failed unlink leaves
+        # an untrusted stale witness, never a reason to pretend rollback.
+        directory_fd = None
+        try:
+            directory_fd, basename = _open_parent_dir(witness[0])
+            _assert_current_snapshot(directory_fd, basename, witness[0], witness[1])
+            os.unlink(basename, dir_fd=directory_fd)
+            _fsync_directory_after_replace(directory_fd)
+        except (OSError, UnsafePathError):
+            label = "native local" if os.path.basename(witness[0]) == NATIVE_LOCAL_STARTUP_CONFIG else "provider env"
+            print(f"[config] Retained stale {label} startup witness after strict commit", file=sys.stderr)
+        finally:
+            if directory_fd is not None:
+                os.close(directory_fd)
 
 
 def _state_file_parent_is_safe(path: str) -> None:
@@ -2167,84 +2071,6 @@ def _release_mutation_lock(lock_path: str, token: str) -> None:
         os.close(parent_fd)
 
 
-def _claim_transition_worker(
-    state_file: str, lock_token: str, purpose: str
-) -> dict[str, object]:
-    if not re.fullmatch(r"[0-9a-f]{64}", lock_token):
-        raise UnsafePathError("refusing invalid Hermes transition worker token")
-    state_data = _load_restart_state(state_file)
-    recorded = state_data.get("mutation_lock_token")
-    lock_path = state_data.get("mutation_lock_path")
-    if (
-        not isinstance(recorded, str)
-        or not isinstance(lock_path, str)
-        or not secrets.compare_digest(recorded, lock_token)
-    ):
-        raise UnsafePathError(
-            "refusing Hermes transition worker lock token mismatch"
-        )
-
-    # Read the owner and capture the exact inode snapshot through one
-    # descriptor. The compare-before-replace below then prevents two host
-    # workers from both observing the dead begin owner and stealing the lease
-    # from each other between separate read/open operations.
-    opened = _open_regular(lock_path)
-    try:
-        snapshot = opened.snapshot
-        if (
-            snapshot.uid != os.geteuid()
-            or snapshot.gid != os.getegid()
-            or snapshot.mode != 0o600
-            or snapshot.nlink != 1
-        ):
-            raise UnsafePathError("refusing unsafe Hermes config mutation lock")
-        raw_owner = opened.read_bytes(MAX_MUTATION_LOCK_BYTES)
-    finally:
-        opened.close()
-    try:
-        owner = json.loads(raw_owner.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise UnsafePathError("refusing corrupt Hermes config mutation lock") from exc
-    if not isinstance(owner, dict):
-        raise UnsafePathError("refusing corrupt Hermes config mutation lock")
-    owner_token = owner.get("token")
-    if not isinstance(owner_token, str) or not secrets.compare_digest(
-        owner_token, lock_token
-    ):
-        raise UnsafePathError("refusing mismatched Hermes mutation lock owner")
-    if _mutation_lock_owner_is_live(owner) and owner.get("pid") != os.getpid():
-        raise UnsafePathError("Hermes transition worker is still active")
-
-    payload = (
-        json.dumps(
-            {
-                "version": 1,
-                "token": lock_token,
-                "purpose": purpose,
-                "pid": os.getpid(),
-                "pid_start_time": _process_start_time(os.getpid()),
-            },
-            sort_keys=True,
-        )
-        + "\n"
-    ).encode("utf-8")
-    _atomic_replace(
-        lock_path,
-        payload,
-        expected=snapshot,
-        mode=0o600,
-        uid=os.geteuid(),
-        gid=os.getegid(),
-    )
-    transition = state_data.get("shields_transition")
-    if isinstance(transition, dict):
-        transition["lease_expires_ns"] = (
-            time.time_ns() + STATE_WORKER_LEASE_SECONDS * 1_000_000_000
-        )
-        state_data["shields_transition"] = transition
-        _write_restart_state(state_file, state_data, create=False)
-    return state_data
-
 
 def recover_dead_prestate_mutation_lock(state_file: str) -> bool:
     """Remove only a dead, fully published lock that has no recovery state."""
@@ -2365,14 +2191,6 @@ def _mutation_lock_owner_is_live(owner: dict[str, object]) -> bool:
         b"/usr/local/lib/nemoclaw/hermes-runtime-config-guard.py",
         os.path.realpath(__file__).encode("utf-8"),
     }
-    state_guard_names = {
-        b"/usr/local/lib/nemoclaw/state-dir-guard.py",
-        os.path.realpath(
-            os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "state-dir-guard.py")
-        ).encode("utf-8"),
-    }
-    if purpose.startswith("state-dir-"):
-        return any(argument in guard_names | state_guard_names for argument in cmdline)
     if not any(argument in guard_names for argument in cmdline):
         return False
     return any(
@@ -2380,12 +2198,6 @@ def _mutation_lock_owner_is_live(owner: dict[str, object]) -> bool:
         for action in (
             b"seal-restart",
             b"write-config",
-            b"transition-shields",
-            b"begin-shields-transition",
-            b"apply-shields-transition",
-            b"finish-shields-transition",
-            b"prepare-shields-abort",
-            b"abort-shields-transition",
         )
     )
 
@@ -2418,35 +2230,10 @@ def inspect_mutation_owner(state_file: str, expected_token: str = "") -> str:
         and state_token
         and secrets.compare_digest(expected_token, state_token)
     )
-    original_locked = False
-    if state_data is not None and "files" in state_data:
-        original_locked = _restart_state_was_locked(state_data)
     active = owner is not None and _mutation_lock_owner_is_live(owner)
-    if state_data is not None and str(state_data.get("phase", "")).startswith(
-        "shields-transition-"
-    ):
-        transition = state_data.get("shields_transition")
-        lease_expires_ns = (
-            transition.get("lease_expires_ns") if isinstance(transition, dict) else None
-        )
-        if isinstance(lease_expires_ns, int) and time.time_ns() < lease_expires_ns:
-            active = True
-    recovery_safe = not (
-        state_data is not None
-        and str(state_data.get("phase", "")).startswith("shields-transition-")
-    )
-    resumable_lock = bool(
-        state_data is not None
-        and state_data.get("phase")
-        in ("shields-transition-pending", "shields-transition-applied")
-        and isinstance(state_data.get("shields_transition"), dict)
-        and state_data["shields_transition"].get("mode") == "locked"
-    )
     return (
         f"state={int(state_exists)} lock={int(lock_exists)} "
-        f"owner_active={int(active)} token_match={int(token_match)} "
-        f"original_locked={int(original_locked)} recovery_safe={int(recovery_safe)} "
-        f"resumable_lock={int(resumable_lock)}"
+        f"owner_active={int(active)} token_match={int(token_match)}"
     )
 
 
@@ -2546,6 +2333,10 @@ def _restore_restart_seal(
     if not os.path.exists(state_file):
         return False
     state_data = _load_restart_state(state_file)
+    if state_data.get("purpose") not in {"restart-seal", "config-write"}:
+        raise UnsafePathError(
+            "retired Hermes config state cannot be recovered in place; rebuild or recreate the sandbox"
+        )
     lock_token = state_data.get("mutation_lock_token")
     lock_path = state_data.get("mutation_lock_path")
     if not isinstance(lock_token, str) or not isinstance(lock_path, str):
@@ -2650,17 +2441,19 @@ def _restore_restart_seal(
         for fd, file_state in file_fds:
             _set_inode_flags(fd, int(file_state.get("flags", 0)))
 
-        # Restore the directories while the persistent root-owned marker still
-        # identifies this transaction. Chown can clear setgid, so chmod follows
-        # chown. The marker is removed only after every mode/owner/flag is exact;
-        # losing rootfs-local /run state at any earlier point remains detectable.
+        # Retire the file marker while its directory is still owned by this
+        # process. Podman root lacks DAC_OVERRIDE, so unlinking after restoring
+        # sandbox ownership fails. The root-owned parent remains the durable
+        # orphan marker until every directory mode/owner/flag is restored.
+        if not retain_transaction:
+            _remove_restart_orphan_marker(hermes_fd)
+        # Chown can clear setgid, so chmod follows chown.
         os.fchown(hermes_fd, hermes_meta["uid"], hermes_meta["gid"])
         os.fchmod(hermes_fd, hermes_meta["mode"])
         _set_inode_flags(hermes_fd, int(state_data.get("hermes_flags", 0)))
         if not retain_transaction:
             os.fchmod(parent_fd, parent_meta["mode"])
             _set_inode_flags(parent_fd, int(state_data.get("parent_flags", 0)))
-            _remove_restart_orphan_marker(hermes_fd)
             # Seal rejects set-id parent modes, so this final ownership change
             # cannot silently clear a mode bit. Before it succeeds, root parent
             # ownership remains the durable orphan marker; afterward metadata
@@ -2686,8 +2479,10 @@ def seal_restart(
     purpose: str = "restart-seal",
     mutation_lock_token: str | None = None,
     expected_config_sha256: str | None = None,
-    managed_payload: dict | None = None,
+    restored_native_local_candidate: bytes | None = None,
 ) -> bool:
+    if purpose not in {"restart-seal", "config-write"}:
+        raise UnsafePathError("refusing unsupported Hermes config transaction purpose")
     if os.path.exists(state_file):
         raise UnsafePathError("Hermes restart seal is already active")
     mutation_lock_token = mutation_lock_token or secrets.token_hex(32)
@@ -2702,6 +2497,7 @@ def seal_restart(
         "mutation_lock_path": mutation_lock_path,
         "hermes_dir": hermes_dir,
         "hash_file": hash_file,
+        "purpose": purpose,
     }
     try:
         _write_restart_state(state_file, state_data, create=True)
@@ -2773,7 +2569,7 @@ def seal_restart(
         _write_restart_state(state_file, state_data, create=False)
 
         os.fchown(parent_fd, os.geteuid(), os.getegid())
-        os.fchmod(parent_fd, 0o700 if purpose == "shields-mutable" else 0o755)
+        os.fchmod(parent_fd, 0o755)
         current_hermes = os.stat(hermes_name, dir_fd=parent_fd, follow_symlinks=False)
         if not _same_inode(current_hermes, hermes_meta):
             raise UnsafePathError("refusing raced Hermes directory before restart seal")
@@ -2803,92 +2599,25 @@ def seal_restart(
         # Validate before creating replacement inodes. On mismatch the recovery
         # token restores both directory modes and leaves file paths untouched.
         compat_hash_path = os.path.join(hermes_dir, ".config-hash")
-        managed_hash_text = None
-        if managed_payload is not None:
-            if purpose != "managed-default" or expected_config_sha256 is None:
-                raise UnsafePathError("refusing invalid managed default seal")
-            if not _mutable_nonroot_reconciliation_posture_is_allowed(
-                hermes_meta, file_states
-            ):
-                raise UnsafePathError("managed default requires mutable Hermes posture")
-            config_text, config_snapshot = _read_text(
-                os.path.join(hermes_dir, "config.yaml"), MAX_CONFIG_INPUT_BYTES
+        if restored_native_local_candidate is not None:
+            _adopt_restored_native_local_source(
+                hermes_dir, hash_file, state_file, expected_config_sha256,
+                restored_native_local_candidate, hermes_meta, file_states,
             )
-            env_text, env_snapshot = _read_text(
-                os.path.join(hermes_dir, ".env"), MAX_ENV_BYTES
-            )
-            if (
-                hashlib.sha256(config_text.encode()).hexdigest()
-                != expected_config_sha256
-            ):
-                raise UnsafePathError(
-                    "Hermes config changed after the host read it; retry the command"
-                )
-            opened_anchor = _open_regular(hash_file)
-            try:
-                if (
-                    opened_anchor.snapshot.uid != os.geteuid()
-                    or opened_anchor.snapshot.mode & 0o022
-                ):
-                    raise UnsafePathError(
-                        "managed default strict anchor must be root-owned and protected"
-                    )
-            finally:
-                opened_anchor.close()
-            strict_text = _read_hash_file(hash_file)
-            _validate_managed_default_replacement(config_text.encode(), config_text.encode())
-            try:
-                _verify_strict_hash(hermes_dir, hash_file)
-            except StrictHashMismatchError:
-                _prove_fresh_managed_uploader(
-                    hermes_dir,
-                    strict_text,
-                    config_text.encode(),
-                    env_text.encode(),
-                    managed_payload,
-                )
-            else:
-                _verify_compat_hash(hash_file, compat_hash_path)
-            _validate_managed_default_replacement(
-                config_text.encode(), managed_payload["replacement"]
-            )
-            old_state = _hash_state_from_file(
+        try:
+            _verify_strict_hash(hermes_dir, hash_file)
+        except StrictHashMismatchError:
+            if purpose != "config-write" or expected_config_sha256 is None:
+                raise
+            _reconcile_nonroot_startup_api_key_hash(
+                hermes_dir,
                 hash_file,
-                os.path.join(hermes_dir, "config.yaml"),
-                os.path.join(hermes_dir, ".env"),
+                expected_config_sha256,
+                hermes_meta,
+                file_states,
             )
-            managed_hash_text, cs, es = _hash_text(
-                os.path.join(hermes_dir, "config.yaml"),
-                os.path.join(hermes_dir, ".env"),
-                McpHashState(
-                    _canonical_mcp_servers_digest(config_text), old_state.applied
-                ),
-            )
-            if cs != config_snapshot or es != env_snapshot:
-                raise UnsafePathError("refusing raced managed default proof")
-            state_data["managed_default"] = {
-                "original_strict": strict_text,
-                "original_compat": _read_hash_file(compat_hash_path),
-            }
-            _write_restart_state(state_file, state_data, create=False)
-        else:
-            try:
-                _verify_strict_hash(hermes_dir, hash_file)
-            except StrictHashMismatchError:
-                if (
-                    purpose not in ("config-write", "shields-mutable")
-                    or expected_config_sha256 is None
-                ):
-                    raise
-                _reconcile_nonroot_startup_api_key_hash(
-                    hermes_dir,
-                    hash_file,
-                    expected_config_sha256,
-                    hermes_meta,
-                    file_states,
-                )
-                _verify_strict_hash(hermes_dir, hash_file)
-            _verify_compat_hash(hash_file, compat_hash_path)
+            _verify_strict_hash(hermes_dir, hash_file)
+        _verify_compat_hash(hash_file, compat_hash_path)
 
         for name in SEALED_FILE_NAMES:
             path = os.path.join(hermes_dir, name)
@@ -2900,14 +2629,23 @@ def seal_restart(
                 opened.close()
             text, snapshot = _read_text(path, _sealed_file_limit(name))
             if name == ".config-hash":
-                strict_hash_text = managed_hash_text or _read_hash_file(hash_file)
-                if managed_hash_text is None and text != strict_hash_text:
+                strict_hash_text = _read_hash_file(hash_file)
+                canonical_strict_hash_text = _canonical_config_hash_text(
+                    strict_hash_text,
+                    os.path.join(hermes_dir, "config.yaml"),
+                    os.path.join(hermes_dir, ".env"),
+                )
+                if _canonical_config_hash_text(
+                    text,
+                    os.path.join(hermes_dir, "config.yaml"),
+                    os.path.join(hermes_dir, ".env"),
+                ) != canonical_strict_hash_text:
                     raise UnsafePathError(
                         "compat hash changed during Hermes restart seal"
                     )
                 # Publish trusted anchor bytes, not bytes copied from a path for
                 # which a sandbox process may retain a pre-seal descriptor.
-                text = strict_hash_text
+                text = canonical_strict_hash_text
             file_states[name]["trusted_base64"] = base64.b64encode(
                 text.encode("utf-8")
             ).decode("ascii")
@@ -2924,33 +2662,22 @@ def seal_restart(
                 raise UnsafePathError(f"refusing unsafe sealed Hermes path: {name}")
             file_states[name]["sealed"] = _inode_metadata(sealed_st)
 
-        if managed_hash_text is not None:
-            _write_hash(hash_file, managed_hash_text)
         _verify_strict_hash(hermes_dir, hash_file)
         _verify_compat_hash(hash_file, compat_hash_path)
         state_data["phase"] = "sealed"
         state_data["files"] = file_states
         _write_restart_state(state_file, state_data, create=False)
 
-        # Mutable Hermes normally needs to create top-level runtime state while
-        # a short restart seal is active. A shields transition is different:
-        # the host is about to mutate a recursive state tree, so never reopen a
-        # writable root between seal_restart() returning and begin publishing
-        # its pending phase.
-        if purpose == "shields-mutable":
-            os.fchown(hermes_fd, os.geteuid(), os.getegid())
-            os.fchmod(hermes_fd, 0o700)
-        elif purpose == "shields-locked":
-            os.fchown(hermes_fd, os.geteuid(), os.getegid())
-            os.fchmod(hermes_fd, 0o755)
-        elif hermes_meta["uid"] != os.geteuid() or hermes_meta["mode"] & 0o022:
+        # Keep top-level runtime state writable while the short restart seal is
+        # active.
+        if hermes_meta["uid"] != os.geteuid() or hermes_meta["mode"] & 0o022:
             os.fchown(hermes_fd, os.geteuid(), hermes_meta["gid"])
             os.fchmod(hermes_fd, 0o3770)
     except Exception:
         if state_created:
             try:
-                if managed_payload is not None and "managed_default" in state_data:
-                    _rollback_managed_default_anchors(hermes_dir, hash_file, state_file, state_data)
+                if _load_restart_state(state_file).get("phase") == "restored-native-local-adopting":
+                    raise UnsafePathError("restored Hermes source adoption requires recovery")
                 _restore_restart_seal(state_file, verify_hash=False)
             except Exception:
                 # Preserve the frozen root-owned state for explicit recovery
@@ -2962,7 +2689,7 @@ def seal_restart(
             os.close(hermes_fd)
         if parent_fd is not None:
             os.close(parent_fd)
-    return _restart_state_was_locked(state_data)
+    return False
 
 
 def unseal_restart(hermes_dir: str, state_file: str) -> None:
@@ -2975,8 +2702,8 @@ def unseal_restart(hermes_dir: str, state_file: str) -> None:
         raise UnsafePathError(
             "refusing restart unseal for a different Hermes directory"
         )
-    if "managed_default" in state_data:
-        raise UnsafePathError("managed default transaction requires verified lifecycle completion")
+    if state_data.get("phase") == "restored-native-local-adopting":
+        _recover_restored_native_local_source(state_file)
     if str(state_data.get("phase", "")).startswith("config-write"):
         _recover_config_write_transaction(hermes_dir, state_file)
     _restore_restart_seal(state_file, verify_hash=True)
@@ -3009,769 +2736,6 @@ def _record_current_sealed_inodes(
     _write_restart_state(state_file, state_data, create=False)
 
 
-def _is_locked_hermes_root(uid: object, gid: object, mode: object) -> bool:
-    """Report whether a recorded `.hermes` root is in the shields-locked posture.
-
-    The current locked root is root-owned in the sandbox group and keeps the
-    set-id/sticky shape so Hermes can still write its top-level runtime state
-    (#7865). Sandboxes locked before that change recorded a root:root 0755
-    root, so keep accepting it here: rollback and re-lock must classify an
-    already-locked sandbox correctly, and the host verifier reports the legacy
-    shape as drift so `shields up` repairs it.
-    """
-    if uid != os.geteuid():
-        return False
-    if gid == os.getegid() and mode == 0o755:
-        return True
-    try:
-        _, sandbox_gid = _sandbox_identity()
-    except UnsafePathError:
-        return False
-    return gid == sandbox_gid and mode == 0o3770
-
-
-def _restart_state_was_locked(state_data: dict[str, object]) -> bool:
-    recorded = state_data.get("original_locked")
-    if isinstance(recorded, bool):
-        return recorded
-    hermes_meta = state_data.get("hermes")
-    files = state_data.get("files")
-    if not isinstance(hermes_meta, dict) or not isinstance(files, dict):
-        raise UnsafePathError("refusing malformed Hermes restart seal metadata")
-    if not _is_locked_hermes_root(
-        hermes_meta.get("uid"), hermes_meta.get("gid"), hermes_meta.get("mode")
-    ):
-        return False
-    for name in ("config.yaml", ".env"):
-        file_state = files.get(name)
-        original = file_state.get("original") if isinstance(file_state, dict) else None
-        if not isinstance(original, dict):
-            raise UnsafePathError(
-                f"refusing missing Hermes restart metadata for {name}"
-            )
-        if original.get("uid") != os.geteuid() or original.get("mode") != 0o444:
-            return False
-    return True
-
-
-def _make_private_quarantine(parent_fd: int) -> tuple[int, str]:
-    name = f".nemoclaw-hermes-quarantine.{os.getpid()}.{secrets.token_hex(8)}"
-    os.mkdir(name, 0o700, dir_fd=parent_fd)
-    fd = _open_child_directory(parent_fd, name, name)
-    try:
-        os.fchown(fd, os.geteuid(), os.getegid())
-        os.fchmod(fd, 0o700)
-    except Exception:
-        os.close(fd)
-        raise
-    return fd, name
-
-
-def _quarantine_entry(parent_fd: int, name: str) -> None:
-    quarantine_fd, _quarantine_name = _make_private_quarantine(parent_fd)
-    try:
-        os.rename(
-            name,
-            f"entry.{secrets.token_hex(8)}",
-            src_dir_fd=parent_fd,
-            dst_dir_fd=quarantine_fd,
-        )
-        os.fsync(quarantine_fd)
-        os.fsync(parent_fd)
-    finally:
-        os.close(quarantine_fd)
-
-
-def _clear_entry_mutation_flags(parent_fd: int, name: str) -> None:
-    try:
-        fd = os.open(
-            name,
-            os.O_RDONLY
-            | os.O_NONBLOCK
-            | _no_follow_flag()
-            | _cloexec_flag(),
-            dir_fd=parent_fd,
-        )
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOENT, errno.ENXIO):
-            return
-        raise
-    try:
-        flags = _get_inode_flags(fd)
-        _set_inode_flags(fd, flags & ~(FS_IMMUTABLE_FL | FS_APPEND_FL))
-    finally:
-        os.close(fd)
-
-
-def _fresh_replace_at(
-    parent_fd: int,
-    name: str,
-    data: bytes,
-    *,
-    mode: int,
-) -> os.stat_result:
-    temp_name = f".{name}.nemoclaw.{os.getpid()}.{secrets.token_hex(8)}"
-    temp_fd = os.open(
-        temp_name,
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | _no_follow_flag()
-        | _cloexec_flag(),
-        0o600,
-        dir_fd=parent_fd,
-    )
-    published = False
-    try:
-        os.fchown(temp_fd, os.geteuid(), os.getegid())
-        os.fchmod(temp_fd, mode)
-        view = memoryview(data)
-        while view:
-            written = os.write(temp_fd, view)
-            if written <= 0:
-                raise OSError(errno.EIO, f"short write while sealing {name}")
-            view = view[written:]
-        os.fsync(temp_fd)
-        os.close(temp_fd)
-        temp_fd = -1
-
-        try:
-            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            current = None
-        if current is not None:
-            if stat.S_ISDIR(current.st_mode):
-                _clear_entry_mutation_flags(parent_fd, name)
-                _quarantine_entry(parent_fd, name)
-            else:
-                _clear_entry_mutation_flags(parent_fd, name)
-        os.replace(temp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-        published = True
-        os.fsync(parent_fd)
-        replacement = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-        if (
-            not stat.S_ISREG(replacement.st_mode)
-            or replacement.st_nlink != 1
-            or replacement.st_uid != os.geteuid()
-            or replacement.st_gid != os.getegid()
-            or stat.S_IMODE(replacement.st_mode) != mode
-        ):
-            raise UnsafePathError(f"fresh Hermes seal verification failed for {name}")
-        return replacement
-    finally:
-        if temp_fd >= 0:
-            os.close(temp_fd)
-        if not published:
-            try:
-                os.unlink(temp_name, dir_fd=parent_fd)
-            except FileNotFoundError:
-                pass
-
-
-def _read_hardening_input(
-    hermes_fd: int, name: str, hermes_dev: int
-) -> tuple[bytes | None, os.stat_result | None, str | None]:
-    path = f"Hermes {name}"
-    try:
-        fd = os.open(
-            name,
-            os.O_RDONLY
-            | os.O_NONBLOCK
-            | _no_follow_flag()
-            | _cloexec_flag(),
-            dir_fd=hermes_fd,
-        )
-    except FileNotFoundError:
-        return None, None, f"{path} is missing"
-    except OSError as exc:
-        return None, None, f"{path} is unsafe: {exc}"
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None, st, f"{path} is not a regular file"
-        if st.st_dev != hermes_dev:
-            return None, st, f"{path} crosses a filesystem boundary"
-        snapshot = FileSnapshot.from_stat(st)
-        opened = OpenFile(path, fd, snapshot)
-        try:
-            data = opened.read_bytes(_sealed_file_limit(name))
-        except UnsafePathError as exc:
-            return None, st, str(exc)
-        return data, st, None
-    finally:
-        os.close(fd)
-
-
-def _seal_shields_locked(
-    hermes_dir: str,
-    hash_file: str,
-    state_file: str,
-    rollback_mode: str,
-) -> tuple[str, bool]:
-    """Monotonically contain a mutable Hermes namespace.
-
-    Unlike restart/config-write preflight, deadline hardening never grants a
-    mutable file, stale digest, or hostile entry veto power over containment.
-    It freezes the outer namespace first, then either publishes fresh bounded
-    inputs or leaves a root-only unavailable posture.
-    """
-
-    if os.path.exists(state_file):
-        raise UnsafePathError("Hermes restart seal is already active")
-    lock_token = secrets.token_hex(32)
-    lock_path = os.path.join(
-        os.path.dirname(state_file), "hermes-config-mutation.lock"
-    )
-    _acquire_mutation_lock(lock_path, lock_token, "shields-locked", state_file)
-    state_data: dict[str, object] = {
-        "version": 1,
-        "phase": "acquired",
-        "mutation_lock_token": lock_token,
-        "mutation_lock_path": lock_path,
-        "hermes_dir": hermes_dir,
-        "hash_file": hash_file,
-    }
-    try:
-        _write_restart_state(state_file, state_data, create=True)
-    except Exception:
-        _release_mutation_lock(lock_path, lock_token)
-        raise
-
-    parent_path, hermes_name = _split_path(hermes_dir)
-    parent_fd = _open_directory(parent_path)
-    hermes_fd: int | None = None
-    try:
-        parent_st = os.fstat(parent_fd)
-        parent_meta = _inode_metadata(parent_st)
-        parent_flags = _get_inode_flags(parent_fd)
-        state_data.update(
-            {
-                "phase": "shields-transition-hardening",
-                "parent": parent_meta,
-                "parent_flags": parent_flags,
-                "shields_transition": {
-                    "mode": "locked",
-                    "rollback_mode": rollback_mode,
-                    "lease_expires_ns": time.time_ns()
-                    + SHIELDS_TRANSITION_LEASE_SECONDS * 1_000_000_000,
-                },
-            }
-        )
-        _write_restart_state(state_file, state_data, create=False)
-
-        # This is the outer namespace containment boundary. No .hermes lookup
-        # occurs until pre-open directory descriptors lose sandbox write access.
-        _set_inode_flags(
-            parent_fd, parent_flags & ~(FS_IMMUTABLE_FL | FS_APPEND_FL)
-        )
-        os.fchown(parent_fd, os.geteuid(), os.getegid())
-        os.fchmod(parent_fd, 0o700)
-        os.fsync(parent_fd)
-
-        unavailable_reasons: list[str] = []
-        original_locked = False
-        try:
-            hermes_lstat = os.stat(
-                hermes_name, dir_fd=parent_fd, follow_symlinks=False
-            )
-        except FileNotFoundError:
-            hermes_lstat = None
-
-        if hermes_lstat is not None and stat.S_ISDIR(hermes_lstat.st_mode):
-            if hermes_lstat.st_dev != parent_st.st_dev:
-                state_data["phase"] = "shields-transition-cross-device"
-                _write_restart_state(state_file, state_data, create=False)
-                raise UnsafePathError(
-                    "refusing cross-device Hermes config root; /sandbox remains frozen"
-                )
-            hermes_fd = _open_child_directory(parent_fd, hermes_name, hermes_dir)
-        else:
-            if hermes_lstat is not None:
-                unavailable_reasons.append("Hermes config root was not a directory")
-                _clear_entry_mutation_flags(parent_fd, hermes_name)
-                _quarantine_entry(parent_fd, hermes_name)
-            else:
-                unavailable_reasons.append("Hermes config root was missing")
-            os.mkdir(hermes_name, 0o700, dir_fd=parent_fd)
-            hermes_fd = _open_child_directory(parent_fd, hermes_name, hermes_dir)
-            os.fchown(hermes_fd, os.geteuid(), os.getegid())
-            os.fchmod(hermes_fd, 0o700)
-
-        hermes_st = os.fstat(hermes_fd)
-        if hermes_st.st_dev != parent_st.st_dev:
-            state_data["phase"] = "shields-transition-cross-device"
-            _write_restart_state(state_file, state_data, create=False)
-            raise UnsafePathError(
-                "refusing cross-device Hermes config root; /sandbox remains frozen"
-            )
-        hermes_meta = _inode_metadata(hermes_st)
-        hermes_flags = _get_inode_flags(hermes_fd)
-        _set_inode_flags(
-            hermes_fd, hermes_flags & ~(FS_IMMUTABLE_FL | FS_APPEND_FL)
-        )
-        os.fchown(hermes_fd, os.geteuid(), os.getegid())
-        os.fchmod(hermes_fd, 0o700)
-
-        inputs: dict[str, bytes] = {}
-        initial_stats: dict[str, os.stat_result | None] = {}
-        for name in ("config.yaml", ".env"):
-            data, input_st, reason = _read_hardening_input(
-                hermes_fd, name, hermes_st.st_dev
-            )
-            initial_stats[name] = input_st
-            if reason is not None or data is None:
-                unavailable_reasons.append(reason or f"Hermes {name} is unavailable")
-                inputs[name] = b"NEMOCLAW_HERMES_CONFIG_UNAVAILABLE\n"
-            else:
-                inputs[name] = data
-
-        original_locked = (
-            not unavailable_reasons
-            and _is_locked_hermes_root(
-                hermes_meta["uid"], hermes_meta["gid"], hermes_meta["mode"]
-            )
-            and all(
-                initial_stats[name] is not None
-                and initial_stats[name].st_uid == os.geteuid()
-                and initial_stats[name].st_gid == os.getegid()
-                and stat.S_IMODE(initial_stats[name].st_mode) == 0o444
-                and initial_stats[name].st_nlink == 1
-                for name in ("config.yaml", ".env")
-            )
-        )
-        unavailable = bool(unavailable_reasons)
-        file_mode = 0o400 if unavailable else 0o444
-        try:
-            mcp_digest = _canonical_mcp_servers_digest(
-                inputs["config.yaml"].decode("utf-8")
-            )
-        except (UnicodeDecodeError, UnsafePathError):
-            # Containment cannot let a malformed mutable input veto shields-up.
-            # Semantic MCP inspection still rejects those frozen config bytes.
-            mcp_digest = hashlib.sha256(b"{}").hexdigest()
-        hash_text = (
-            f"{hashlib.sha256(inputs['config.yaml']).hexdigest()}  "
-            f"{os.path.join(hermes_dir, 'config.yaml')}\n"
-            f"{hashlib.sha256(inputs['.env']).hexdigest()}  "
-            f"{os.path.join(hermes_dir, '.env')}\n"
-            f"{MCP_HASH_STATE_PREFIX} intended={mcp_digest} applied={mcp_digest}\n"
-        )
-        if len(hash_text.encode("utf-8")) > MAX_HASH_BYTES:
-            raise UnsafePathError("refusing oversized synthesized Hermes hash")
-
-        file_states: dict[str, dict[str, object]] = {}
-        for name in ("config.yaml", ".env"):
-            replacement = _fresh_replace_at(
-                hermes_fd, name, inputs[name], mode=file_mode
-            )
-            file_states[name] = {
-                "original": _inode_metadata(replacement),
-                "sealed": _inode_metadata(replacement),
-                "flags": 0,
-            }
-
-        compat_bytes = hash_text.encode("utf-8")
-        compat_st = _fresh_replace_at(
-            hermes_fd, ".config-hash", compat_bytes, mode=file_mode
-        )
-        file_states[".config-hash"] = {
-            "original": _inode_metadata(compat_st),
-            "sealed": _inode_metadata(compat_st),
-            "flags": 0,
-        }
-        _write_hash(hash_file, hash_text)
-        _fresh_replace_at(
-            hermes_fd, RESTART_ORPHAN_MARKER_NAME, b"", mode=0o400
-        )
-
-        state_data.update(
-            {
-                "phase": "shields-transition-pending",
-                "parent": parent_meta,
-                "parent_flags": parent_flags,
-                "hermes": hermes_meta,
-                "hermes_flags": hermes_flags,
-                "files": file_states,
-                "original_locked": original_locked,
-            }
-        )
-        transition = state_data["shields_transition"]
-        if not isinstance(transition, dict):
-            raise UnsafePathError("refusing malformed Hermes hardening transition")
-        transition["original_locked"] = original_locked
-        transition["unavailable"] = unavailable
-        transition["unavailable_reasons"] = unavailable_reasons
-        state_data["shields_transition"] = transition
-        _write_restart_state(state_file, state_data, create=False)
-
-        # The recursive state guard recognizes this root-only 0500 clamp and
-        # may restore 0755 only after its independent verification pass.
-        os.fchmod(hermes_fd, 0o500)
-        os.fsync(hermes_fd)
-        return lock_token, original_locked
-    finally:
-        if hermes_fd is not None:
-            os.close(hermes_fd)
-        os.close(parent_fd)
-
-
-def _resume_shields_locked(
-    hermes_dir: str,
-    hash_file: str,
-    state_file: str,
-) -> tuple[str, bool] | None:
-    if not os.path.exists(state_file):
-        return None
-    state_data = _load_restart_state(state_file)
-    transition = state_data.get("shields_transition")
-    if (
-        state_data.get("phase")
-        not in ("shields-transition-pending", "shields-transition-applied")
-        or not isinstance(transition, dict)
-        or transition.get("mode") != "locked"
-    ):
-        raise UnsafePathError(
-            "Hermes config mutation is already sealed in a non-resumable phase"
-        )
-    if os.path.normpath(str(state_data.get("hermes_dir", ""))) != os.path.normpath(
-        hermes_dir
-    ) or os.path.normpath(str(state_data.get("hash_file", ""))) != os.path.normpath(
-        hash_file
-    ):
-        raise UnsafePathError("refusing to resume a different Hermes transition")
-    token = state_data.get("mutation_lock_token")
-    parent_meta = state_data.get("parent")
-    hermes_meta = state_data.get("hermes")
-    files = state_data.get("files")
-    if (
-        not isinstance(token, str)
-        or not re.fullmatch(r"[0-9a-f]{64}", token)
-        or not isinstance(parent_meta, dict)
-        or not isinstance(hermes_meta, dict)
-        or not isinstance(files, dict)
-    ):
-        raise UnsafePathError("refusing malformed resumable Hermes transition")
-
-    # A resumed begin must atomically replace the dead prior owner before it
-    # mutates the clamped namespace. Otherwise two recovery callers can both
-    # observe the same dead worker and race the recursive pass.
-    state_data = _claim_transition_worker(
-        state_file, token, "begin-shields-transition"
-    )
-    transition = state_data.get("shields_transition")
-    parent_meta = state_data.get("parent")
-    hermes_meta = state_data.get("hermes")
-    files = state_data.get("files")
-    if (
-        not isinstance(transition, dict)
-        or transition.get("mode") != "locked"
-        or not isinstance(parent_meta, dict)
-        or not isinstance(hermes_meta, dict)
-        or not isinstance(files, dict)
-    ):
-        raise UnsafePathError("refusing raced resumable Hermes transition")
-
-    parent_path, hermes_name = _split_path(hermes_dir)
-    parent_fd = _open_directory(parent_path)
-    hermes_fd: int | None = None
-    try:
-        if not _same_inode(os.fstat(parent_fd), parent_meta):
-            raise UnsafePathError("refusing resume because /sandbox changed")
-        _set_inode_flags(
-            parent_fd,
-            _get_inode_flags(parent_fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-        )
-        os.fchown(parent_fd, os.geteuid(), os.getegid())
-        os.fchmod(parent_fd, 0o700)
-        hermes_fd = _open_child_directory(parent_fd, hermes_name, hermes_dir)
-        if not _same_inode(os.fstat(hermes_fd), hermes_meta):
-            raise UnsafePathError("refusing resume because .hermes changed")
-        _set_inode_flags(
-            hermes_fd,
-            _get_inode_flags(hermes_fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-        )
-        os.fchown(hermes_fd, os.geteuid(), os.getegid())
-        os.fchmod(hermes_fd, 0o500)
-        _ensure_restart_orphan_marker(hermes_fd)
-        expected_mode = 0o400 if transition.get("unavailable") is True else 0o444
-        for name in SEALED_FILE_NAMES:
-            file_state = files.get(name)
-            sealed = file_state.get("sealed") if isinstance(file_state, dict) else None
-            if not isinstance(sealed, dict):
-                raise UnsafePathError(
-                    f"refusing resume without sealed metadata for {name}"
-                )
-            fd = os.open(
-                name,
-                os.O_RDONLY | _no_follow_flag() | _cloexec_flag(),
-                dir_fd=hermes_fd,
-            )
-            try:
-                current = os.fstat(fd)
-                if (
-                    not stat.S_ISREG(current.st_mode)
-                    or current.st_nlink != 1
-                    or not _same_inode(current, sealed)
-                    or current.st_uid != os.geteuid()
-                    or current.st_gid != os.getegid()
-                    or stat.S_IMODE(current.st_mode) != expected_mode
-                ):
-                    raise UnsafePathError(
-                        f"refusing resume because sealed {name} changed"
-                    )
-            finally:
-                os.close(fd)
-        if transition.get("unavailable") is not True:
-            _verify_strict_hash(hermes_dir, hash_file)
-            _verify_compat_hash(
-                hash_file, os.path.join(hermes_dir, ".config-hash")
-            )
-        transition["lease_expires_ns"] = (
-            time.time_ns() + SHIELDS_TRANSITION_LEASE_SECONDS * 1_000_000_000
-        )
-        state_data["shields_transition"] = transition
-        _write_restart_state(state_file, state_data, create=False)
-        os.fsync(hermes_fd)
-        os.fsync(parent_fd)
-    finally:
-        if hermes_fd is not None:
-            os.close(hermes_fd)
-        os.close(parent_fd)
-    return token, _restart_state_was_locked(state_data)
-
-
-def _takeover_expired_mutable_transition(
-    hermes_dir: str, hash_file: str, state_file: str
-) -> bool:
-    if not os.path.exists(state_file):
-        return False
-    state_data = _load_restart_state(state_file)
-    transition = state_data.get("shields_transition")
-    if not isinstance(transition, dict) or transition.get("mode") != "mutable":
-        return False
-    if state_data.get("phase") not in (
-        "shields-transition-pending",
-        "shields-transition-applied",
-    ):
-        raise UnsafePathError(
-            "mutable Hermes transition is sealed in a non-takeover phase"
-        )
-    if os.path.normpath(str(state_data.get("hermes_dir", ""))) != os.path.normpath(
-        hermes_dir
-    ) or os.path.normpath(str(state_data.get("hash_file", ""))) != os.path.normpath(
-        hash_file
-    ):
-        raise UnsafePathError("refusing takeover of a different Hermes transition")
-    token = state_data.get("mutation_lock_token")
-    lock_path = state_data.get("mutation_lock_path")
-    parent_meta = state_data.get("parent")
-    hermes_meta = state_data.get("hermes")
-    if (
-        not isinstance(token, str)
-        or not re.fullmatch(r"[0-9a-f]{64}", token)
-        or not isinstance(lock_path, str)
-        or not isinstance(parent_meta, dict)
-        or not isinstance(hermes_meta, dict)
-    ):
-        raise UnsafePathError("refusing malformed mutable transition takeover")
-    lock_parent_fd, owner = _read_mutation_lock(lock_path)
-    os.close(lock_parent_fd)
-    owner_token = owner.get("token")
-    if not isinstance(owner_token, str) or not secrets.compare_digest(
-        owner_token, token
-    ):
-        raise UnsafePathError("refusing mutable takeover with mismatched owner token")
-    if _mutation_lock_owner_is_live(owner):
-        raise UnsafePathError(
-            "Hermes mutable transition worker is still active; retry locked takeover"
-        )
-    lease_expires_ns = transition.get("lease_expires_ns")
-    if not isinstance(lease_expires_ns, int) or time.time_ns() < lease_expires_ns:
-        raise UnsafePathError(
-            "Hermes mutable transition lease has not expired; retry locked takeover"
-        )
-
-    # Take ownership with a compare-and-replace of the exact dead lock inode
-    # before freezing anything. A delayed state-dir worker using the old token
-    # must either win this claim first (and remain live) or lose without being
-    # able to race the fresh locked namespace.
-    state_data = _claim_transition_worker(
-        state_file, token, "begin-shields-transition"
-    )
-    transition = state_data.get("shields_transition")
-    parent_meta = state_data.get("parent")
-    hermes_meta = state_data.get("hermes")
-    if (
-        state_data.get("phase")
-        not in ("shields-transition-pending", "shields-transition-applied")
-        or not isinstance(transition, dict)
-        or transition.get("mode") != "mutable"
-        or not isinstance(parent_meta, dict)
-        or not isinstance(hermes_meta, dict)
-        or os.path.normpath(str(state_data.get("hermes_dir", "")))
-        != os.path.normpath(hermes_dir)
-        or os.path.normpath(str(state_data.get("hash_file", "")))
-        != os.path.normpath(hash_file)
-    ):
-        raise UnsafePathError("refusing raced mutable transition takeover")
-
-    parent_path, hermes_name = _split_path(hermes_dir)
-    parent_fd = _open_directory(parent_path)
-    hermes_fd: int | None = None
-    try:
-        parent_st = os.fstat(parent_fd)
-        if not _same_inode(parent_st, parent_meta):
-            raise UnsafePathError("refusing mutable takeover because /sandbox changed")
-        _set_inode_flags(
-            parent_fd,
-            _get_inode_flags(parent_fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-        )
-        os.fchown(parent_fd, os.geteuid(), os.getegid())
-        os.fchmod(parent_fd, 0o700)
-        hermes_fd = _open_child_directory(parent_fd, hermes_name, hermes_dir)
-        hermes_st = os.fstat(hermes_fd)
-        if not _same_inode(hermes_st, hermes_meta):
-            raise UnsafePathError("refusing mutable takeover because .hermes changed")
-        if hermes_st.st_dev != parent_st.st_dev:
-            raise UnsafePathError(
-                "refusing cross-device mutable transition takeover"
-            )
-        _set_inode_flags(
-            hermes_fd,
-            _get_inode_flags(hermes_fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-        )
-        os.fchown(hermes_fd, os.geteuid(), os.getegid())
-        os.fchmod(hermes_fd, 0o700)
-        os.fsync(hermes_fd)
-        os.fsync(parent_fd)
-    finally:
-        if hermes_fd is not None:
-            os.close(hermes_fd)
-        os.close(parent_fd)
-
-    # The namespace is now monotonically root-only. Remove the obsolete state
-    # first; a kill before lock release becomes the safe pre-state-lock recovery
-    # case, and a kill afterward remains recognizable by the persistent marker.
-    os.unlink(state_file)
-    _release_mutation_lock(lock_path, token)
-    return True
-
-
-def begin_shields_transition(
-    hermes_dir: str,
-    hash_file: str,
-    state_file: str,
-    mode: str,
-    rollback_mode: str = "",
-) -> tuple[str, bool]:
-    if mode not in ("locked", "mutable"):
-        raise UnsafePathError(f"refusing unsupported Hermes shields transition: {mode}")
-    if rollback_mode and rollback_mode not in ("locked", "mutable"):
-        raise UnsafePathError(
-            f"refusing unsupported Hermes shields rollback posture: {rollback_mode}"
-        )
-
-    if mode == "locked":
-        if _takeover_expired_mutable_transition(
-            hermes_dir, hash_file, state_file
-        ):
-            return _seal_shields_locked(
-                hermes_dir,
-                hash_file,
-                state_file,
-                rollback_mode or "mutable",
-            )
-        resumed = _resume_shields_locked(hermes_dir, hash_file, state_file)
-        if resumed is not None:
-            return resumed
-        return _seal_shields_locked(
-            hermes_dir,
-            hash_file,
-            state_file,
-            rollback_mode or "mutable",
-        )
-
-    # A fresh managed non-root Hermes start mints exactly one API_SERVER_KEY and
-    # refreshes its sandbox-owned compatibility anchor, while the root-owned
-    # strict anchor deliberately remains unchanged. The first shields-down is
-    # the next root transaction and must admit that same narrowly reviewed
-    # reconciliation as write-config. Derive the expected config digest from
-    # the existing strict anchor so shields can never bless config drift.
-    strict_config_sha256, _strict_env_sha256, _strict_mcp_state = _parse_config_hash(
-        _read_hash_file(hash_file),
-        os.path.join(hermes_dir, "config.yaml"),
-        os.path.join(hermes_dir, ".env"),
-    )
-    original_locked = seal_restart(
-        hermes_dir,
-        hash_file,
-        state_file,
-        purpose="shields-mutable",
-        expected_config_sha256=strict_config_sha256,
-    )
-    try:
-        state_data = _load_restart_state(state_file)
-        lock_token = state_data.get("mutation_lock_token")
-        if not isinstance(lock_token, str):
-            raise UnsafePathError(
-                "refusing malformed Hermes shields transition metadata"
-            )
-
-        # A mutable target weakens nested state directories, so keep the config
-        # root inaccessible throughout that fan-out: 0755 would expose a
-        # partially unlocked tree if the host were killed mid-pass. A locked
-        # target is monotonic hardening and can remain readable by the gateway.
-        # The exact original/desired metadata remains in the root-only state.
-        hermes_fd = _open_directory(hermes_dir)
-        try:
-            _set_inode_flags(
-                hermes_fd,
-                _get_inode_flags(hermes_fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-            )
-            os.fchown(hermes_fd, os.geteuid(), os.getegid())
-            os.fchmod(hermes_fd, 0o700 if mode == "mutable" else 0o755)
-        finally:
-            os.close(hermes_fd)
-
-        state_data["phase"] = "shields-transition-pending"
-        state_data["shields_transition"] = {
-            "mode": mode,
-            "original_locked": original_locked,
-            "rollback_mode": rollback_mode
-            or ("locked" if original_locked else "mutable"),
-            "lease_expires_ns": time.time_ns()
-            + SHIELDS_TRANSITION_LEASE_SECONDS * 1_000_000_000,
-        }
-        _write_restart_state(state_file, state_data, create=False)
-        return lock_token, original_locked
-    except Exception:
-        try:
-            unseal_restart(hermes_dir, state_file)
-        except Exception:
-            # Retain the root-owned token and frozen tree for PID 1 recovery;
-            # the original transition failure remains authoritative.
-            pass
-        raise
-
-
-def _load_owned_shields_transition(
-    state_file: str, lock_token: str, phases: tuple[str, ...]
-) -> tuple[dict[str, object], dict[str, object], str]:
-    state_data = _load_restart_state(state_file)
-    recorded_token = state_data.get("mutation_lock_token")
-    transition = state_data.get("shields_transition")
-    if (
-        state_data.get("phase") not in phases
-        or not isinstance(recorded_token, str)
-        or not isinstance(transition, dict)
-    ):
-        raise UnsafePathError("refusing operation without an owned shields transition")
-    if not secrets.compare_digest(recorded_token, lock_token):
-        raise UnsafePathError("refusing shields transition lock token mismatch")
-    mode = transition.get("mode")
-    if mode not in ("locked", "mutable"):
-        raise UnsafePathError("refusing malformed Hermes shields transition mode")
-    return state_data, transition, str(mode)
 
 
 def _sandbox_identity() -> tuple[int, int]:
@@ -3784,778 +2748,15 @@ def _sandbox_identity() -> tuple[int, int]:
         raise UnsafePathError("sandbox account lookup failed") from exc
 
 
-def _configure_shields_target_metadata(
-    state_data: dict[str, object],
-    transition: dict[str, object],
-    hermes_dir: str,
-    mode: str,
-    *,
-    capture_original: bool,
-) -> bool:
-    parent_meta = state_data.get("parent")
-    hermes_meta = state_data.get("hermes")
-    files = state_data.get("files")
-    if (
-        not isinstance(parent_meta, dict)
-        or not isinstance(hermes_meta, dict)
-        or not isinstance(files, dict)
-    ):
-        raise UnsafePathError("refusing malformed Hermes shields transition metadata")
-
-    if capture_original:
-        transition["original_metadata"] = {
-            "parent": copy.deepcopy(parent_meta),
-            "parent_flags": state_data.get("parent_flags", 0),
-            "hermes": copy.deepcopy(hermes_meta),
-            "hermes_flags": state_data.get("hermes_flags", 0),
-            "files": {
-                name: {
-                    "original": copy.deepcopy(files[name]["original"]),
-                    "flags": files[name].get("flags", 0),
-                }
-                for name in SEALED_FILE_NAMES
-                if isinstance(files.get(name), dict)
-                and isinstance(files[name].get("original"), dict)
-            },
-        }
-        original_metadata = transition["original_metadata"]
-        original_files = (
-            original_metadata.get("files")
-            if isinstance(original_metadata, dict)
-            else None
-        )
-        if not isinstance(original_files, dict) or len(original_files) != len(
-            SEALED_FILE_NAMES
-        ):
-            raise UnsafePathError(
-                "refusing incomplete Hermes shields rollback metadata"
-            )
-
-    sandbox_uid, sandbox_gid = _sandbox_identity()
-    if mode not in ("locked", "mutable"):
-        raise UnsafePathError(f"refusing unsupported Hermes shields target: {mode}")
-
-    locked = mode == "locked"
-    desired_uid = os.geteuid() if locked else sandbox_uid
-    desired_gid = os.getegid() if locked else sandbox_gid
-    desired_file_mode = 0o444 if locked else 0o640
-    # The config root keeps one set-id/sticky shape in both postures; only its
-    # owner changes. Hermes writes its top-level runtime state directly here —
-    # auth.json, the drain request, and the temporary files that back every
-    # atomic gateway_state/pid replace — so a root-owned root without group
-    # write stops every gateway launch and the supervisor quarantines relaunch
-    # until the sandbox is recreated (#7865). Root ownership plus the sticky
-    # bit is what protects the sealed entries under lockdown: the sandbox
-    # identity manages its own runtime files but cannot unlink or rename the
-    # root-owned config, which is the same trade `/sandbox` already makes.
-    desired_dir_mode = 0o3770
-    # `/sandbox` must remain a usable home, but its sticky root-owned entry
-    # prevents the sandbox identity from renaming the root-owned `.hermes`
-    # lock root out from under the protected files.
-    parent_meta.update(
-        {
-            "uid": desired_uid,
-            "gid": sandbox_gid,
-            "mode": 0o1775 if locked else 0o755,
-        }
-    )
-
-    state_data["parent"] = parent_meta
-    state_data["parent_flags"] = int(state_data.get("parent_flags", 0)) & ~(
-        FS_IMMUTABLE_FL | FS_APPEND_FL
-    )
-    hermes_meta.update(
-        {"uid": desired_uid, "gid": sandbox_gid, "mode": desired_dir_mode}
-    )
-    state_data["hermes"] = hermes_meta
-    state_data["hermes_flags"] = int(state_data.get("hermes_flags", 0)) & ~(
-        FS_IMMUTABLE_FL | FS_APPEND_FL
-    )
-
-    chattr_applied = mode == "locked"
-    hermes_fd = _open_directory(hermes_dir)
-    try:
-        for name in SEALED_FILE_NAMES:
-            file_state = files.get(name)
-            original = (
-                file_state.get("original") if isinstance(file_state, dict) else None
-            )
-            if not isinstance(file_state, dict) or not isinstance(original, dict):
-                raise UnsafePathError(
-                    f"refusing missing Hermes shields transition metadata for {name}"
-                )
-            original.update(
-                {"uid": desired_uid, "gid": desired_gid, "mode": desired_file_mode}
-            )
-            file_state["original"] = original
-            fd = os.open(
-                name,
-                os.O_RDONLY | _no_follow_flag() | _cloexec_flag(),
-                dir_fd=hermes_fd,
-            )
-            try:
-                current_flags = _get_inode_flags(fd)
-                desired_flags = current_flags & ~(FS_IMMUTABLE_FL | FS_APPEND_FL)
-                if mode == "locked":
-                    try:
-                        _set_inode_flags(fd, desired_flags | FS_IMMUTABLE_FL)
-                        desired_flags = _get_inode_flags(fd)
-                    except (OSError, UnsafePathError):
-                        chattr_applied = False
-                        desired_flags = _get_inode_flags(fd) & ~FS_IMMUTABLE_FL
-                file_state["flags"] = desired_flags
-            finally:
-                os.close(fd)
-    finally:
-        os.close(hermes_fd)
-
-    state_data["files"] = files
-    transition["chattr_applied"] = chattr_applied
-    state_data["shields_transition"] = transition
-    return chattr_applied
 
 
-def _enforce_unavailable_shields_posture(
-    state_data: dict[str, object], hermes_dir: str
-) -> None:
-    parent_meta = state_data.get("parent")
-    hermes_meta = state_data.get("hermes")
-    if not isinstance(parent_meta, dict) or not isinstance(hermes_meta, dict):
-        raise UnsafePathError("refusing malformed Hermes unavailable metadata")
-    parent_path, hermes_name = _split_path(hermes_dir)
-    parent_fd = _open_directory(parent_path)
-    hermes_fd: int | None = None
-    try:
-        if not _same_inode(os.fstat(parent_fd), parent_meta):
-            raise UnsafePathError(
-                "refusing unavailable clamp because /sandbox changed"
-            )
-        _set_inode_flags(
-            parent_fd,
-            _get_inode_flags(parent_fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-        )
-        os.fchown(parent_fd, os.geteuid(), os.getegid())
-        os.fchmod(parent_fd, 0o700)
-        hermes_fd = _open_child_directory(parent_fd, hermes_name, hermes_dir)
-        if not _same_inode(os.fstat(hermes_fd), hermes_meta):
-            raise UnsafePathError(
-                "refusing unavailable clamp because .hermes changed"
-            )
-        _set_inode_flags(
-            hermes_fd,
-            _get_inode_flags(hermes_fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-        )
-        os.fchown(hermes_fd, os.geteuid(), os.getegid())
-        os.fchmod(hermes_fd, 0o500)
-        for name in SEALED_FILE_NAMES:
-            fd = os.open(
-                name,
-                os.O_RDONLY | _no_follow_flag() | _cloexec_flag(),
-                dir_fd=hermes_fd,
-            )
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                    raise UnsafePathError(
-                        f"refusing unsafe unavailable Hermes path: {name}"
-                    )
-                _set_inode_flags(
-                    fd,
-                    _get_inode_flags(fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-                )
-                os.fchown(fd, os.geteuid(), os.getegid())
-                os.fchmod(fd, 0o400)
-            finally:
-                os.close(fd)
-        os.fsync(hermes_fd)
-        os.fsync(parent_fd)
-    finally:
-        if hermes_fd is not None:
-            os.close(hermes_fd)
-        os.close(parent_fd)
 
 
-def apply_shields_transition(
-    hermes_dir: str, state_file: str, lock_token: str
-) -> tuple[str, bool]:
-    _claim_transition_worker(state_file, lock_token, "apply-shields-transition")
-    state_data, transition, mode = _load_owned_shields_transition(
-        state_file,
-        lock_token,
-        ("shields-transition-pending", "shields-transition-applied"),
-    )
-    if mode == "locked" and transition.get("unavailable") is True:
-        _enforce_unavailable_shields_posture(state_data, hermes_dir)
-        reasons = transition.get("unavailable_reasons")
-        detail = "; ".join(str(value) for value in reasons) if isinstance(reasons, list) else "unsafe Hermes config entries"
-        raise UnsafePathError(
-            "Hermes config was sealed root-only and is unavailable: " + detail
-        )
-    if mode == "locked":
-        hermes_fd = _open_directory(hermes_dir)
-        try:
-            hermes_st = os.fstat(hermes_fd)
-            if (
-                hermes_st.st_uid == os.geteuid()
-                and hermes_st.st_gid == os.getegid()
-                and stat.S_IMODE(hermes_st.st_mode) == 0o500
-            ):
-                raise UnsafePathError(
-                    "Hermes recursive shields lock has not completed; retaining root-only 0500 clamp for retry"
-                )
-        finally:
-            os.close(hermes_fd)
-    if state_data.get("phase") == "shields-transition-applied":
-        parent_meta = state_data.get("parent")
-        if not isinstance(parent_meta, dict):
-            raise UnsafePathError("refusing applied shields resume without parent metadata")
-        parent_fd = _open_directory(_split_path(hermes_dir)[0])
-        try:
-            if not _same_inode(os.fstat(parent_fd), parent_meta):
-                raise UnsafePathError(
-                    "refusing applied shields resume because /sandbox changed"
-                )
-            _set_inode_flags(
-                parent_fd,
-                _get_inode_flags(parent_fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-            )
-            os.fchown(parent_fd, os.geteuid(), os.getegid())
-            os.fchmod(parent_fd, 0o755)
-            # Re-apply the recorded config-root posture. The pending phase
-            # clamps this root to a transient root-only mode, so an interruption
-            # between publishing the applied phase and restoring the seal leaves
-            # the clamp in place; finish would then refuse the drifted root and
-            # wedge the transaction instead of converging. Repairing here keeps
-            # resume idempotent, and the inode pin below is what makes it safe.
-            hermes_meta = state_data.get("hermes")
-            if not isinstance(hermes_meta, dict):
-                raise UnsafePathError(
-                    "refusing applied shields resume without .hermes metadata"
-                )
-            resumed_fd = _open_child_directory(
-                parent_fd, _split_path(hermes_dir)[1], hermes_dir
-            )
-            try:
-                if not _same_inode(os.fstat(resumed_fd), hermes_meta):
-                    raise UnsafePathError(
-                        "refusing applied shields resume because .hermes changed"
-                    )
-                _set_inode_flags(
-                    resumed_fd,
-                    _get_inode_flags(resumed_fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-                )
-                # Chown can clear set-id bits, so the mode restore follows it.
-                os.fchown(resumed_fd, hermes_meta["uid"], hermes_meta["gid"])
-                os.fchmod(resumed_fd, hermes_meta["mode"])
-            finally:
-                os.close(resumed_fd)
-        finally:
-            os.close(parent_fd)
-        hash_file = str(state_data.get("hash_file", ""))
-        if not hash_file:
-            raise UnsafePathError("refusing applied shields resume without hash path")
-        _verify_strict_hash(hermes_dir, hash_file)
-        _verify_compat_hash(
-            hash_file, os.path.join(hermes_dir, ".config-hash")
-        )
-        transition["lease_expires_ns"] = (
-            time.time_ns() + SHIELDS_TRANSITION_LEASE_SECONDS * 1_000_000_000
-        )
-        state_data["shields_transition"] = transition
-        _write_restart_state(state_file, state_data, create=False)
-        return mode, transition.get("chattr_applied") is True
-    chattr_applied = _configure_shields_target_metadata(
-        state_data,
-        transition,
-        hermes_dir,
-        mode,
-        capture_original=True,
-    )
-    transition["lease_expires_ns"] = (
-        time.time_ns() + SHIELDS_TRANSITION_LEASE_SECONDS * 1_000_000_000
-    )
-    state_data["shields_transition"] = transition
-    state_data["phase"] = "shields-transition-applied"
-    _write_restart_state(state_file, state_data, create=False)
-    _restore_restart_seal(state_file, verify_hash=True, retain_transaction=True)
-    return mode, chattr_applied
 
 
-def _replace_applied_mutable_inodes(
-    state_data: dict[str, object], hermes_dir: str, hash_file: str
-) -> None:
-    parent_meta = state_data.get("parent")
-    hermes_meta = state_data.get("hermes")
-    files = state_data.get("files")
-    if (
-        not isinstance(parent_meta, dict)
-        or not isinstance(hermes_meta, dict)
-        or not isinstance(files, dict)
-    ):
-        raise UnsafePathError("refusing malformed Hermes mutable rollback metadata")
-
-    parent_path, hermes_name = _split_path(hermes_dir)
-    parent_fd = _open_directory(parent_path)
-    hermes_fd: int | None = None
-    try:
-        if not _same_inode(os.fstat(parent_fd), parent_meta):
-            raise UnsafePathError(
-                "refusing mutable rollback because the sandbox directory changed"
-            )
-        _set_inode_flags(
-            parent_fd,
-            _get_inode_flags(parent_fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-        )
-        os.fchown(parent_fd, os.geteuid(), os.getegid())
-        os.fchmod(parent_fd, 0o700)
-        hermes_fd = _open_child_directory(parent_fd, hermes_name, hermes_dir)
-        if not _same_inode(os.fstat(hermes_fd), hermes_meta):
-            raise UnsafePathError(
-                "refusing mutable rollback because the Hermes directory changed"
-            )
-
-        # Revoke the sandbox identity's directory mutation authority before
-        # inspecting names. Fresh replacement inodes below invalidate every
-        # writable descriptor opened after `apply mutable`.
-        _set_inode_flags(
-            hermes_fd,
-            _get_inode_flags(hermes_fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-        )
-        os.fchown(hermes_fd, os.geteuid(), os.getegid())
-        # Host state-dir rollback runs as root. Keep the tree inaccessible to
-        # sandbox processes until that rollback is complete and abort commits.
-        os.fchmod(hermes_fd, 0o700)
-
-        for name in SEALED_FILE_NAMES:
-            file_state = files.get(name)
-            trusted_text = (
-                file_state.get("trusted_base64")
-                if isinstance(file_state, dict)
-                else None
-            )
-            if not isinstance(file_state, dict) or not isinstance(trusted_text, str):
-                raise UnsafePathError(
-                    f"refusing mutable rollback without trusted bytes for {name}"
-                )
-            trusted = _decode_bounded_base64(
-                trusted_text,
-                _sealed_file_limit(name),
-                f"trusted rollback bytes for {name}",
-            )
-
-            path = os.path.join(hermes_dir, name)
-            opened = _open_regular(path)
-            try:
-                _set_inode_flags(
-                    opened.fd,
-                    _get_inode_flags(opened.fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-                )
-                snapshot = FileSnapshot.from_stat(os.fstat(opened.fd))
-            finally:
-                opened.close()
-            _atomic_replace(
-                path,
-                trusted,
-                expected=snapshot,
-                mode=0o444,
-                uid=os.geteuid(),
-                gid=os.getegid(),
-            )
-            replacement = os.stat(name, dir_fd=hermes_fd, follow_symlinks=False)
-            if not stat.S_ISREG(replacement.st_mode) or replacement.st_nlink != 1:
-                raise UnsafePathError(f"refusing unsafe rollback replacement: {name}")
-            file_state["sealed"] = _inode_metadata(replacement)
-
-        state_data["files"] = files
-        _verify_strict_hash(hermes_dir, hash_file)
-        _verify_compat_hash(hash_file, os.path.join(hermes_dir, ".config-hash"))
-    finally:
-        if hermes_fd is not None:
-            os.close(hermes_fd)
-        os.close(parent_fd)
 
 
-def _freeze_shields_directories(state_data: dict[str, object], hermes_dir: str) -> None:
-    parent_meta = state_data.get("parent")
-    hermes_meta = state_data.get("hermes")
-    if not isinstance(parent_meta, dict) or not isinstance(hermes_meta, dict):
-        raise UnsafePathError("refusing malformed Hermes rollback directory metadata")
-    parent_path, hermes_name = _split_path(hermes_dir)
-    parent_fd = _open_directory(parent_path)
-    hermes_fd: int | None = None
-    try:
-        if not _same_inode(os.fstat(parent_fd), parent_meta):
-            raise UnsafePathError(
-                "refusing rollback freeze because the sandbox directory changed"
-            )
-        _set_inode_flags(
-            parent_fd,
-            _get_inode_flags(parent_fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-        )
-        os.fchown(parent_fd, os.geteuid(), os.getegid())
-        os.fchmod(parent_fd, 0o700)
 
-        hermes_fd = _open_child_directory(parent_fd, hermes_name, hermes_dir)
-        if not _same_inode(os.fstat(hermes_fd), hermes_meta):
-            raise UnsafePathError(
-                "refusing rollback freeze because the Hermes directory changed"
-            )
-        _set_inode_flags(
-            hermes_fd,
-            _get_inode_flags(hermes_fd) & ~(FS_IMMUTABLE_FL | FS_APPEND_FL),
-        )
-        os.fchown(hermes_fd, os.geteuid(), os.getegid())
-        # Host state-dir rollback runs as root. Keep the tree inaccessible to
-        # sandbox processes until that rollback is complete and abort commits.
-        os.fchmod(hermes_fd, 0o700)
-    finally:
-        if hermes_fd is not None:
-            os.close(hermes_fd)
-        os.close(parent_fd)
-
-
-def _reconcile_private_mutable_shields_root(
-    hermes_fd: int,
-    hermes_st: os.stat_result,
-    hermes_meta: dict[str, object],
-    mode: str,
-) -> tuple[os.stat_result, str]:
-    if (
-        mode != "mutable"
-        or stat.S_IMODE(hermes_st.st_mode) != 0o700
-        or hermes_st.st_uid != hermes_meta.get("uid")
-        or hermes_st.st_gid != hermes_meta.get("gid")
-        or hermes_meta.get("mode") != 0o3770
-    ):
-        return hermes_st, "exact"
-
-    topology = _attested_shields_runtime_topology()
-    if topology == "same-uid-nonroot":
-        # The pinned OpenShell supervisor/entrypoint proof establishes that the
-        # non-root entrypoint and every child it can launch share the sandbox
-        # uid. A private sandbox-owned root remains traversable to that gateway.
-        confirmed = os.fstat(hermes_fd)
-        if (
-            not _same_inode(confirmed, hermes_meta)
-            or confirmed.st_uid != hermes_meta.get("uid")
-            or confirmed.st_gid != hermes_meta.get("gid")
-            or stat.S_IMODE(confirmed.st_mode) != 0o700
-        ):
-            raise UnsafePathError(
-                "refusing shields finish because the private same-UID Hermes root drifted during attestation"
-            )
-        return confirmed, "same-uid-nonroot"
-    if topology == "root-separated":
-        # The root entrypoint launches Hermes as the dedicated gateway uid in
-        # the sandbox group. Restore the descriptor-pinned set-id/sticky root
-        # before committing the transaction so that gateway can traverse it.
-        os.fchmod(hermes_fd, 0o3770)
-        repaired = os.fstat(hermes_fd)
-        if (
-            not _same_inode(repaired, hermes_meta)
-            or repaired.st_uid != hermes_meta.get("uid")
-            or repaired.st_gid != hermes_meta.get("gid")
-            or stat.S_IMODE(repaired.st_mode) != 0o3770
-        ):
-            raise UnsafePathError(
-                "refusing shields finish because the root-separated Hermes root could not be restored"
-            )
-        return repaired, "root-separated"
-    raise UnsafePathError(
-        "refusing shields finish because private mutable .hermes lacks an attested same-UID topology"
-    )
-
-
-def _enforce_final_shields_root_posture(
-    hermes_fd: int,
-    hermes_meta: dict[str, object],
-    mode: str,
-    posture: str,
-) -> os.stat_result:
-    expected_mode = hermes_meta.get("mode")
-    if posture == "root-separated":
-        if mode != "mutable" or expected_mode != 0o3770:
-            raise UnsafePathError(
-                "refusing shields finish because the root-separated Hermes posture is inconsistent"
-            )
-        # The sandbox owner can chmod its root after the initial topology check.
-        # Repair the pinned descriptor again at the commit boundary, make the
-        # metadata update durable where directory fsync is supported, and only
-        # trust the fresh stat collected after both operations.
-        os.fchmod(hermes_fd, 0o3770)
-        _fsync_directory_metadata(hermes_fd)
-        allowed_modes = (0o3770,)
-    elif posture == "same-uid-nonroot":
-        if mode != "mutable" or expected_mode != 0o3770:
-            raise UnsafePathError(
-                "refusing shields finish because the same-UID Hermes posture is inconsistent"
-            )
-        # Both modes are intentional for a same-UID mutable runtime: 03770 is
-        # the canonical posture, while 0700 remains traversable by the gateway.
-        allowed_modes = (0o700, 0o3770)
-    elif posture == "exact":
-        if not isinstance(expected_mode, int):
-            raise UnsafePathError(
-                "refusing shields finish because the expected Hermes mode is malformed"
-            )
-        allowed_modes = (expected_mode,)
-    else:
-        raise UnsafePathError(
-            "refusing shields finish because the Hermes root posture is unknown"
-        )
-
-    current = os.fstat(hermes_fd)
-    if (
-        not _same_inode(current, hermes_meta)
-        or current.st_uid != hermes_meta.get("uid")
-        or current.st_gid != hermes_meta.get("gid")
-        or stat.S_IMODE(current.st_mode) not in allowed_modes
-    ):
-        raise UnsafePathError(
-            "refusing shields finish because the final .hermes metadata drifted"
-        )
-    return current
-
-
-def finish_shields_transition(
-    hermes_dir: str, hash_file: str, state_file: str, lock_token: str
-) -> tuple[str, bool]:
-    _claim_transition_worker(state_file, lock_token, "finish-shields-transition")
-    state_data, transition, mode = _load_owned_shields_transition(
-        state_file, lock_token, ("shields-transition-applied",)
-    )
-    parent_meta = state_data.get("parent")
-    hermes_meta = state_data.get("hermes")
-    files = state_data.get("files")
-    if (
-        not isinstance(parent_meta, dict)
-        or not isinstance(hermes_meta, dict)
-        or not isinstance(files, dict)
-    ):
-        raise UnsafePathError("refusing malformed Hermes shields finish metadata")
-
-    parent_path, hermes_name = _split_path(hermes_dir)
-    parent_fd = _open_directory(parent_path)
-    hermes_fd: int | None = None
-    try:
-        parent_st = os.fstat(parent_fd)
-        if not _same_inode(parent_st, parent_meta):
-            raise UnsafePathError("refusing shields finish because /sandbox changed")
-        if (
-            parent_st.st_uid != os.geteuid()
-            or parent_st.st_gid != os.getegid()
-            or stat.S_IMODE(parent_st.st_mode) != 0o755
-        ):
-            raise UnsafePathError(
-                "refusing shields finish because /sandbox is not frozen"
-            )
-
-        hermes_fd = _open_child_directory(parent_fd, hermes_name, hermes_dir)
-        hermes_st = os.fstat(hermes_fd)
-        if not _same_inode(hermes_st, hermes_meta):
-            raise UnsafePathError("refusing shields finish because .hermes changed")
-        hermes_st, root_posture = _reconcile_private_mutable_shields_root(
-            hermes_fd, hermes_st, hermes_meta, mode
-        )
-        if (
-            hermes_st.st_uid != hermes_meta.get("uid")
-            or hermes_st.st_gid != hermes_meta.get("gid")
-            or (
-                stat.S_IMODE(hermes_st.st_mode) != hermes_meta.get("mode")
-                and root_posture != "same-uid-nonroot"
-            )
-        ):
-            raise UnsafePathError(
-                "refusing shields finish because .hermes metadata drifted"
-            )
-
-        for name in SEALED_FILE_NAMES:
-            file_state = files.get(name)
-            if not isinstance(file_state, dict):
-                raise UnsafePathError(f"refusing missing shields metadata for {name}")
-            sealed = file_state.get("sealed")
-            desired = file_state.get("original")
-            if not isinstance(sealed, dict) or not isinstance(desired, dict):
-                raise UnsafePathError(f"refusing malformed shields metadata for {name}")
-            fd = os.open(
-                name,
-                os.O_RDONLY | _no_follow_flag() | _cloexec_flag(),
-                dir_fd=hermes_fd,
-            )
-            try:
-                current = os.fstat(fd)
-                if (
-                    not stat.S_ISREG(current.st_mode)
-                    or current.st_nlink != 1
-                    or not _same_inode(current, sealed)
-                    or current.st_uid != desired.get("uid")
-                    or current.st_gid != desired.get("gid")
-                    or stat.S_IMODE(current.st_mode) != desired.get("mode")
-                    or _get_inode_flags(fd) != int(file_state.get("flags", 0))
-                ):
-                    raise UnsafePathError(
-                        f"refusing shields finish because {name} metadata drifted"
-                    )
-            finally:
-                os.close(fd)
-
-        marker_fd = os.open(
-            RESTART_ORPHAN_MARKER_NAME,
-            os.O_RDONLY | _no_follow_flag() | _cloexec_flag(),
-            dir_fd=hermes_fd,
-        )
-        try:
-            marker_st = os.fstat(marker_fd)
-            if (
-                not stat.S_ISREG(marker_st.st_mode)
-                or marker_st.st_uid != os.geteuid()
-                or marker_st.st_gid != os.getegid()
-                or stat.S_IMODE(marker_st.st_mode) != 0o400
-                or marker_st.st_nlink != 1
-            ):
-                raise UnsafePathError("refusing unsafe Hermes restart orphan marker")
-        finally:
-            os.close(marker_fd)
-
-        _verify_strict_hash(hermes_dir, hash_file)
-        _verify_compat_hash(hash_file, os.path.join(hermes_dir, ".config-hash"))
-        os.fchmod(parent_fd, parent_meta["mode"])
-        _set_inode_flags(parent_fd, int(state_data.get("parent_flags", 0)))
-        _enforce_final_shields_root_posture(
-            hermes_fd, hermes_meta, mode, root_posture
-        )
-        _remove_restart_orphan_marker(hermes_fd)
-        # Parent ownership is the last persistent metadata change. Seal rejects
-        # set-id parent modes, so this chown cannot clear a prepared mode bit.
-        # A crash before it leaves root ownership as the orphan discriminator;
-        # a successful chown means the persistent metadata is exact.
-        os.fchown(parent_fd, parent_meta["uid"], parent_meta["gid"])
-    finally:
-        if hermes_fd is not None:
-            os.close(hermes_fd)
-        os.close(parent_fd)
-    recorded_token = state_data["mutation_lock_token"]
-    lock_path = state_data["mutation_lock_path"]
-    if not isinstance(recorded_token, str) or not isinstance(lock_path, str):
-        raise UnsafePathError("refusing malformed Hermes shields lock metadata")
-    _release_mutation_lock(lock_path, recorded_token)
-    os.unlink(state_file)
-    return mode, transition.get("chattr_applied") is True
-
-
-def prepare_shields_abort(hermes_dir: str, state_file: str, lock_token: str) -> None:
-    _claim_transition_worker(state_file, lock_token, "prepare-shields-abort")
-    state_data, transition, mode = _load_owned_shields_transition(
-        state_file,
-        lock_token,
-        ("shields-transition-pending", "shields-transition-applied"),
-    )
-    rollback_mode = transition.get("rollback_mode")
-    if rollback_mode not in ("locked", "mutable"):
-        raise UnsafePathError(
-            "refusing shields abort without a trusted rollback posture"
-        )
-    hash_file = state_data.get("hash_file")
-    if not isinstance(hash_file, str) or not hash_file:
-        raise UnsafePathError("refusing shields abort without a strict hash path")
-
-    if state_data.get("phase") == "shields-transition-applied":
-        original_metadata = transition.get("original_metadata")
-        if not isinstance(original_metadata, dict):
-            raise UnsafePathError("refusing shields abort without rollback metadata")
-        if not isinstance(original_metadata.get("parent"), dict):
-            raise UnsafePathError("refusing malformed shields rollback metadata")
-        if mode == "mutable":
-            _replace_applied_mutable_inodes(state_data, hermes_dir, hash_file)
-        else:
-            _freeze_shields_directories(state_data, hermes_dir)
-    else:
-        _freeze_shields_directories(state_data, hermes_dir)
-
-    _configure_shields_target_metadata(
-        state_data,
-        transition,
-        hermes_dir,
-        str(rollback_mode),
-        capture_original=False,
-    )
-
-    # The token-bound recursive worker validates its action against this mode.
-    # Once abort preparation has committed rollback metadata, the remaining
-    # recursive pass is the rollback posture, not the failed forward posture.
-    transition["mode"] = rollback_mode
-    state_data["phase"] = "shields-transition-aborting"
-    state_data["shields_transition"] = transition
-    _write_restart_state(state_file, state_data, create=False)
-
-
-def abort_shields_transition(hermes_dir: str, state_file: str, lock_token: str) -> None:
-    _claim_transition_worker(state_file, lock_token, "abort-shields-transition")
-    state_data, _transition, _mode = _load_owned_shields_transition(
-        state_file,
-        lock_token,
-        ("shields-transition-aborting",),
-    )
-
-    state_data["phase"] = "sealed"
-    state_data.pop("shields_transition", None)
-    _write_restart_state(state_file, state_data, create=False)
-    _restore_restart_seal(state_file, verify_hash=True)
-
-
-def run_state_dir_transition(
-    hermes_dir: str,
-    state_file: str,
-    lock_token: str,
-    action: str,
-    state_lock_plan_json: str,
-) -> None:
-    if action not in ("lock", "unlock"):
-        raise UnsafePathError("refusing unsupported Hermes state-dir action")
-    state_data = _claim_transition_worker(
-        state_file, lock_token, f"state-dir-{action}"
-    )
-    transition = state_data.get("shields_transition")
-    expected_mode = "locked" if action == "lock" else "mutable"
-    if not isinstance(transition, dict) or transition.get("mode") != expected_mode:
-        raise UnsafePathError(
-            "Hermes state-dir action does not match the owned shields transition"
-        )
-    installed = "/usr/local/lib/nemoclaw/state-dir-guard.py"
-    checkout = os.path.realpath(
-        os.path.join(
-            os.path.dirname(__file__), "..", "..", "scripts", "state-dir-guard.py"
-        )
-    )
-    helper = installed if os.path.isfile(installed) else checkout
-    if not os.path.isfile(helper):
-        raise UnsafePathError("Hermes state-dir guard is unavailable")
-    if state_lock_plan_json:
-        plan_args = ["--plan-json", state_lock_plan_json]
-    else:
-        plan_file = "/usr/local/share/nemoclaw/state-lock-plan.json"
-        if not os.path.isfile(plan_file):
-            raise UnsafePathError("Hermes state lock plan is unavailable")
-        plan_args = ["--plan-file", plan_file]
-    # Preserve this exact PID/start identity as GNU timeout while it owns and
-    # waits for the recursive worker. Cancel the Python alarm before exec so
-    # timeout alone owns TERM/KILL tree cleanup and no orphan child survives.
-    signal.alarm(0)
-    os.execvp(
-        "timeout",
-        [
-            "timeout",
-            "--signal=TERM",
-            "--kill-after=5s",
-            "12m",
-            sys.executable,
-            helper,
-            action,
-            "--config-dir",
-            hermes_dir,
-            *plan_args,
-        ],
-    )
 
 
 def _recover_config_write_transaction(hermes_dir: str, state_file: str) -> None:
@@ -4624,17 +2825,245 @@ def _recover_config_write_transaction(hermes_dir: str, state_file: str) -> None:
     _write_restart_state(state_file, state_data, create=False)
 
 
+def _validate_hermes_config_candidate(config_bytes: bytes) -> None:
+    """Parse a candidate with Hermes' own config model before any mutation.
+
+    The guard owns the sealed write transaction, while Hermes owns the schema.
+    Loading the candidate into the bundled model catches incomplete nested objects
+    such as ``platforms.teams.home_channel`` without maintaining a second schema.
+    This function does not read or write sandbox state.
+    """
+    try:
+        config_text = config_bytes.decode("utf-8")
+        parsed = yaml.safe_load(config_text)
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise UnsafePathError("Hermes configuration is not valid YAML") from exc
+    if not isinstance(parsed, dict):
+        raise UnsafePathError("Hermes configuration must be a mapping")
+    try:
+        from gateway.config import GatewayConfig
+
+        GatewayConfig.from_dict(parsed)
+    except UnsafePathError:
+        raise
+    except Exception as exc:
+        # Configuration values can contain credentials. KeyError identifies a
+        # missing field without echoing the candidate; other parser failures
+        # report only their exception type.
+        detail = str(exc)[:300] if isinstance(exc, KeyError) else type(exc).__name__
+        raise UnsafePathError(
+            f"Hermes schema validation rejected the candidate: {detail}"
+        ) from exc
+
+
+def _recover_restored_native_local_source(state_file: str) -> None:
+    """Finish only the source bytes validated before the persisted adoption edge."""
+    state = _load_restart_state(state_file)
+    hermes_dir = str(state["hermes_dir"])
+    hash_file = str(state["hash_file"])
+    config_path = os.path.join(hermes_dir, "config.yaml")
+    env_path = os.path.join(hermes_dir, ".env")
+    expected_hash = state.get("restored_native_local_source_hash")
+    if not isinstance(expected_hash, str):
+        raise UnsafePathError("restored local source recovery has no validated digest")
+    _parse_config_hash(expected_hash, config_path, env_path)
+    parent_path, hermes_name = _split_path(hermes_dir)
+    parent_fd = _open_directory(parent_path)
+    hermes_fd = None
+    try:
+        if not _same_inode(os.fstat(parent_fd), state["parent"]):
+            raise UnsafePathError("restored Hermes parent changed before adoption")
+        hermes_fd = _open_child_directory(parent_fd, hermes_name, hermes_dir)
+        if not _same_inode(os.fstat(hermes_fd), state["hermes"]):
+            raise UnsafePathError("restored Hermes directory changed before adoption")
+        for name in ("config.yaml", ".env"):
+            opened = _open_regular(os.path.join(hermes_dir, name))
+            try:
+                if not _same_inode(os.fstat(opened.fd), state["files"][name]["original"]):
+                    raise UnsafePathError("restored Hermes source inode changed before adoption")
+            finally:
+                opened.close()
+        for anchor in (os.path.join(hermes_dir, ".config-hash"), hash_file):
+            current, _, _ = _hash_text(config_path, env_path)
+            if not secrets.compare_digest(current, expected_hash):
+                raise UnsafePathError("restored Hermes source bytes changed before adoption")
+            _write_hash(anchor, expected_hash)
+        _verify_strict_hash(hermes_dir, hash_file)
+        _verify_compat_hash(hash_file, os.path.join(hermes_dir, ".config-hash"))
+        state["phase"] = "locking"
+        state.pop("restored_native_local_source_hash", None)
+        _write_restart_state(state_file, state, create=False)
+    finally:
+        if hermes_fd is not None:
+            os.close(hermes_fd)
+        os.close(parent_fd)
+
+
+def _validate_restored_native_credential(
+    source_text: str, candidate_bytes: bytes, *, recover_stripped_nvidia: bool = False,
+) -> None:
+    """Restrict a restored write to one provider's three credential slots."""
+    try:
+        source = yaml.safe_load(source_text)
+        candidate = yaml.safe_load(candidate_bytes)
+        upstream = source["_nemoclaw_upstream"]
+        provider = upstream["provider"]
+        model = source["model"]
+        managed = source["providers"][provider]
+        custom = source["custom_providers"]
+        matches = [entry for entry in custom if isinstance(entry, dict) and entry.get("name") == provider]
+        previous = model["api_key"]
+        reference = candidate["model"]["api_key"]
+        nvidia = provider == "nvidia-prod"
+        env_key = "NVIDIA_INFERENCE_API_KEY" if nvidia else "NEMOCLAW_LOCAL_INFERENCE_TOKEN"
+        pattern = rf"openshell:resolve:env:(?:v[0-9]{{1,20}}|s[a-f0-9]{{64}})_{env_key}"
+        if (
+            provider not in {"nvidia-prod", "ollama-local", "vllm-local", "llama-cpp-local", "compatible-endpoint"}
+            or (nvidia and model.get("base_url") != "https://integrate.api.nvidia.com/v1")
+            or upstream.get("provider_key") != provider
+            or model.get("provider") != "custom"
+            or upstream.get("model") != model.get("default")
+            or managed.get("default_model") != model.get("default")
+            or len(matches) != 1
+            or managed.get("api") != model.get("base_url")
+            or matches[0].get("base_url") != model.get("base_url")
+            or not isinstance(previous, str)
+            or (
+                previous != "${" + env_key + "}"
+                and re.fullmatch(pattern, previous) is None
+                and not (recover_stripped_nvidia and nvidia and previous == "[STRIPPED_BY_MIGRATION]")
+            )
+            or managed.get("api_key") != previous
+            or matches[0].get("api_key") != previous
+            or not isinstance(reference, str)
+            or re.fullmatch(pattern, reference) is None
+        ):
+            raise ValueError("invalid managed local slots")
+        expected = {
+            **source,
+            "model": {**model, "api_key": reference},
+            "providers": {**source["providers"], provider: {**managed, "api_key": reference}},
+            "custom_providers": [
+                {**entry, "api_key": reference} if entry is matches[0] else entry
+                for entry in custom
+            ],
+        }
+        if json.dumps(expected, sort_keys=True, allow_nan=False) != json.dumps(candidate, sort_keys=True, allow_nan=False):
+            raise ValueError("candidate changed non-credential configuration")
+    except (AttributeError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+        raise UnsafePathError("restored Hermes write may change only its three native local credential slots") from exc
+
+
+def _with_issued_nvidia_slots(text: str, template: str, reference: str) -> bytes:
+    """Return the config with only template-valued credential slots issued."""
+    try:
+        config = yaml.safe_load(text)
+        provider = config["_nemoclaw_upstream"]["provider"]
+        slots = [config["model"], config["providers"][provider]]
+        slots += [entry for entry in config["custom_providers"] if isinstance(entry, dict) and entry.get("name") == provider]
+        for slot in slots:
+            if slot.get("api_key") == template:
+                slot["api_key"] = reference
+        return yaml.safe_dump(config, sort_keys=False).encode("utf-8")
+    except (AttributeError, KeyError, TypeError, yaml.YAMLError) as exc:
+        raise UnsafePathError("Hermes NVIDIA credential slots are malformed") from exc
+
+
+def verify_nvidia_credential(hermes_dir: str, expected_model: str) -> None:
+    """Check agent slots against the fresh supervisor without changing any file."""
+    reference = os.environ.get("NVIDIA_INFERENCE_API_KEY", "")
+    if NVIDIA_SCOPED_CREDENTIAL_HANDLE.fullmatch(reference) is None:
+        raise UnsafePathError("Hermes NVIDIA supervisor credential is unavailable")
+    text, _snapshot = _read_text(os.path.join(hermes_dir, "config.yaml"), MAX_CONFIG_INPUT_BYTES)
+    # A freshly onboarded sandbox keeps the managed-policy template in its three
+    # slots, and Hermes resolves it from the current supervisor reference (#13784).
+    template = NVIDIA_INFERENCE_PLACEHOLDER
+    try:
+        _validate_restored_native_credential(text, _with_issued_nvidia_slots(text, template, reference))
+        config = yaml.safe_load(text)
+        if (
+            config["_nemoclaw_upstream"]["provider"] != "nvidia-prod"
+            or config["model"]["default"] != expected_model
+            or config["model"]["api_key"] not in {reference, template}
+        ):
+            raise UnsafePathError("Hermes NVIDIA credential does not match its route or generation")
+    except UnsafePathError as exc:
+        raise NvidiaCredentialRejectedError("Hermes NVIDIA credential is invalid or stale; rebuild the sandbox") from exc
+
+
+def _adopt_restored_native_local_source(
+    hermes_dir: str, hash_file: str, state_file: str,
+    expected_config_sha256: str | None, candidate_bytes: bytes,
+    hermes_meta: dict[str, int], file_states: dict[str, dict[str, object]],
+) -> None:
+    """Accept only a restored mutable source for an exact local-reference update.
+
+    The namespace is already frozen by seal_restart. General config writes keep
+    their strict-anchor requirement; this operation cannot change route or user
+    settings and must validate the restored environment before adopting it.
+    """
+    config_path = os.path.join(hermes_dir, "config.yaml")
+    env_path = os.path.join(hermes_dir, ".env")
+    source_text, config_snapshot = _read_text(config_path, MAX_CONFIG_INPUT_BYTES)
+    if not secrets.compare_digest(hashlib.sha256(source_text.encode("utf-8")).hexdigest(), expected_config_sha256 or ""):
+        raise UnsafePathError("Hermes config changed after the host read it; retry the command")
+    _validate_hermes_config_candidate(source_text.encode("utf-8"))
+    # Only restored-write adoption admits stripped NVIDIA slots. Read-only
+    # health verification retains the validator's strict default.
+    _validate_restored_native_credential(source_text, candidate_bytes, recover_stripped_nvidia=True)
+    env_text, env_snapshot = _read_text(env_path, MAX_ENV_BYTES)
+    validator = "/usr/local/lib/nemoclaw/validate-hermes-env-secret-boundary.py"
+    if os.path.abspath(__file__) != INSTALLED_RUNTIME_CONFIG_GUARD:
+        validator = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validate-env-secret-boundary.py")
+    _validate_env_text_with_boundary(env_text, validator, isolated=True)
+    for path, expected_snapshot in ((config_path, config_snapshot), (env_path, env_snapshot)):
+        opened = _open_regular(path)
+        try:
+            if opened.snapshot != expected_snapshot:
+                raise UnsafePathError("restored Hermes inputs changed before source adoption")
+        finally:
+            opened.close()
+    try:
+        _verify_strict_hash(hermes_dir, hash_file)
+        _verify_compat_hash(hash_file, os.path.join(hermes_dir, ".config-hash"))
+        return
+    except StrictHashMismatchError:
+        pass
+    # The existing write-config readiness gate admits both supported supervisor
+    # topologies. Only the existing sandbox-owned mutable file posture may adopt
+    # restored bytes; matching anchors above need no special topology exception.
+    if not _mutable_nonroot_reconciliation_posture_is_allowed(hermes_meta, file_states):
+        raise UnsafePathError("restored local credential write requires mutable Hermes inputs")
+    state = _load_restart_state(state_file)
+    state["phase"] = "restored-native-local-adopting"
+    state["restored_native_local_source_hash"] = (
+        f"{hashlib.sha256(source_text.encode('utf-8')).hexdigest()}  {config_path}\n"
+        f"{hashlib.sha256(env_text.encode('utf-8')).hexdigest()}  {env_path}\n"
+    )
+    _write_restart_state(state_file, state, create=False)
+    _recover_restored_native_local_source(state_file)
+
+
 def write_config_transaction(
     hermes_dir: str,
     hash_file: str,
     state_file: str,
     expected_config_sha256: str,
     config_bytes: bytes,
+    restore_native_local_credential: bool = False,
 ) -> None:
     if not re.fullmatch(r"[0-9a-f]{64}", expected_config_sha256):
         raise UnsafePathError("write-config requires a valid expected config SHA-256")
     if len(config_bytes) > MAX_CONFIG_INPUT_BYTES:
         raise UnsafePathError("refusing oversized Hermes config input")
+
+    # Validate before `seal_restart` writes the restart state or opens mutable
+    # inputs. A rejected candidate must leave config, env, and both hash anchors
+    # byte-for-byte unchanged. The established exact-size boundary runs its
+    # filesystem check first when the config path is absent.
+    config_path = os.path.join(hermes_dir, "config.yaml")
+    if os.path.exists(config_path):
+        _validate_hermes_config_candidate(config_bytes)
 
     seal_restart(
         hermes_dir,
@@ -4642,15 +3071,11 @@ def write_config_transaction(
         state_file,
         purpose="config-write",
         expected_config_sha256=expected_config_sha256,
+        restored_native_local_candidate=config_bytes if restore_native_local_credential else None,
     )
     committed = False
-    config_path = os.path.join(hermes_dir, "config.yaml")
     try:
         state_data = _load_restart_state(state_file)
-        if _restart_state_was_locked(state_data):
-            raise UnsafePathError(
-                "Hermes config writes are unavailable while shields are up; run shields down first"
-            )
         opened = _open_regular(config_path)
         try:
             original_bytes = opened.read_bytes(MAX_CONFIG_INPUT_BYTES)
@@ -4709,1382 +3134,6 @@ def write_config_transaction(
             # PID 1 can retry recovery; it must never guess at metadata.
             pass
         raise
-
-
-# Fixed privileged update for fresh initialized defaults. Root hashes alone
-# authenticate the canonical Gateway uploader addition; no legacy migration.
-HERMES_MANAGED_DEFAULT_DIR = "/sandbox/.hermes"
-HERMES_MANAGED_DEFAULT_HASH = "/etc/nemoclaw/hermes.config-hash"
-
-
-def _managed_default_uploader(payload: dict) -> dict:
-    helper_path = os.path.join(
-        os.path.dirname(__file__), "hermes-mcp-config-transaction.py"
-    )
-    if (
-        not os.path.isfile(helper_path)
-        and os.path.abspath(__file__) != INSTALLED_RUNTIME_CONFIG_GUARD
-    ):
-        helper_path = os.path.join(
-            os.path.dirname(__file__), "mcp-config-transaction.py"
-        )
-    spec = importlib.util.spec_from_file_location(
-        "hermes_managed_default_mcp", helper_path
-    )
-    if spec is None or spec.loader is None:
-        raise UnsafePathError("managed uploader helper is unavailable")
-    helper = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = helper
-    opened = _open_regular(helper_path)
-    try:
-        if os.path.abspath(__file__) == INSTALLED_RUNTIME_CONFIG_GUARD and (
-            opened.snapshot.uid != 0 or opened.snapshot.mode & 0o022
-        ):
-            raise UnsafePathError("managed uploader helper must be image-owned")
-        source = opened.read_bytes(1024 * 1024)
-    finally:
-        opened.close()
-    exec(compile(source, helper_path, "exec"), helper.__dict__)
-    try:
-        helper._validate_local_uploader_payload("add-local-uploader", payload)
-        if helper.CLAW_SHELL_SCOPE_RE.fullmatch(payload["sandbox_id"]) is None:
-            raise ValueError("managed uploader requires signed sandbox scope")
-        return helper._managed_local_uploader_candidate(payload)
-    except (ValueError, TypeError) as exc:
-        raise UnsafePathError("invalid managed uploader authorization") from exc
-
-
-def _prove_fresh_managed_uploader(
-    hermes_dir: str, strict_text: str, config: bytes, env: bytes, payload: dict
-) -> None:
-    """Authenticate only a canonical uploader addition to initialized fresh inputs."""
-    cd, ed, state = _parse_config_hash(
-        strict_text,
-        os.path.join(hermes_dir, "config.yaml"),
-        os.path.join(hermes_dir, ".env"),
-    )
-    if hashlib.sha256(env).hexdigest() != ed:
-        raise UnsafePathError("fresh Hermes env contains unauthorized drift")
-    _validate_managed_default_replacement(config, config)
-    try:
-        document = yaml.safe_load(config)
-        authorized = {"sandbox-file-uploader": _managed_default_uploader(payload["local_uploader"])}
-        if document.get("mcp_servers") != authorized:
-            raise UnsafePathError("fresh Hermes MCP must be the authorized uploader")
-        # Reverse precisely the Gateway registration; root hashes authenticate
-        # the original bytes, including all non-routing options and credentials.
-        del document["mcp_servers"]
-        candidates = [dict(document), {**document, "mcp_servers": {}}]
-        for candidate in candidates:
-            original = yaml.safe_dump(candidate, sort_keys=False, allow_unicode=True).encode("utf-8")
-            if hashlib.sha256(original).hexdigest() != cd:
-                continue
-            original_mcp = _canonical_mcp_servers_digest(original.decode("utf-8"))
-            if state.intended != original_mcp or state.applied != original_mcp:
-                raise UnsafePathError("fresh Hermes MCP anchor has an unfinished change")
-            candidate["mcp_servers"] = authorized
-            expected = yaml.safe_dump(candidate, sort_keys=False).encode("utf-8")
-            if config == expected:
-                return
-        raise UnsafePathError("fresh Hermes inputs contain unauthorized drift")
-    except (yaml.YAMLError, UnicodeError) as exc:
-        raise UnsafePathError("invalid fresh Hermes inputs") from exc
-
-
-def _validate_managed_default_replacement(original: bytes, replacement: bytes) -> None:
-    try:
-        old, new = yaml.safe_load(original), yaml.safe_load(replacement)
-    except (yaml.YAMLError, UnicodeError) as exc:
-        raise UnsafePathError("invalid managed default config") from exc
-    if not isinstance(old, dict) or not isinstance(new, dict):
-        raise UnsafePathError("managed default config must be a mapping")
-    routes = {"model", "providers", "custom_providers", "_nemoclaw_upstream"}
-    strip = lambda entry, keys: {k: v for k, v in entry.items() if k not in keys}
-    if strip(old, routes) != strip(new, routes):
-        raise UnsafePathError(
-            "managed default cannot change non-routing configuration or MCP"
-        )
-    model, upstream = new.get("model"), new.get("_nemoclaw_upstream")
-    if (
-        not isinstance(model, dict)
-        or not isinstance(upstream, dict)
-        or set(upstream) != {"provider", "provider_key", "model"}
-    ):
-        raise UnsafePathError("invalid managed default routing metadata")
-    provider, key = upstream["provider"], upstream["provider_key"]
-    mode, model_id = model.get("api_mode"), model.get("default")
-    url, sentinel = "https://inference.local/v1", "sk-OPENSHELL-PROXY-REWRITE"
-    if (
-        not isinstance(provider, str)
-        or not provider.strip()
-        or not isinstance(key, str)
-        or key
-        != provider.strip()
-        .lower()
-        .replace(" ", "-")
-        .replace("(", "")
-        .replace(")", "")
-        .replace("--", "-")
-        .strip("-")
-        or not isinstance(model_id, str)
-        or not model_id.strip()
-        or upstream["model"] != model_id
-        or mode not in {"chat_completions", "codex_responses"}
-        or model.get("provider") != "custom"
-        or model.get("base_url") != url
-        or model.get("api_key") != sentinel
-    ):
-        raise UnsafePathError("managed default requires fixed inference.local routing")
-    route_fields = {"default", "provider", "base_url", "api_key", "api_mode"}
-    if not isinstance(old.get("model", {}), dict) or strip(
-        old.get("model", {}), route_fields
-    ) != strip(model, route_fields):
-        raise UnsafePathError("managed default cannot change other model options")
-    pools, old_pools = new.get("providers"), old.get("providers", {})
-    if (
-        not isinstance(pools, dict)
-        or not isinstance(old_pools, dict)
-        or strip(pools, {"custom", key}) != strip(old_pools, {"custom", key})
-    ):
-        raise UnsafePathError("managed default cannot change unrelated provider pools")
-    for pool_key in {"custom", key}:
-        entry, previous = pools.get(pool_key), old_pools.get(pool_key, {})
-        fields = {"api", "api_key", "api_mode", "base_url"}
-        if pool_key == key:
-            fields |= {"name", "default_model", "discover_models"}
-        if (
-            not isinstance(entry, dict)
-            or not isinstance(previous, dict)
-            or strip(entry, fields) != strip(previous, fields)
-            or entry.get("api") != url
-            or entry.get("api_key") != sentinel
-            or entry.get("api_mode") != mode
-            or ("base_url" in entry and entry["base_url"] != url)
-        ):
-            raise UnsafePathError("managed default provider pool is not normalized")
-        if pool_key == key and (
-            entry.get("name") != provider
-            or entry.get("default_model") != model_id
-            or entry.get("discover_models") is not True
-        ):
-            raise UnsafePathError("managed default upstream provider pool is invalid")
-    entries, prior = new.get("custom_providers"), old.get("custom_providers", [])
-    if (
-        not isinstance(entries, list)
-        or not isinstance(prior, list)
-        or any(not isinstance(e, dict) for e in entries + prior)
-    ):
-        raise UnsafePathError("invalid managed default custom provider list")
-    selected = [e for e in entries if e.get("name") == provider]
-    previous_selected = [e for e in prior if e.get("name") == provider]
-    if len(selected) != 1 or len(previous_selected) > 1:
-        raise UnsafePathError("ambiguous managed default upstream provider")
-    selected_fields = {"base_url", "api", "api_key", "api_mode", "discover_models"}
-    if (
-        strip(selected[0], selected_fields)
-        != strip(
-            previous_selected[0] if previous_selected else {"name": provider},
-            selected_fields,
-        )
-        or selected[0].get("base_url") != url
-        or selected[0].get("api_key") != sentinel
-        or selected[0].get("api_mode") != mode
-        or selected[0].get("discover_models") is not True
-        or ("api" in selected[0] and selected[0]["api"] != url)
-    ):
-        raise UnsafePathError("managed default upstream custom provider is invalid")
-    other, previous_other = [e for e in entries if e.get("name") != provider], [
-        e for e in prior if e.get("name") != provider
-    ]
-    if len(other) != len(previous_other):
-        raise UnsafePathError("managed default cannot remove custom providers")
-    for entry, previous in zip(other, previous_other, strict=True):
-        name = str(previous.get("name") or "").strip().lower()
-        fields = set()
-        if name == "custom":
-            fields = {"base_url", "api", "api_key", "api_mode"}
-            if (
-                entry.get("base_url") != url
-                or entry.get("api_key") != sentinel
-                or entry.get("api_mode") != mode
-                or ("api" in entry and entry["api"] != url)
-            ):
-                raise UnsafePathError(
-                    "managed default custom provider is not normalized"
-                )
-        elif (
-            str(previous.get("base_url") or previous.get("api") or "").rstrip("/")
-            == url
-        ):
-            fields = {"api_mode"}
-            if entry.get("api_mode") != mode:
-                raise UnsafePathError(
-                    "managed default existing local route has wrong protocol"
-                )
-        if strip(entry, fields) != strip(previous, fields):
-            raise UnsafePathError(
-                "managed default cannot change unrelated custom provider options"
-            )
-
-
-def _rollback_managed_default_anchors(
-    hermes_dir: str, hash_file: str, state_file: str, state_data: dict
-) -> None:
-    journal = state_data["managed_default"]
-    _write_hash(os.path.join(hermes_dir, ".config-hash"), journal["original_compat"])
-    _write_hash(hash_file, journal["original_strict"])
-    if "files" in state_data:
-        state_data["files"][".config-hash"]["sealed"] = _inode_metadata(
-            os.stat(os.path.join(hermes_dir, ".config-hash"), follow_symlinks=False)
-        )
-    _write_restart_state(state_file, state_data, create=False)
-
-
-def _managed_default_json_object(pairs: list) -> dict:
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate managed default JSON field")
-        result[key] = value
-    return result
-
-
-def write_managed_default(expected: str, encoded: bytes) -> str:
-    if not re.fullmatch(r"[0-9a-f]{64}", expected):
-        raise UnsafePathError("managed default requires valid expected config SHA-256")
-    try:
-        payload = json.loads(encoded, object_pairs_hook=_managed_default_json_object)
-    except (ValueError, UnicodeError) as exc:
-        raise UnsafePathError("invalid managed default request") from exc
-    fields = {
-        "local_uploader",
-        "config_base64",
-    }
-    if (
-        not isinstance(payload, dict)
-        or set(payload) != fields
-        or any(not isinstance(payload[k], str) for k in fields - {"local_uploader"})
-        or not isinstance(payload["local_uploader"], dict)
-    ):
-        raise UnsafePathError("invalid managed default request fields")
-    _managed_default_uploader(payload["local_uploader"])
-    replacement = _decode_bounded_base64(
-        payload.pop("config_base64"), MAX_CONFIG_INPUT_BYTES, "managed config"
-    )
-    payload["replacement"] = replacement
-    hermes_dir, hash_file, state_file = (
-        HERMES_MANAGED_DEFAULT_DIR,
-        HERMES_MANAGED_DEFAULT_HASH,
-        HERMES_RESTART_STATE_FILE,
-    )
-    seal_restart(
-        hermes_dir,
-        hash_file,
-        state_file,
-        purpose="managed-default",
-        expected_config_sha256=expected,
-        managed_payload=payload,
-    )
-    state_data = _load_restart_state(state_file)
-    journal = state_data["managed_default"]
-    config_path = os.path.join(hermes_dir, "config.yaml")
-    original, snapshot = _read_text(config_path, MAX_CONFIG_INPUT_BYTES)
-    journal["original_config_base64"] = base64.b64encode(original.encode()).decode()
-    state_data["phase"] = "managed-default-writing"
-    _write_restart_state(state_file, state_data, create=False)
-    try:
-        _atomic_replace(
-            config_path,
-            replacement,
-            expected=snapshot,
-            mode=0o444,
-            uid=os.geteuid(),
-            gid=os.getegid(),
-        )
-        refresh_hashes(hermes_dir, hash_file, "both")
-        _record_current_sealed_inodes(
-            state_file, hermes_dir, ("config.yaml", ".config-hash")
-        )
-        if _read_text(config_path, MAX_CONFIG_INPUT_BYTES)[0].encode() != replacement:
-            raise UnsafePathError("managed default config readback failed")
-        state_data = _load_restart_state(state_file)
-        state_data["managed_default"]["config_sha256"] = hashlib.sha256(
-            replacement
-        ).hexdigest()
-        state_data["managed_default"]["env_sha256"] = hashlib.sha256(
-            _read_text(os.path.join(hermes_dir, ".env"), MAX_ENV_BYTES)[0].encode()
-        ).hexdigest()
-        state_data["phase"] = "managed-default-prepared"
-        _write_restart_state(state_file, state_data, create=False)
-        return str(state_data["mutation_lock_token"])
-    except Exception:
-        # Failed writes restore the authenticated old bytes and original anchors.
-        # A killed process keeps the protected journal and frozen namespace.
-        state_data = _load_restart_state(state_file)
-        current = _read_text(config_path, MAX_CONFIG_INPUT_BYTES)[1]
-        _atomic_replace(
-            config_path,
-            original.encode(),
-            expected=current,
-            mode=0o444,
-            uid=os.geteuid(),
-            gid=os.getegid(),
-        )
-        _record_current_sealed_inodes(state_file, hermes_dir, ("config.yaml",))
-        state_data = _load_restart_state(state_file)
-        _rollback_managed_default_anchors(hermes_dir, hash_file, state_file, state_data)
-        _restore_restart_seal(state_file, verify_hash=False)
-        raise
-
-
-def inspect_managed_default_transaction(token: str) -> dict:
-    state = _load_restart_state(HERMES_RESTART_STATE_FILE)
-    lock_path = os.path.join(
-        os.path.dirname(HERMES_RESTART_STATE_FILE), "hermes-config-mutation.lock"
-    )
-    lock_fd, owner = _read_mutation_lock(lock_path)
-    os.close(lock_fd)
-    if owner.get("token") != token or state.get("mutation_lock_path") != lock_path:
-        raise UnsafePathError("managed default mutation lock changed")
-    if (
-        state.get("hermes_dir") != HERMES_MANAGED_DEFAULT_DIR
-        or state.get("hash_file") != HERMES_MANAGED_DEFAULT_HASH
-        or state.get("phase") != "managed-default-prepared"
-        or not secrets.compare_digest(str(state.get("mutation_lock_token", "")), token)
-    ):
-        raise UnsafePathError("managed default transaction requires verified recovery")
-    _verify_strict_hash(HERMES_MANAGED_DEFAULT_DIR, HERMES_MANAGED_DEFAULT_HASH)
-    _verify_compat_hash(
-        HERMES_MANAGED_DEFAULT_HASH,
-        os.path.join(HERMES_MANAGED_DEFAULT_DIR, ".config-hash"),
-    )
-    for name, key, limit in (
-        ("config.yaml", "config_sha256", MAX_CONFIG_INPUT_BYTES),
-        (".env", "env_sha256", MAX_ENV_BYTES),
-    ):
-        text, _ = _read_text(os.path.join(HERMES_MANAGED_DEFAULT_DIR, name), limit)
-        if hashlib.sha256(text.encode()).hexdigest() != state["managed_default"].get(
-            key
-        ):
-            raise UnsafePathError("managed default prepared snapshot changed")
-    return state
-
-
-def mark_managed_default_healthy(token: str) -> None:
-    state = inspect_managed_default_transaction(token)
-    parent = os.getppid()
-    cmd = _read_proc_file(f"{PROC_ROOT}/{parent}/cmdline").split(b"\0")
-    controller = b"/usr/local/lib/nemoclaw/managed-gateway-control.py"
-    if (
-        os.geteuid() != 0
-        or _process_effective_uid(parent) != 0
-        or len(cmd) != 7
-        or cmd[1] != b"-I"
-        or cmd[2] != controller
-        or cmd[3] != b"reload-managed-default"
-        or not re.fullmatch(rb"[0-9a-f]{64}", cmd[4])
-        or cmd[5] != token.encode()
-        or cmd[6] != b""
-    ):
-        raise UnsafePathError(
-            "managed default health receipt requires image-owned root controller"
-        )
-    try:
-        receipt = json.loads(sys.stdin.buffer.read(1025))
-    except (ValueError, UnicodeError) as exc:
-        raise UnsafePathError("invalid managed default health receipt") from exc
-    if (
-        not isinstance(receipt, dict)
-        or set(receipt) != {"gateway_pid", "gateway_start_time"}
-        or type(receipt["gateway_pid"]) is not int
-        or receipt["gateway_pid"] <= 1
-        or not isinstance(receipt["gateway_start_time"], str)
-        or _process_start_time(receipt["gateway_pid"]) != receipt["gateway_start_time"]
-    ):
-        raise UnsafePathError("managed default gateway identity is not live")
-    state["managed_default"]["healthy"] = receipt
-    _write_restart_state(HERMES_RESTART_STATE_FILE, state, create=False)
-
-
-def _managed_default_gateway_is_live(receipt: object) -> bool:
-    if (
-        not isinstance(receipt, dict)
-        or set(receipt) != {"gateway_pid", "gateway_start_time"}
-        or type(receipt["gateway_pid"]) is not int
-        or receipt["gateway_pid"] <= 1
-        or not isinstance(receipt["gateway_start_time"], str)
-        or not re.fullmatch(r"[0-9]+", receipt["gateway_start_time"])
-    ):
-        return False
-    pid = receipt["gateway_pid"]
-    proc_root_fd = -1
-    proc_pid_fd = -1
-    try:
-        proc_root_fd = _open_proc_root()
-        proc_pid_fd = _open_proc_pid(proc_root_fd, pid)
-        pinned_before = os.fstat(proc_pid_fd)
-        # A zombie retains its PID and start time. Read the pinned identity
-        # twice so a dead child or a changed identity cannot authorize unseal.
-        for _ in range(2):
-            raw = _read_proc_pid_file(
-                proc_pid_fd, "stat", f"{PROC_ROOT}/{pid}/stat"
-            )
-            text = raw.decode("utf-8")
-            fields = text[text.rfind(")") + 2 :].split()
-            if (
-                len(fields) <= 19
-                or fields[0] in {"Z", "X", "x"}
-                or _parse_process_start_time(raw) != receipt["gateway_start_time"]
-            ):
-                return False
-        pinned_after = os.fstat(proc_pid_fd)
-        return (
-            pinned_before.st_dev == pinned_after.st_dev
-            and pinned_before.st_ino == pinned_after.st_ino
-        )
-    except (OSError, UnsafePathError, UnicodeDecodeError):
-        return False
-    finally:
-        if proc_pid_fd >= 0:
-            os.close(proc_pid_fd)
-        if proc_root_fd >= 0:
-            os.close(proc_root_fd)
-
-
-def finish_managed_default(token: str) -> None:
-    state = inspect_managed_default_transaction(token)
-    receipt = state["managed_default"].get("healthy")
-    if not _managed_default_gateway_is_live(receipt):
-        raise UnsafePathError(
-            "managed default requires live authenticated reload health receipt"
-        )
-    refresh_hashes(
-        HERMES_MANAGED_DEFAULT_DIR,
-        HERMES_MANAGED_DEFAULT_HASH,
-        "both",
-        mcp_transition="apply",
-    )
-    _record_current_sealed_inodes(
-        HERMES_RESTART_STATE_FILE, HERMES_MANAGED_DEFAULT_DIR, (".config-hash",)
-    )
-    state = _load_restart_state(HERMES_RESTART_STATE_FILE)
-    state["phase"] = "sealed"
-    state.pop("managed_default")
-    _write_restart_state(HERMES_RESTART_STATE_FILE, state, create=False)
-    unseal_restart(HERMES_MANAGED_DEFAULT_DIR, HERMES_RESTART_STATE_FILE)
-
-
-# ── Fixed API-profile contract ───────────────────────────────────
-#
-# The `api` profile is image-owned and served by a dedicated gateway process
-# running as the `hermesapi` user (never the sandbox or gateway uid). The
-# profile home lives outside /sandbox/.hermes so the api runtime uid never
-# enters the default profile's tree:
-#
-#   /sandbox/.hermes-api/               root:root    0711 (traverse only)
-#   /sandbox/.hermes-api/profiles/      root:root    0711 (traverse only)
-#   .../profiles/api/                   sandbox:api  3770 (sticky+setgid)
-#   config.yaml, .env, SOUL.md          sandbox:api  0640 (admin writes,
-#   skills/                             sandbox:api  2750    runtime reads)
-#   .config-hash, .clawshell-tool-policy.json
-#                                       root:api     0440 (guard writes only)
-#   anchor + record                     under root-owned /sandbox/.nemoclaw
-#
-# The anchor pins the fixed policy digest and the structural contract (owner,
-# group, mode, directory identity). It deliberately does not pin config.yaml
-# or .env content: the default-side operator legitimately modifies them, and
-# --expected-config-sha256 on write-config is a compare-and-swap precondition,
-# not a trust baseline. Directory identity is pinned by inode alone: st_dev
-# changes when the container's overlay filesystem is remounted across a
-# sandbox stop/start, while st_ino survives and still catches replacement.
-
-HERMES_API_PROFILE_DIR = "/sandbox/.hermes-api/profiles/api"
-HERMES_API_ANCHOR_FILE = "/sandbox/.nemoclaw/hermes-api.config-hash"
-HERMES_API_RECORD_FILE = "/sandbox/.nemoclaw/hermes-api-profile.json"
-HERMES_API_STATE_FILE = "/run/nemoclaw/hermes-api-restart-seal.json"
-HERMES_API_INTERNAL_PORT = 18699
-HERMES_API_OWNER_UID = 0
-HERMES_API_OWNER_GID = 0
-HERMES_API_POLICY_VERSION = "clawshell-api-minimal-v1"
-HERMES_API_POLICY_BYTES = (
-    json.dumps(
-        {
-            "version": HERMES_API_POLICY_VERSION,
-            "allow": ["core.chat"],
-            "optional_allow": ["sandbox-file-uploader"],
-            "deny": [
-                "terminal",
-                "browser",
-                "delegation",
-                "subagent",
-                "cron",
-                "memory.write",
-                "arbitrary_mcp",
-                "unlisted_skills",
-            ],
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    + "\n"
-).encode("utf-8")
-# The stock Hermes default soul (hermes_cli/default_soul.py DEFAULT_SOUL_MD),
-# the same text the image writes to /sandbox/.hermes/SOUL.md. Duplicated here
-# because the guard seals the api profile before the gateway ever runs — and
-# the runtime must never own it, or the api agent could rewrite its own soul.
-# The image build asserts these bytes equal the installed DEFAULT_SOUL_MD.
-HERMES_API_SOUL_BYTES = (
-    "You are Hermes Agent, built by Nous Research. Be direct: match the length "
-    "of your reply to the weight of the ask \u2014 a one-line question gets a "
-    "one-line answer, and finished work gets a short report of what changed, "
-    "what's verified, and what's left, never a replay of the process. No "
-    "filler (\"Great question,\" \"I'd be happy to\"), no restating the "
-    "request back, no re-summarizing what you already said, no narrating tool "
-    "calls the user can see. Plain claims over adjectives; when unsure, say so "
-    "plainly. Agree because it's right, not because the user said it. Depth is "
-    "earned \u2014 give it when the user asks for detail, teaches, or the "
-    "stakes demand it, not by default.\n"
-).encode("utf-8")
-# Earlier generations of the auto-seeded default soul that NemoClaw images
-# sealed into api profiles. Hermes >= 0.21 treats them as legacy templates and
-# rewrites SOUL.md in place on every home init; the api runtime cannot write
-# the admin-owned file, so home init fails and every api request errors. The
-# guard (admin side) upgrades only these exact texts; anything else is
-# operator content and is never touched. The image build asserts Hermes still
-# classifies each of them as a legacy template.
-HERMES_API_LEGACY_SOUL_TEXTS = (
-    "You are Hermes Agent, an intelligent AI assistant created by Nous Research. "
-    "You are helpful, knowledgeable, and direct. You assist users with a wide "
-    "range of tasks including answering questions, writing and editing code, "
-    "analyzing information, creative work, and executing actions via your "
-    "tools. You communicate clearly, admit uncertainty when appropriate, and "
-    "prioritize being genuinely useful over being verbose unless otherwise "
-    "directed below. Be targeted and efficient in your exploration and "
-    "investigations.",
-)
-HERMES_API_SOUL_MIGRATION_MAX_BYTES = 4096
-
-
-def _api_soul_is_legacy_default(data: bytes) -> bool:
-    """Mirror Hermes' legacy-template normalization for the known seeds."""
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return False
-    normalized = (
-        text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff").strip()
-    )
-    return normalized in HERMES_API_LEGACY_SOUL_TEXTS
-
-
-HERMES_API_CONFIG_TEMPLATE = (
-    "# Managed by NemoClaw — Hermes api profile (image-owned contract)\n"
-    "platforms:\n"
-    "  api_server:\n"
-    "    enabled: true\n"
-    "    extra:\n"
-    f"      port: {HERMES_API_INTERNAL_PORT}\n"
-    "      host: 127.0.0.1\n"
-    "platform_toolsets:\n"
-    "  api_server:\n"
-    "    - file\n"
-    "model:\n"
-    "  default: hermes-agent\n"
-)
-
-# The dashboard seeder mirrors the api profile's config into the dashboard
-# profile and refuses when the gateway's managed sections diverge from the
-# image policy. The api profile therefore carries those sections verbatim:
-# policy parity is part of the sealed contract, not caller-controlled bytes.
-HERMES_MANAGED_POLICY_PATH = "/usr/local/share/nemoclaw/hermes-managed-policy.json"
-
-
-def _api_managed_sections() -> dict:
-    """Return the image policy's managed top-level config sections.
-
-    Fails closed when the managed policy is unreadable or structurally
-    unexpected — bootstrap and write-config cannot seal a profile whose
-    policy parity cannot be proven.
-    """
-    try:
-        with open(HERMES_MANAGED_POLICY_PATH, "r", encoding="utf-8") as handle:
-            policy = json.load(handle)
-        managed_paths = policy["managed_paths"]
-        config = policy["config"]
-        if not isinstance(managed_paths, list) or not isinstance(config, dict):
-            raise ValueError("managed policy shape is unexpected")
-        sections: dict = {}
-        for path in managed_paths:
-            top = str(path).split(".", 1)[0]
-            sections[top] = copy.deepcopy(config[top])
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise UnsafePathError(
-            f"managed policy is unavailable for the api profile: {exc}"
-        ) from exc
-    return sections
-
-
-def _api_config_bytes() -> bytes:
-    """Render the api profile config: fixed template plus managed sections."""
-    return (
-        HERMES_API_CONFIG_TEMPLATE
-        + yaml.safe_dump(_api_managed_sections(), sort_keys=True)
-    ).encode("utf-8")
-
-
-def _api_overlay_managed_sections(config_bytes: bytes) -> bytes:
-    """Pin the managed policy sections inside a caller-supplied api config.
-
-    The caller owns model routing and providers; the image owns the managed
-    policy posture. Overwriting those sections here keeps the api profile
-    sealed against policy weakening regardless of the submitted document.
-    """
-    try:
-        text = config_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise UnsafePathError("refusing non-UTF-8 Hermes api config input") from exc
-    try:
-        document = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise UnsafePathError("refusing malformed Hermes api config input") from exc
-    if not isinstance(document, dict):
-        raise UnsafePathError("refusing non-mapping Hermes api config input")
-    document.update(_api_managed_sections())
-    rendered = yaml.safe_dump(document, sort_keys=False, allow_unicode=True)
-    header = "# Managed by NemoClaw — Hermes api profile (image-owned contract)\n"
-    return (header + rendered).encode("utf-8")
-
-
-def _api_identities() -> tuple[int, int, int]:
-    """Return (admin_uid, admin_gid, api_gid) for the api profile contract.
-
-    The admin identity is the `sandbox` user (the default-side operator); the
-    api group scopes the dedicated `hermesapi` runtime's read access.
-    """
-    try:
-        admin = pwd.getpwnam("sandbox")
-        api_group = grp.getgrnam("api")
-    except KeyError as exc:
-        raise UnsafePathError(f"missing api profile identity: {exc}") from exc
-    return admin.pw_uid, admin.pw_gid, api_group.gr_gid
-
-
-def _api_contract_checks() -> list[tuple[str, int, int, int, bool]]:
-    """(path, uid, gid, mode, is_dir) entries for the fixed api contract."""
-    admin_uid, admin_gid, api_gid = _api_identities()
-    api_dir = HERMES_API_PROFILE_DIR
-    profiles_dir = os.path.dirname(api_dir)
-    api_root = os.path.dirname(profiles_dir)
-    return [
-        (api_root, HERMES_API_OWNER_UID, HERMES_API_OWNER_GID, 0o711, True),
-        (profiles_dir, HERMES_API_OWNER_UID, HERMES_API_OWNER_GID, 0o711, True),
-        (api_dir, admin_uid, api_gid, 0o3770, True),
-        (os.path.join(api_dir, "config.yaml"), admin_uid, api_gid, 0o640, False),
-        (os.path.join(api_dir, ".env"), admin_uid, api_gid, 0o640, False),
-        # The agent-design surface is admin-owned too: the default side edits
-        # SOUL.md and installs skills, while the api runtime group can only
-        # read them. skills/ keeps setgid so admin-added skill files stay
-        # group-readable for the runtime.
-        (os.path.join(api_dir, "SOUL.md"), admin_uid, api_gid, 0o640, False),
-        (os.path.join(api_dir, "skills"), admin_uid, api_gid, 0o2750, True),
-        (
-            os.path.join(api_dir, ".clawshell-tool-policy.json"),
-            HERMES_API_OWNER_UID,
-            api_gid,
-            0o440,
-            False,
-        ),
-        (os.path.join(api_dir, ".config-hash"), HERMES_API_OWNER_UID, api_gid, 0o440, False),
-        (HERMES_API_ANCHOR_FILE, HERMES_API_OWNER_UID, api_gid, 0o440, False),
-        (HERMES_API_RECORD_FILE, HERMES_API_OWNER_UID, api_gid, 0o440, False),
-    ]
-
-
-def _lstat_no_follow(path: str) -> os.stat_result:
-    try:
-        return os.lstat(path)
-    except OSError as exc:
-        raise UnsafePathError(
-            f"refusing unsafe api profile path {path}: {exc}"
-        ) from exc
-
-
-def _verify_api_contract() -> dict[str, object]:
-    """Verify the api profile structure, anchor, and record. Fail closed."""
-    api_dir_stat: os.stat_result | None = None
-    for path, uid, gid, mode, is_dir in _api_contract_checks():
-        st = _lstat_no_follow(path)
-        if is_dir:
-            if not stat.S_ISDIR(st.st_mode):
-                raise UnsafePathError(f"refusing non-directory api profile path: {path}")
-        else:
-            _validate_regular(path, st)
-        if st.st_uid != uid or st.st_gid != gid:
-            raise UnsafePathError(f"refusing mis-owned api profile path: {path}")
-        if stat.S_IMODE(st.st_mode) != mode:
-            raise UnsafePathError(f"refusing mis-moded api profile path: {path}")
-        if path == HERMES_API_PROFILE_DIR:
-            api_dir_stat = st
-
-    record_text, _record_snapshot = _read_text(HERMES_API_RECORD_FILE, MAX_HASH_BYTES * 4)
-    try:
-        record = json.loads(record_text)
-    except json.JSONDecodeError as exc:
-        raise UnsafePathError("refusing malformed api profile record") from exc
-    if not isinstance(record, dict) or record.get("version") != 1:
-        raise UnsafePathError("refusing unsupported api profile record")
-    if record.get("profile_dir") != HERMES_API_PROFILE_DIR:
-        raise UnsafePathError("refusing api profile record for a different directory")
-    if api_dir_stat is None or record.get("dir_ino") != api_dir_stat.st_ino:
-        raise UnsafePathError("api profile directory identity does not match its record")
-    policy_sha = record.get("policy_sha256")
-    if not isinstance(policy_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", policy_sha):
-        raise UnsafePathError("refusing malformed api profile policy digest")
-    if not secrets.compare_digest(
-        policy_sha, hashlib.sha256(HERMES_API_POLICY_BYTES).hexdigest()
-    ):
-        raise UnsafePathError("api profile record does not pin the fixed tool policy")
-
-    anchor_text_value, _anchor_snapshot = _read_text(HERMES_API_ANCHOR_FILE, MAX_HASH_BYTES)
-    policy_path = os.path.join(HERMES_API_PROFILE_DIR, ".clawshell-tool-policy.json")
-    expected_anchor_prefix = f"{policy_sha}  {policy_path}\n"
-    if not anchor_text_value.startswith(expected_anchor_prefix):
-        raise UnsafePathError("refusing malformed Hermes api profile anchor")
-    policy_file = _open_regular(policy_path)
-    try:
-        policy_bytes = policy_file.read_bytes(MAX_CONFIG_INPUT_BYTES)
-    finally:
-        policy_file.close()
-    if not secrets.compare_digest(
-        hashlib.sha256(policy_bytes).hexdigest(), policy_sha
-    ):
-        raise UnsafePathError("api profile policy drifted from its anchor")
-    return record
-
-
-def _api_env_key(env_path: str) -> str | None:
-    try:
-        text, _snapshot = _read_text(env_path, MAX_ENV_BYTES)
-    except (UnsafePathError, FileNotFoundError):
-        return None
-    key = _first_env_assignment_value(text, "API_SERVER_KEY")
-    if key and _is_generated_api_server_key(key):
-        return key
-    return None
-
-
-# Image groups whose directories the root guard writes or re-modes.
-MANAGED_RUNTIME_GROUPS = ("sandbox", "api")
-
-
-def _join_managed_runtime_groups() -> None:
-    """Keep root guard writes working without CAP_DAC_OVERRIDE/CAP_FSETID.
-
-    Some runtimes (OpenShell 0.0.92 with podman) drop CAP_DAC_OVERRIDE and
-    CAP_FSETID from every sandbox, so root is held to ordinary permission
-    bits. Two guard steps then fail: creating or renaming entries in a
-    directory root neither owns nor shares a group with (profiles/api/ is
-    sandbox:api 3770; a restored /sandbox/.hermes is sandbox:sandbox 3770),
-    and fchmod() of a setgid mode on such a directory, which the kernel
-    silently strips to a non-setgid mode. Joining the image's sandbox and api
-    groups gives the guard the group access those directories already grant
-    to their runtimes, and keeps setgid bits through fchmod(). It never
-    grants more than root holds with CAP_DAC_OVERRIDE. Without CAP_SETGID
-    the guard keeps its old behavior: it works where root still has
-    CAP_DAC_OVERRIDE and fails closed on the first denied write otherwise.
-    """
-    if os.geteuid() != 0:
-        return
-    groups = list(os.getgroups())
-    for name in MANAGED_RUNTIME_GROUPS:
-        try:
-            gid = grp.getgrnam(name).gr_gid
-        except KeyError:
-            continue
-        if gid != os.getegid() and gid not in groups:
-            groups.append(gid)
-    if groups == list(os.getgroups()):
-        return
-    try:
-        os.setgroups(groups)
-    except PermissionError:
-        # Keep going: root may still hold CAP_DAC_OVERRIDE. Name the cause, or
-        # a later stripped setgid mode or EACCES would point elsewhere.
-        print(
-            "[security] could not join the managed sandbox/api groups "
-            "(setgroups denied); continuing without group access, so root "
-            "writes need CAP_DAC_OVERRIDE and CAP_FSETID",
-            file=sys.stderr,
-        )
-
-
-def _api_ensure_dir(path: str, mode: int, uid: int, gid: int) -> None:
-    try:
-        fd = _open_directory(path)
-    except FileNotFoundError:
-        try:
-            os.mkdir(path, 0o700)
-        except PermissionError as exc:
-            # /sandbox belongs to the sandbox user, so root can only create
-            # /sandbox/.hermes-api while it holds CAP_DAC_OVERRIDE. The image
-            # pre-creates the root-owned chain so the volume copy-up supplies
-            # it; a volume populated by an older image lacks it.
-            raise UnsafePathError(
-                f"cannot create api profile directory {path} without "
-                "CAP_DAC_OVERRIDE; the sandbox image must pre-create the "
-                "root-owned /sandbox/.hermes-api chain (recreate the sandbox "
-                "from a current image)"
-            ) from exc
-        fd = _open_directory(path)
-    try:
-        os.fchown(fd, uid, gid)
-        if stat.S_IMODE(os.fstat(fd).st_mode) != mode:
-            # Directories need traversal; the API gid reads admin-owned design
-            # files and creates runtime state under the sticky profile directory.
-            # codeql[py/overly-permissive-file]
-            os.fchmod(fd, mode)
-    finally:
-        os.close(fd)
-
-
-def _api_write_file(path: str, data: bytes, mode: int, uid: int, gid: int) -> None:
-    try:
-        opened = _open_regular(path)
-    except (FileNotFoundError, UnsafePathError):
-        opened = None
-    if opened is None:
-        _atomic_replace(path, data, expected=None, mode=mode, uid=uid, gid=gid)
-        return
-    try:
-        snapshot = opened.snapshot
-    finally:
-        opened.close()
-    _atomic_replace(path, data, expected=snapshot, mode=mode, uid=uid, gid=gid)
-
-
-def _api_compat_hash_text(api_dir: str) -> str:
-    config_path = os.path.join(api_dir, "config.yaml")
-    env_path = os.path.join(api_dir, ".env")
-    config_text, _config_snapshot = _read_text(config_path, MAX_CONFIG_INPUT_BYTES)
-    mcp_digest = _canonical_mcp_servers_digest(config_text)
-    config_file = _open_regular(config_path)
-    try:
-        config_digest = hashlib.sha256(
-            config_file.read_bytes(MAX_CONFIG_INPUT_BYTES)
-        ).hexdigest()
-    finally:
-        config_file.close()
-    env_file = _open_regular(env_path)
-    try:
-        env_digest = hashlib.sha256(env_file.read_bytes(MAX_ENV_BYTES)).hexdigest()
-    finally:
-        env_file.close()
-    return (
-        f"{config_digest}  {config_path}\n"
-        f"{env_digest}  {env_path}\n"
-        f"# nemoclaw-hermes-mcp-state-v1 intended={mcp_digest} applied={mcp_digest}\n"
-    )
-
-
-def _api_ensure_design_surface(admin_uid: int, api_gid: int) -> None:
-    """Bring the admin-owned design files up to the sealed contract.
-
-    SOUL.md and skills/ shape what the api agent is; they must stay
-    admin-owned so the hermesapi runtime can read but never edit them.
-    Profiles sealed before this contract existed carry runtime-owned copies:
-    their content is adopted (the operator reviews it anyway) while ownership
-    and mode are restored. Missing entries are created — SOUL.md from the
-    stock default, skills/ as an empty setgid dir. A non-regular SOUL.md
-    (symlink, fifo) is never followed or rewritten — it fails closed.
-    """
-    api_dir = HERMES_API_PROFILE_DIR
-    soul_path = os.path.join(api_dir, "SOUL.md")
-    skills_dir = os.path.join(api_dir, "skills")
-    try:
-        soul_stat = os.lstat(soul_path)
-    except FileNotFoundError:
-        soul_stat = None
-    if soul_stat is None:
-        _api_write_file(soul_path, HERMES_API_SOUL_BYTES, 0o640, admin_uid, api_gid)
-    elif not stat.S_ISREG(soul_stat.st_mode):
-        raise UnsafePathError("refusing non-regular api profile SOUL.md")
-    else:
-        # Pre-contract files were runtime-owned. Open without following a
-        # replacement symlink or waiting for a FIFO before checking the inode.
-        fd = os.open(
-            soul_path, os.O_RDONLY | os.O_NONBLOCK | _no_follow_flag() | _cloexec_flag()
-        )
-        try:
-            opened_stat = os.fstat(fd)
-            if not stat.S_ISREG(opened_stat.st_mode) or (
-                opened_stat.st_dev, opened_stat.st_ino
-            ) != (soul_stat.st_dev, soul_stat.st_ino):
-                raise UnsafePathError("api design file changed during ownership repair")
-            os.fchown(fd, admin_uid, api_gid)
-            # The API gid can read SOUL.md, but only the admin uid can write it.
-            # codeql[py/overly-permissive-file]
-            os.fchmod(fd, 0o640)
-            # Snapshot the exact bytes that are classified. The replacement
-            # checks this snapshot, so any edit after the read, including an
-            # in-place write that keeps the inode, is refused rather than
-            # overwritten.
-            read_stat = os.fstat(fd)
-            legacy_default = (
-                read_stat.st_size <= HERMES_API_SOUL_MIGRATION_MAX_BYTES
-                and _api_soul_is_legacy_default(
-                    os.read(fd, HERMES_API_SOUL_MIGRATION_MAX_BYTES + 1)
-                )
-            )
-            classified = FileSnapshot.from_stat(read_stat)
-            if legacy_default and not _same_snapshot(os.fstat(fd), classified):
-                raise UnsafePathError("api profile SOUL.md changed during legacy default migration")
-        finally:
-            os.close(fd)
-        if legacy_default:
-            _atomic_replace(
-                soul_path,
-                HERMES_API_SOUL_BYTES,
-                expected=classified,
-                mode=0o640,
-                uid=admin_uid,
-                gid=api_gid,
-            )
-    _api_ensure_dir(skills_dir, 0o2750, admin_uid, api_gid)
-    # Skills installed before the contract change remain runtime-owned inside
-    # the now admin-owned dir; re-own the whole tree so installed skill
-    # content is read-only to the api runtime as well. Path-based traversal
-    # would let the runtime uid rename an enumerated ancestor and redirect the
-    # root-owned repair outside the profile, so every lookup stays relative
-    # to a pinned directory descriptor.
-    skills_fd = os.open(
-        skills_dir,
-        os.O_RDONLY | _directory_flag() | _no_follow_flag() | _cloexec_flag(),
-    )
-    try:
-        _api_reown_design_tree(skills_fd, admin_uid, api_gid)
-    finally:
-        os.close(skills_fd)
-
-
-def _api_reown_design_tree(dir_fd: int, admin_uid: int, api_gid: int) -> None:
-    for name in os.listdir(dir_fd):
-        try:
-            entry_stat = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            continue
-        # lchown never follows the final component, so a symlink planted
-        # by the runtime uid cannot redirect the ownership repair.
-        if stat.S_ISLNK(entry_stat.st_mode):
-            os.chown(
-                name,
-                admin_uid,
-                api_gid,
-                dir_fd=dir_fd,
-                follow_symlinks=False,
-            )
-            continue
-        if not (stat.S_ISREG(entry_stat.st_mode) or stat.S_ISDIR(entry_stat.st_mode)):
-            raise UnsafePathError("refusing special file in api skills tree")
-        fd = os.open(
-            name,
-            os.O_RDONLY | os.O_NONBLOCK | _no_follow_flag() | _cloexec_flag(),
-            dir_fd=dir_fd,
-        )
-        try:
-            opened_stat = os.fstat(fd)
-            if stat.S_IFMT(opened_stat.st_mode) != stat.S_IFMT(entry_stat.st_mode) or (
-                opened_stat.st_dev, opened_stat.st_ino
-            ) != (
-                entry_stat.st_dev, entry_stat.st_ino
-            ):
-                raise UnsafePathError("api design entry changed during ownership repair")
-            os.fchown(fd, admin_uid, api_gid)
-            # Installed skills are readable by the API gid and writable only by admin.
-            # codeql[py/overly-permissive-file]
-            os.fchmod(fd, 0o750 if stat.S_ISDIR(opened_stat.st_mode) else 0o640)
-            if stat.S_ISDIR(opened_stat.st_mode):
-                _api_reown_design_tree(fd, admin_uid, api_gid)
-        finally:
-            os.close(fd)
-
-
-def _seal_api_profile(admin_uid: int, api_gid: int) -> None:
-    """(Re)write the complete api profile contract with a fresh key.
-
-    Never adopts surviving file content: the profile is re-sealed from the
-    fixed template and a newly minted API_SERVER_KEY.
-    """
-    api_dir = HERMES_API_PROFILE_DIR
-    profiles_dir = os.path.dirname(api_dir)
-    api_root = os.path.dirname(profiles_dir)
-    _api_ensure_dir(api_root, 0o711, HERMES_API_OWNER_UID, HERMES_API_OWNER_GID)
-    _api_ensure_dir(profiles_dir, 0o711, HERMES_API_OWNER_UID, HERMES_API_OWNER_GID)
-    _api_ensure_dir(api_dir, 0o3770, admin_uid, api_gid)
-
-    config_path = os.path.join(api_dir, "config.yaml")
-    env_path = os.path.join(api_dir, ".env")
-    policy_path = os.path.join(api_dir, ".clawshell-tool-policy.json")
-    compat_path = os.path.join(api_dir, ".config-hash")
-
-    _api_write_file(
-        config_path,
-        _api_config_bytes(),
-        0o640,
-        admin_uid,
-        api_gid,
-    )
-    api_key = secrets.token_hex(32)
-    _api_write_file(
-        env_path, f"API_SERVER_KEY={api_key}\n".encode("utf-8"), 0o640, admin_uid, api_gid
-    )
-    _api_write_file(
-        policy_path, HERMES_API_POLICY_BYTES, 0o440, HERMES_API_OWNER_UID, api_gid
-    )
-    _api_write_file(
-        compat_path,
-        _api_compat_hash_text(api_dir).encode("utf-8"),
-        0o440,
-        HERMES_API_OWNER_UID,
-        api_gid,
-    )
-    _api_ensure_design_surface(admin_uid, api_gid)
-
-    policy_sha = hashlib.sha256(HERMES_API_POLICY_BYTES).hexdigest()
-    anchor_text_value = (
-        f"{policy_sha}  {policy_path}\n"
-        f"# nemoclaw-hermes-api-anchor-v1 profile={api_dir}\n"
-    )
-    _api_write_file(
-        HERMES_API_ANCHOR_FILE,
-        anchor_text_value.encode("utf-8"),
-        0o440,
-        HERMES_API_OWNER_UID,
-        api_gid,
-    )
-    dir_stat = _lstat_no_follow(api_dir)
-    record = {
-        "version": 1,
-        "profile_dir": api_dir,
-        "dir_ino": dir_stat.st_ino,
-        "policy_sha256": policy_sha,
-    }
-    _api_write_file(
-        HERMES_API_RECORD_FILE,
-        (json.dumps(record, sort_keys=True) + "\n").encode("utf-8"),
-        0o440,
-        HERMES_API_OWNER_UID,
-        api_gid,
-    )
-    _verify_api_contract()
-
-
-def verify_api_profile() -> None:
-    """Read-only verification of the api profile contract. Fails closed.
-
-    The api runtime supervisor runs this before launching the dedicated
-    gateway and on every respawn: a drifted anchor, replaced path, missing
-    key, or interrupted config-write journal must never yield a running api
-    process. Recovery belongs to the next write-config transaction, which
-    re-enters through _recover_api_config_write.
-    """
-    _verify_api_contract()
-    env_path = os.path.join(HERMES_API_PROFILE_DIR, ".env")
-    if _api_env_key(env_path) is None:
-        raise UnsafePathError(
-            "refusing api profile without a readable generated API_SERVER_KEY"
-        )
-    if os.path.exists(HERMES_API_STATE_FILE):
-        raise UnsafePathError(
-            "refusing api runtime start with an interrupted config transaction"
-        )
-    print("verified=1")
-
-
-def normalize_api_profile() -> None:
-    """Restore the design-surface contract, then verify. Root-only.
-
-    The api runtime supervisor calls this instead of a bare verify before
-    every launch and respawn: admin edits land through ordinary file writes
-    and can drop the pinned owner/mode (umask 644, a replaced skills file),
-    so respawns repair the structure before asserting it. Sealed bytes —
-    the policy, anchor, record — are still only verified, never rewritten.
-    """
-    if os.geteuid() != HERMES_API_OWNER_UID or os.getegid() != HERMES_API_OWNER_GID:
-        raise UnsafePathError(
-            "normalize-api-profile requires the privileged executor identity"
-        )
-    if not os.path.isdir(HERMES_API_PROFILE_DIR):
-        raise UnsafePathError("api profile is not provisioned")
-    admin_uid, _admin_gid, api_gid = _api_identities()
-    _api_ensure_design_surface(admin_uid, api_gid)
-    _verify_api_contract()
-    env_path = os.path.join(HERMES_API_PROFILE_DIR, ".env")
-    if _api_env_key(env_path) is None:
-        raise UnsafePathError(
-            "refusing api profile without a readable generated API_SERVER_KEY"
-        )
-    if os.path.exists(HERMES_API_STATE_FILE):
-        raise UnsafePathError(
-            "refusing api runtime start with an interrupted config transaction"
-        )
-    print("normalized=1")
-
-
-def bootstrap_api_profile() -> None:
-    """Create or verify the fixed image-owned api profile. Root-only."""
-    if os.geteuid() != HERMES_API_OWNER_UID or os.getegid() != HERMES_API_OWNER_GID:
-        raise UnsafePathError(
-            "bootstrap-api-profile requires the privileged executor identity"
-        )
-    admin_uid, _admin_gid, api_gid = _api_identities()
-
-    anchor_present = os.path.exists(HERMES_API_ANCHOR_FILE) and os.path.exists(
-        HERMES_API_RECORD_FILE
-    )
-    profile_present = os.path.isdir(HERMES_API_PROFILE_DIR) and not os.path.islink(
-        HERMES_API_PROFILE_DIR
-    )
-    if anchor_present and profile_present:
-        # Design files predate the sealed contract on older profiles; restore
-        # their admin ownership before verifying so the upgrade does not fail
-        # closed on entries the runtime used to own.
-        _api_ensure_design_surface(admin_uid, api_gid)
-        # Verified retry: the structure must match the sealed contract exactly;
-        # drift fails closed rather than re-sealing over a live anchor.
-        _verify_api_contract()
-        if _api_env_key(os.path.join(HERMES_API_PROFILE_DIR, ".env")) is None:
-            # The key was lost without anchor drift; re-mint it in place.
-            api_key = secrets.token_hex(32)
-            env_path = os.path.join(HERMES_API_PROFILE_DIR, ".env")
-            _api_write_file(
-                env_path,
-                f"API_SERVER_KEY={api_key}\n".encode("utf-8"),
-                0o640,
-                admin_uid,
-                api_gid,
-            )
-            _api_write_file(
-                os.path.join(HERMES_API_PROFILE_DIR, ".config-hash"),
-                _api_compat_hash_text(HERMES_API_PROFILE_DIR).encode("utf-8"),
-                0o440,
-                HERMES_API_OWNER_UID,
-                api_gid,
-            )
-        print("verified=1")
-        return
-
-    # Missing anchor (rebuild remnant), missing profile with a stale anchor,
-    # or first boot: re-seal from scratch with a fresh key. Surviving file
-    # content is never adopted.
-    _seal_api_profile(admin_uid, api_gid)
-    print("bootstrapped=1")
-
-
-def _recover_api_config_write(state_file: str) -> None:
-    state_data = _load_restart_state(state_file)
-    phase = str(state_data.get("phase", ""))
-    if not phase.startswith("config-write"):
-        raise UnsafePathError(
-            f"refusing unsupported api transaction phase: {phase or 'unknown'}"
-        )
-    write_state = state_data.get("config_write")
-    if not isinstance(write_state, dict):
-        raise UnsafePathError(
-            "refusing api config-write recovery without rollback metadata"
-        )
-    encoded_original = write_state.get("original_base64")
-    original_digest = write_state.get("original_sha256")
-    if not isinstance(encoded_original, str) or not isinstance(original_digest, str):
-        raise UnsafePathError("refusing malformed api config-write rollback metadata")
-    original_bytes = _decode_bounded_base64(
-        encoded_original, MAX_CONFIG_INPUT_BYTES, "api config-write rollback bytes"
-    )
-    if not secrets.compare_digest(
-        hashlib.sha256(original_bytes).hexdigest(), original_digest
-    ):
-        raise UnsafePathError("refusing invalid api config-write rollback digest")
-    admin_uid, _admin_gid, api_gid = _api_identities()
-    api_dir = str(state_data.get("hermes_dir", ""))
-    if api_dir != HERMES_API_PROFILE_DIR:
-        raise UnsafePathError("refusing api config-write journal for a foreign profile")
-    compat_hash = os.path.join(api_dir, ".config-hash")
-    if phase == "config-write-prepared":
-        config_path = os.path.join(api_dir, "config.yaml")
-        opened = _open_regular(config_path)
-        try:
-            current_snapshot = opened.snapshot
-        finally:
-            opened.close()
-        _atomic_replace(
-            config_path,
-            original_bytes,
-            expected=current_snapshot,
-            mode=0o640,
-            uid=admin_uid,
-            gid=api_gid,
-        )
-        refresh_hashes(api_dir, compat_hash, "compat")
-
-
-def _api_uploader_config(document: dict, payload: dict) -> dict:
-    """Enable only the image-owned uploader alongside restricted file tools."""
-    candidate = copy.deepcopy(_managed_default_uploader(payload))
-    candidate["env"]["GATEWAY_API_KEY"] = "openshell:resolve:env:GATEWAY_API_KEY"
-    candidate["env"]["CLAWSHELL_UPLOADER_PROFILE"] = "api"
-    candidate["env"]["HERMES_HOME"] = HERMES_API_PROFILE_DIR
-    expected = {"sandbox-file-uploader": candidate}
-    existing = document.get("mcp_servers", {})
-    if existing not in ({}, expected):
-        if not isinstance(existing, dict) or set(existing) != {"sandbox-file-uploader"}:
-            raise UnsafePathError("API uploader refuses unrelated MCP entries")
-        prior = existing["sandbox-file-uploader"]
-        if not isinstance(prior, dict) or not isinstance(prior.get("env"), dict):
-            raise UnsafePathError("API uploader refuses malformed prior intent")
-        prior_payload = {**payload, "gateway_url": prior["env"].get("GATEWAY_URL")}
-        prior_candidate = copy.deepcopy(_managed_default_uploader(prior_payload))
-        prior_candidate["env"].update({
-            "GATEWAY_API_KEY": "openshell:resolve:env:GATEWAY_API_KEY",
-            "CLAWSHELL_UPLOADER_PROFILE": "api",
-            "HERMES_HOME": HERMES_API_PROFILE_DIR,
-        })
-        if existing != {"sandbox-file-uploader": prior_candidate}:
-            raise UnsafePathError("API uploader refuses unrelated prior intent")
-    updated = copy.deepcopy(document)
-    updated["mcp_servers"] = expected
-    updated.setdefault("platform_toolsets", {})["api_server"] = ["file", "mcp-sandbox-file-uploader"]
-    return updated
-
-
-def api_uploader_transaction(action: str, payload: dict) -> None:
-    """Register or inspect the fixed API uploader through the root guard."""
-    if os.geteuid() != HERMES_API_OWNER_UID or os.getegid() != HERMES_API_OWNER_GID:
-        raise UnsafePathError("API uploader requires the privileged executor identity")
-    _verify_api_contract()
-    config_path = os.path.join(HERMES_API_PROFILE_DIR, "config.yaml")
-    original, _ = _read_text(config_path, MAX_CONFIG_INPUT_BYTES)
-    document = yaml.safe_load(original)
-    if not isinstance(document, dict):
-        raise UnsafePathError("API uploader requires a mapping config")
-    replacement = _api_uploader_config(document, payload)
-    if action == "inspect-api-uploader":
-        expected_hash = _api_compat_hash_text(HERMES_API_PROFILE_DIR)
-        actual_hash, _ = _read_text(os.path.join(HERMES_API_PROFILE_DIR, ".config-hash"), MAX_HASH_BYTES)
-        matched = document == replacement and secrets.compare_digest(expected_hash, actual_hash)
-        print(json.dumps({"ok": matched, "state": "matched" if matched else "missing"}))
-        return
-    if action != "register-api-uploader":
-        raise UnsafePathError("unsupported API uploader action")
-    raw = yaml.safe_dump(replacement, sort_keys=False, allow_unicode=True).encode("utf-8")
-    write_api_config_transaction(hashlib.sha256(original.encode("utf-8")).hexdigest(), raw,
-                                 authorized_uploader=replacement["mcp_servers"])
-    print(json.dumps({"ok": True, "state": "matched"}))
-
-
-def write_api_config_transaction(
-    expected_config_sha256: str, config_bytes: bytes, *, authorized_uploader: dict | None = None
-) -> None:
-    """Profile-scoped api config write over fixed image paths.
-
-    The expected digest is a compare-and-swap precondition against the live
-    file; the structural contract comes from the root-owned anchor, not from
-    caller-supplied state.
-    """
-    if not re.fullmatch(r"[0-9a-f]{64}", expected_config_sha256):
-        raise UnsafePathError("write-config requires a valid expected config SHA-256")
-    if len(config_bytes) > MAX_CONFIG_INPUT_BYTES:
-        raise UnsafePathError("refusing oversized Hermes config input")
-
-    _verify_api_contract()
-    admin_uid, _admin_gid, api_gid = _api_identities()
-    api_dir = HERMES_API_PROFILE_DIR
-    state_file = HERMES_API_STATE_FILE
-    compat_hash = os.path.join(api_dir, ".config-hash")
-    config_path = os.path.join(api_dir, "config.yaml")
-
-    if os.path.exists(state_file):
-        _recover_api_config_write(state_file)
-        os.unlink(state_file)
-
-    token = secrets.token_hex(32)
-    mutation_lock_path = os.path.join(
-        os.path.dirname(state_file), os.path.basename(HERMES_MUTATION_LOCK_FILE)
-    )
-    _acquire_mutation_lock(mutation_lock_path, token, "api-config-write", state_file)
-    committed = False
-    try:
-        opened = _open_regular(config_path)
-        try:
-            original_bytes = opened.read_bytes(MAX_CONFIG_INPUT_BYTES)
-            original_snapshot = opened.snapshot
-        finally:
-            opened.close()
-        if not secrets.compare_digest(
-            hashlib.sha256(original_bytes).hexdigest(), expected_config_sha256
-        ):
-            raise UnsafePathError(
-                "Hermes api config changed after the host read it; retry the command"
-            )
-        try:
-            replacement_text = config_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise UnsafePathError("refusing non-UTF-8 Hermes config input") from exc
-        current_state = _hash_state_from_file(
-            compat_hash, config_path, os.path.join(api_dir, ".env")
-        )
-        replacement_mcp = _canonical_mcp_servers_digest(replacement_text)
-        if authorized_uploader is not None:
-            new_mcp = yaml.safe_load(replacement_text).get("mcp_servers", {})
-            if (new_mcp != authorized_uploader
-                    or _canonical_mcp_servers_digest(original_bytes.decode("utf-8")) != current_state.intended):
-                raise UnsafePathError("API uploader transaction contains unrelated MCP changes")
-        elif not secrets.compare_digest(replacement_mcp, current_state.intended):
-            raise UnsafePathError(
-                "non-MCP config transaction cannot change Hermes mcp_servers"
-            )
-        config_bytes = _api_overlay_managed_sections(config_bytes)
-
-        _write_restart_state(
-            state_file,
-            {
-                "version": 1,
-                "phase": "config-write-prepared",
-                "hermes_dir": api_dir,
-                "hash_file": compat_hash,
-                "config_write": {
-                    "original_base64": base64.b64encode(original_bytes).decode("ascii"),
-                    "original_sha256": hashlib.sha256(original_bytes).hexdigest(),
-                },
-            },
-            create=True,
-        )
-        _atomic_replace(
-            config_path,
-            config_bytes,
-            expected=original_snapshot,
-            mode=0o640,
-            uid=admin_uid,
-            gid=api_gid,
-        )
-        if authorized_uploader is None:
-            refresh_hashes(api_dir, compat_hash, "compat")
-        else:
-            _api_write_file(compat_hash, _api_compat_hash_text(api_dir).encode("utf-8"),
-                            0o440, HERMES_API_OWNER_UID, api_gid)
-        committed = True
-        os.unlink(state_file)
-    except Exception:
-        if not committed:
-            try:
-                if os.path.exists(state_file):
-                    _recover_api_config_write(state_file)
-                    os.unlink(state_file)
-            except Exception:
-                # Keep the journal for the next caller to recover; the lock is
-                # still released so the mutation lane is not wedged.
-                pass
-        raise
-    finally:
-        _release_mutation_lock(mutation_lock_path, token)
 
 
 def _parse_env_assignment(line: str) -> tuple[str, str, str] | None:
@@ -6182,17 +3231,19 @@ def _is_generated_api_server_key(value: str) -> bool:
 def _placeholder_suffix_matches_env_key(suffix: str, env_key: str) -> bool:
     if suffix == env_key:
         return True
-    revision_match = re.fullmatch(r"v[0-9]+_(.+)", suffix)
-    return revision_match is not None and revision_match.group(1) == env_key
+    generation_match = re.fullmatch(
+        r"(?:v[0-9]{1,20}|s[a-f0-9]{64})_(.+)", suffix
+    )
+    return generation_match is not None and generation_match.group(1) == env_key
 
 
-def _normalize_provider_placeholder_for_env_key(value: str, env_key: str) -> str | None:
+def _provider_placeholder_for_env_key(value: str, env_key: str) -> str | None:
     if not value.startswith(SCOPED_PLACEHOLDER_PREFIX):
         return None
     suffix = value[len(SCOPED_PLACEHOLDER_PREFIX) :]
     if not _placeholder_suffix_matches_env_key(suffix, env_key):
         return None
-    return f"{SCOPED_PLACEHOLDER_PREFIX}{env_key}"
+    return value
 
 
 def _has_env_control_chars(value: str) -> bool:
@@ -6206,41 +3257,27 @@ def _validate_runtime_plan_env_key(value: object, label: str) -> str:
 
 
 def _validate_env_text_with_boundary(
-    text: str, boundary_validator_path: str | None
+    text: str, boundary_validator_path: str | None, *, isolated: bool = False
 ) -> None:
     if not boundary_validator_path:
         raise UnsafePathError(
             "Hermes provider placeholder refresh requires the secret-boundary validator"
         )
-    fd, temp_path = tempfile.mkstemp(prefix="hermes-env-boundary-", text=True)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            fd = -1
-            handle.write(text)
-        try:
-            result = subprocess.run(
-                [sys.executable, boundary_validator_path, "env-file", temp_path],
-                check=False,
-                timeout=BOUNDARY_VALIDATOR_TIMEOUT_SECONDS,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise UnsafePathError("Hermes secret-boundary validator timed out") from exc
-        except OSError as exc:
-            raise UnsafePathError(
-                f"Hermes secret-boundary validator failed: {exc}"
-            ) from exc
-        if result.returncode != 0:
-            raise UnsafePathError(
-                "Hermes provider placeholder refresh would violate the secret boundary"
-            )
-    finally:
-        if fd != -1:
-            os.close(fd)
-        try:
-            os.unlink(temp_path)
-        except FileNotFoundError:
-            # Temp file may already be removed; cleanup should remain best-effort.
-            pass
+        result = subprocess.run(
+            [sys.executable, *(["-I"] if isolated else []), boundary_validator_path, "env-text"],
+            input=text.encode("utf-8"),
+            check=False,
+            timeout=BOUNDARY_VALIDATOR_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise UnsafePathError("Hermes secret-boundary validator timed out") from exc
+    except OSError as exc:
+        raise UnsafePathError(f"Hermes secret-boundary validator failed: {exc}") from exc
+    if result.returncode != 0:
+        raise UnsafePathError(
+            "Hermes provider placeholder refresh would violate the secret boundary"
+        )
 
 
 def _runtime_plan_replacements_and_provider_keys(
@@ -6280,6 +3317,7 @@ def _runtime_plan_replacements_and_provider_keys(
             active_channel_ids.add(channel_id)
 
     provider_env_keys: set[str] = set()
+    provider_env_keys_by_channel: dict[str, set[str]] = {}
     bindings = plan.get("credentialBindings", [])
     if not isinstance(bindings, list):
         raise UnsafePathError(
@@ -6293,10 +3331,12 @@ def _runtime_plan_replacements_and_provider_keys(
         channel_id = binding.get("channelId")
         provider_env_key = binding.get("providerEnvKey")
         if isinstance(channel_id, str) and channel_id in active_channel_ids:
-            provider_env_keys.add(
-                _validate_runtime_plan_env_key(
-                    provider_env_key, "credentialBindings.providerEnvKey"
-                )
+            validated_provider_env_key = _validate_runtime_plan_env_key(
+                provider_env_key, "credentialBindings.providerEnvKey"
+            )
+            provider_env_keys.add(validated_provider_env_key)
+            provider_env_keys_by_channel.setdefault(channel_id, set()).add(
+                validated_provider_env_key
             )
 
     runtime_setup = plan.get("runtimeSetup") or {}
@@ -6318,6 +3358,7 @@ def _runtime_plan_replacements_and_provider_keys(
         if not isinstance(channel_id, str) or channel_id not in active_channel_ids:
             continue
         env_key = alias.get("envKey")
+        target_env_key = alias.get("targetEnvKey")
         pattern = alias.get("match")
         value = alias.get("value")
         message = alias.get("message") or ""
@@ -6330,7 +3371,30 @@ def _runtime_plan_replacements_and_provider_keys(
         env_key = _validate_runtime_plan_env_key(
             env_key, "runtimeSetup.envAliases.envKey"
         )
-        if env_key in replacements:
+        if target_env_key is not None:
+            target_env_key = _validate_runtime_plan_env_key(
+                target_env_key, "runtimeSetup.envAliases.targetEnvKey"
+            )
+            if target_env_key == env_key:
+                raise UnsafePathError(
+                    "messaging runtime plan cross-key env alias must use distinct keys"
+                )
+            if env_key not in provider_env_keys_by_channel.get(channel_id, set()):
+                raise UnsafePathError(
+                    "messaging runtime plan cross-key env alias source is not bound "
+                    "to its channel"
+                )
+            expected_pattern = (
+                "^openshell:resolve:env:"
+                f"(?:v[0-9]{{1,20}}|s[a-f0-9]{{64}})_{env_key}$"
+            )
+            expected_value = f"{SCOPED_PLACEHOLDER_PREFIX}{env_key}"
+            if pattern != expected_pattern or value != expected_value:
+                raise UnsafePathError(
+                    "messaging runtime plan cross-key env alias identity is invalid"
+                )
+        replacement_env_key = target_env_key or env_key
+        if replacement_env_key in replacements:
             continue
         if _has_env_control_chars(value) or _has_env_control_chars(message):
             raise UnsafePathError(
@@ -6342,8 +3406,27 @@ def _runtime_plan_replacements_and_provider_keys(
             raise UnsafePathError(
                 f"messaging runtime plan env alias regex is invalid: {exc}"
             ) from exc
-        if compiled.search(os.environ.get(env_key, "")):
-            replacements[env_key] = (value, message)
+        runtime_value = os.environ.get(env_key, "")
+        if runtime_value.startswith(SCOPED_PLACEHOLDER_PREFIX):
+            suffix = runtime_value[len(SCOPED_PLACEHOLDER_PREFIX) :]
+            if not _placeholder_suffix_matches_env_key(suffix, env_key):
+                continue
+        if compiled.search(runtime_value):
+            replacement_value = runtime_value if target_env_key else value
+            alias_marker = "-OPENSHELL-RESOLVE-ENV-"
+            if (
+                target_env_key is None
+                and alias_marker in value
+                and runtime_value.startswith(SCOPED_PLACEHOLDER_PREFIX)
+            ):
+                runtime_suffix = runtime_value[len(SCOPED_PLACEHOLDER_PREFIX) :]
+                alias_prefix, alias_suffix = value.split(alias_marker, 1)
+                if alias_suffix == env_key and re.fullmatch(
+                    rf"(?:v[0-9]{{1,20}}|s[a-f0-9]{{64}})_{re.escape(env_key)}",
+                    runtime_suffix,
+                ):
+                    replacement_value = f"{alias_prefix}{alias_marker}{runtime_suffix}"
+            replacements[replacement_env_key] = (replacement_value, message)
     return replacements, provider_env_keys, True
 
 
@@ -6365,13 +3448,301 @@ def ensure_api_key(hermes_dir: str, hash_file: str, mode: str) -> None:
 
     if snapshot.mode & 0o222 == 0:
         raise UnsafePathError(
-            "Hermes startup cannot update .env while shields are up; rebuild or recreate the sandbox"
+            "Hermes startup cannot update the read-only .env file; rebuild or recreate the sandbox"
         )
-    # Preserve the active posture: mutable images are 0640, while shields-up
-    # startup must keep the root-owned 0444 contract after a generated update.
     _write_existing(env_path, updated_text, snapshot)
     refresh_hashes(hermes_dir, hash_file, mode)
     print("minted=1" if minted else "updated=1")
+
+
+def _native_local_config_refresh_text(text: str, reference: str) -> str | None:
+    """Replay the three owned credential replacements without adopting drift."""
+    try:
+        config = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise UnsafePathError("Hermes configuration is not valid YAML") from exc
+    if not isinstance(config, dict):
+        raise UnsafePathError("Hermes configuration must be a mapping")
+    upstream = config.get("_nemoclaw_upstream", {})
+    model = config.get("model", {})
+    if not isinstance(upstream, dict) or not isinstance(model, dict):
+        return
+    provider = upstream.get("provider")
+    if provider not in (
+        "ollama-local",
+        "vllm-local",
+        "llama-cpp-local",
+        "compatible-endpoint",
+    ):
+        return
+    env_key = "NEMOCLAW_LOCAL_INFERENCE_TOKEN"
+    template = "${" + env_key + "}"
+    current = model.get("api_key")
+    # Shared inference routes retain their proxy sentinel. Only the native
+    # route emitted by the managed policy owner consumes this runtime value.
+    if not isinstance(current, str) or (
+        current != template
+        and not (
+            current.startswith(SCOPED_PLACEHOLDER_PREFIX) and current.endswith(env_key)
+        )
+    ):
+        return
+    reference_pattern = rf"openshell:resolve:env:(?:v[0-9]{{1,20}}|s[a-f0-9]{{64}})_{env_key}"
+    if not re.fullmatch(reference_pattern, reference):
+        raise UnsafePathError(
+            "Hermes native local route requires a provider-bound credential handle"
+        )
+    providers = config.get("providers", {})
+    custom = config.get("custom_providers", [])
+    managed = providers.get(provider) if isinstance(providers, dict) else None
+    matches = (
+        [entry for entry in custom if isinstance(entry, dict) and entry.get("name") == provider]
+        if isinstance(custom, list)
+        else []
+    )
+    if (
+        upstream.get("provider_key") != provider
+        or model.get("provider") != "custom"
+        or not isinstance(managed, dict)
+        or len(matches) != 1
+        or managed.get("api_key") != current
+        or matches[0].get("api_key") != current
+        or managed.get("api") != model.get("base_url")
+        or matches[0].get("base_url") != model.get("base_url")
+        or (current != template and not re.fullmatch(reference_pattern, current))
+    ):
+        raise UnsafePathError(
+            "Hermes native local managed credential slots are inconsistent"
+        )
+    if current == reference:
+        return text
+    # YAML aliases can share these mappings with unrelated providers or MCP
+    # configuration. Replace only the owned slots, never mutate shared objects.
+    config["model"] = {**model, "api_key": reference}
+    config["providers"] = {**providers, provider: {**managed, "api_key": reference}}
+    config["custom_providers"] = [
+        {**entry, "api_key": reference} if entry is matches[0] else entry
+        for entry in custom
+    ]
+    updated_text = yaml.safe_dump(config, sort_keys=False)
+    _validate_hermes_config_candidate(updated_text.encode("utf-8"))
+    return updated_text
+
+
+def _read_native_local_startup_preimage(
+    witness_path: str, config_snapshot: FileSnapshot
+) -> tuple[str, FileSnapshot]:
+    text, snapshot = _read_text(witness_path, MAX_CONFIG_INPUT_BYTES)
+    if (
+        snapshot.mode != 0o600
+        or snapshot.uid != config_snapshot.uid
+        or snapshot.gid != config_snapshot.gid
+    ):
+        raise UnsafePathError("refusing unsafe native local startup config witness")
+    return text, snapshot
+
+
+def _native_local_startup_config_matches(
+    preimage: str,
+    current_text: str,
+    strict_config_sha256: str,
+) -> bool:
+    """Authenticate the original bytes before attempting a constrained replay."""
+    if not secrets.compare_digest(
+        hashlib.sha256(preimage.encode("utf-8")).hexdigest(), strict_config_sha256
+    ):
+        return False
+    try:
+        current = yaml.safe_load(current_text)
+        model = current.get("model") if isinstance(current, dict) else None
+        reference = model.get("api_key") if isinstance(model, dict) else None
+    except yaml.YAMLError as exc:
+        raise UnsafePathError("Hermes configuration is not valid YAML") from exc
+    if not isinstance(reference, str):
+        raise UnsafePathError("refusing invalid native local startup credential")
+    replayed = _native_local_config_refresh_text(preimage, reference)
+    return replayed is not None and replayed == current_text
+
+
+def _prove_native_local_startup_config(
+    witness_path: str,
+    current_text: str,
+    strict_config_sha256: str,
+    config_snapshot: FileSnapshot,
+) -> tuple[str, FileSnapshot]:
+    """Require a safe authenticated preimage and byte-exact current replay."""
+    try:
+        preimage, witness_snapshot = _read_native_local_startup_preimage(
+            witness_path, config_snapshot
+        )
+    except FileNotFoundError as exc:
+        raise UnsafePathError(
+            "refusing config drift during non-root strict hash reconciliation"
+        ) from exc
+    if not _native_local_startup_config_matches(
+        preimage, current_text, strict_config_sha256
+    ):
+        raise UnsafePathError("refusing config drift during non-root strict hash reconciliation")
+    return preimage, witness_snapshot
+
+
+def _record_native_local_startup_preimage(
+    hermes_dir: str, hash_file: str, text: str, snapshot: FileSnapshot
+) -> None:
+    config_path = os.path.join(hermes_dir, "config.yaml")
+    strict_text, strict_snapshot = _read_text(hash_file, MAX_HASH_BYTES)
+    strict_config_sha256, _env_sha256, _mcp_state = _parse_config_hash(
+        strict_text, config_path, os.path.join(hermes_dir, ".env")
+    )
+    witness_path = os.path.join(hermes_dir, NATIVE_LOCAL_STARTUP_CONFIG)
+    if not secrets.compare_digest(
+        hashlib.sha256(text.encode("utf-8")).hexdigest(), strict_config_sha256
+    ):
+        # Repeated fresh starts must retain the original strict preimage, not
+        # promote an intermediate supervisor's credential reference to trust.
+        try:
+            preimage, _witness_snapshot = _read_native_local_startup_preimage(
+                witness_path, snapshot
+            )
+        except FileNotFoundError:
+            return
+        if not _native_local_startup_config_matches(
+            preimage, text, strict_config_sha256
+        ):
+            # Mutable compat startup may preserve unrelated user edits. They
+            # confer no root trust: retain any old witness and let a later
+            # privileged config write refuse the unprovable drift.
+            return
+    else:
+        try:
+            _old_text, previous = _read_native_local_startup_preimage(
+                witness_path, snapshot
+            )
+        except FileNotFoundError:
+            previous = None
+        _atomic_replace(
+            witness_path, text.encode("utf-8"), expected=previous,
+            mode=0o600, uid=snapshot.uid, gid=snapshot.gid,
+        )
+    opened = _open_regular(hash_file)
+    try:
+        if opened.snapshot != strict_snapshot:
+            raise UnsafePathError("refusing raced native local startup strict anchor")
+    finally:
+        opened.close()
+
+
+def _refresh_native_local_config(hermes_dir: str, hash_file: str, mode: str) -> None:
+    """Materialize only the managed local route from a fresh supervisor env.
+
+    An internal gateway relaunch must not call this: its parent environment can
+    predate a host model switch that already wrote a newer issued reference.
+    """
+    config_path = os.path.join(hermes_dir, "config.yaml")
+    text, snapshot = _read_text(config_path, MAX_CONFIG_INPUT_BYTES)
+    updated_text = _native_local_config_refresh_text(
+        text, os.environ.get("NEMOCLAW_LOCAL_INFERENCE_TOKEN", "")
+    )
+    if updated_text is None or updated_text == text:
+        return
+    if mode == "compat":
+        _record_native_local_startup_preimage(hermes_dir, hash_file, text, snapshot)
+    _write_existing(config_path, updated_text, snapshot)
+    refresh_hashes(hermes_dir, hash_file, mode)
+    print("[config] Refreshed Hermes native local credential reference", file=sys.stderr)
+
+
+def _read_provider_startup_env(
+    path: str, env_snapshot: FileSnapshot
+) -> tuple[str, FileSnapshot]:
+    text, snapshot = _read_text(path, MAX_ENV_BYTES)
+    if (
+        snapshot.mode != 0o600
+        or snapshot.uid != env_snapshot.uid
+        or snapshot.gid != env_snapshot.gid
+    ):
+        raise UnsafePathError("refusing unsafe provider startup env witness")
+    return text, snapshot
+
+
+def _provider_startup_env_matches(
+    preimage: str, current: str, strict_env_sha256: str
+) -> bool:
+    # The witness is sandbox-owned. Authenticate it before using any of its bytes.
+    if not secrets.compare_digest(
+        hashlib.sha256(preimage.encode("utf-8")).hexdigest(), strict_env_sha256
+    ):
+        return False
+    replacements = {}
+    # Preserve insertion order when startup adds more than one missing slot.
+    for line in current.splitlines(keepends=True):
+        parsed = _parse_env_assignment(line)
+        if parsed is None or parsed[1] not in LEGACY_PROVIDER_PLACEHOLDER_KEYS:
+            continue
+        key = parsed[1]
+        previous = _first_env_assignment_value(preimage, key)
+        value = _first_env_assignment_value(current, key)
+        if (
+            value is not None
+            and (previous is None or _provider_placeholder_for_env_key(previous, key))
+            and _provider_placeholder_for_env_key(value, key)
+        ):
+            # Messaging plans can supply a scoped reference absent from the
+            # archived .env. Replay the same insertion as provider_placeholders;
+            # the strict preimage and exact final bytes still reject other drift.
+            replacements[key] = value
+    replayed, _changed, _keys = _upsert_env_assignments(preimage, replacements)
+    if replayed == current:
+        return True
+    try:
+        return replayed == _without_single_generated_api_server_key(current)
+    except UnsafePathError:
+        return False
+
+
+def _record_provider_startup_env(
+    hermes_dir: str, hash_file: str, text: str, snapshot: FileSnapshot
+) -> None:
+    env_path = os.path.join(hermes_dir, ".env")
+    try:
+        strict_text, strict_snapshot = _read_text(hash_file, MAX_HASH_BYTES)
+    except FileNotFoundError:
+        # No preimage can establish trust without an anchor. A later config
+        # write still requires the ordinary strict-hash verification.
+        return
+    _config_sha256, strict_env_sha256, _state = _parse_config_hash(
+        strict_text, os.path.join(hermes_dir, "config.yaml"), env_path
+    )
+    preimage = text
+    if not secrets.compare_digest(
+        hashlib.sha256(preimage.encode("utf-8")).hexdigest(), strict_env_sha256
+    ):
+        # API-key minting runs first. Its single generated assignment already
+        # has a constrained proof, so retain the strict bytes that preceded it.
+        try:
+            preimage = _without_single_generated_api_server_key(text)
+        except UnsafePathError:
+            return
+        if not secrets.compare_digest(
+            hashlib.sha256(preimage.encode("utf-8")).hexdigest(), strict_env_sha256
+        ):
+            # Keep the original witness across repeated supervisor starts.
+            return
+    path = os.path.join(hermes_dir, PROVIDER_STARTUP_ENV)
+    try:
+        _old, previous = _read_provider_startup_env(path, snapshot)
+    except FileNotFoundError:
+        previous = None
+    _atomic_replace(
+        path, preimage.encode("utf-8"), expected=previous,
+        mode=0o600, uid=snapshot.uid, gid=snapshot.gid,
+    )
+    opened = _open_regular(hash_file)
+    try:
+        if opened.snapshot != strict_snapshot:
+            raise UnsafePathError("refusing raced provider startup strict anchor")
+    finally:
+        opened.close()
 
 
 def provider_placeholders(
@@ -6380,7 +3751,10 @@ def provider_placeholders(
     mode: str,
     runtime_plan_path: str | None,
     boundary_validator_path: str | None,
+    refresh_native_local: bool = False,
 ) -> None:
+    if refresh_native_local:
+        _refresh_native_local_config(hermes_dir, hash_file, mode)
     env_path = os.path.join(hermes_dir, ".env")
     if not os.path.exists(env_path):
         return
@@ -6399,11 +3773,11 @@ def provider_placeholders(
     for key in allowed_fallback_keys:
         if key in replacements:
             continue
-        normalized = _normalize_provider_placeholder_for_env_key(
+        placeholder = _provider_placeholder_for_env_key(
             os.environ.get(key, ""), key
         )
-        if normalized:
-            replacements[key] = (normalized, "")
+        if placeholder:
+            replacements[key] = (placeholder, "")
     if not replacements:
         return
 
@@ -6421,9 +3795,11 @@ def provider_placeholders(
 
     if snapshot.mode & 0o222 == 0:
         raise UnsafePathError(
-            "Hermes startup cannot update provider placeholders while shields are up; rebuild or recreate the sandbox"
+            "Hermes startup cannot update read-only provider placeholders; rebuild or recreate the sandbox"
         )
 
+    if mode == "compat":
+        _record_provider_startup_env(hermes_dir, hash_file, text, snapshot)
     try:
         _write_existing(env_path, updated_text, snapshot)
         refresh_hashes(hermes_dir, hash_file, mode)
@@ -6464,197 +3840,52 @@ def main() -> int:
             "seal-restart",
             "unseal-restart",
             "inspect-mutation-owner",
-            "begin-shields-transition",
-            "apply-shields-transition",
-            "finish-shields-transition",
-            "prepare-shields-abort",
-            "abort-shields-transition",
             "write-config",
-            "inspect-managed-default-capability",
-            "write-managed-default",
-            "inspect-managed-default-transaction",
-            "mark-managed-default-healthy",
-            "finish-managed-default",
             "recover-prestate-lock",
-            "run-state-dir-transition",
-        "register-api-uploader",
-        "inspect-api-uploader",
-        "bootstrap-api-profile",
-            "verify-api-profile",
-            "normalize-api-profile",
+            "inspect-private-mutable-topology",
+            "verify-nvidia-credential",
         ),
     )
-    parser.add_argument("--hermes-dir", default="")
-    parser.add_argument("--profile", choices=("api",), default="")
+    parser.add_argument("--hermes-dir", required=True)
     parser.add_argument("--hash-file", default="")
     parser.add_argument("--runtime-plan", default="")
     parser.add_argument("--boundary-validator", default="")
     parser.add_argument(
         "--mode", choices=("strict", "compat", "both"), default="strict"
     )
+    parser.add_argument(
+        "--mcp-transition", choices=("preserve", "adopt"), default="preserve"
+    )
     parser.add_argument("--state-file", default="")
     parser.add_argument("--expected-config-sha256", default="")
+    parser.add_argument("--expected-model", default="")
     parser.add_argument("--lock-token", default="")
-    parser.add_argument("--state-action", choices=("lock", "unlock"), default="")
-    parser.add_argument("--state-lock-plan-json", default="")
-    parser.add_argument("--shields-mode", choices=("locked", "mutable"), default="")
-    parser.add_argument(
-        "--rollback-shields-mode", choices=("locked", "mutable"), default=""
-    )
     parser.add_argument("--startup-owner", action="store_true")
+    parser.add_argument("--refresh-native-local", action="store_true")
+    parser.add_argument("--restore-native-local-credential", action="store_true")
     parser.add_argument("--mcp-state-exit-code", action="store_true")
     args = parser.parse_args()
 
     previous_alarm_handler = signal.signal(signal.SIGALRM, _deadline_expired)
     signal.alarm(GUARD_DEADLINE_SECONDS)
     try:
+        if args.restore_native_local_credential and args.action != "write-config":
+            raise UnsafePathError("--restore-native-local-credential requires write-config")
+        if args.refresh_native_local and args.action != "provider-placeholders":
+            raise UnsafePathError("--refresh-native-local requires provider-placeholders")
         if args.mcp_state_exit_code and args.action != "inspect-mcp-integrity":
             raise UnsafePathError(
                 "--mcp-state-exit-code requires inspect-mcp-integrity"
             )
-        managed_actions = {
-            "inspect-managed-default-capability",
-            "write-managed-default",
-            "inspect-managed-default-transaction",
-            "mark-managed-default-healthy",
-            "finish-managed-default",
-        }
-        if args.action in managed_actions:
-            if (
-                os.geteuid() != 0
-                and os.path.abspath(__file__) == INSTALLED_RUNTIME_CONFIG_GUARD
-            ):
-                raise UnsafePathError(
-                    "managed default requires privileged root executor"
-                )
-            if os.path.abspath(__file__) == INSTALLED_RUNTIME_CONFIG_GUARD:
-                sandbox_uid, _sandbox_gid = _sandbox_identity()
-                if (
-                    not _startup_ready_marker_absent()
-                    or not _openshell_supervised_nonroot_start_is_live(0, sandbox_uid)
-                ):
-                    raise UnsafePathError(
-                        "managed default reload requires supported OpenShell non-root supervisor topology"
-                    )
-            if any(
-                (
-                    args.hermes_dir,
-                    args.hash_file,
-                    args.state_file,
-                    args.profile,
-                    args.runtime_plan,
-                    args.boundary_validator,
-                    args.state_action,
-                    args.state_lock_plan_json,
-                    args.shields_mode,
-                    args.rollback_shields_mode,
-                    args.startup_owner,
-                    args.mode != "strict",
-                )
-            ):
-                raise UnsafePathError(
-                    "managed default actions resolve fixed image paths"
-                )
-            if args.action != "write-managed-default" and args.expected_config_sha256:
-                raise UnsafePathError("unexpected managed default CAS selector")
-            if (
-                args.action
-                in {"inspect-managed-default-capability", "write-managed-default"}
-                and args.lock_token
-            ):
-                raise UnsafePathError("unexpected managed default lock selector")
-        elif args.action in (
-        "register-api-uploader",
-        "inspect-api-uploader",
-        "bootstrap-api-profile",
-            "verify-api-profile",
-            "normalize-api-profile",
-        ):
-            # The fixed api-profile actions resolve every path and identity
-            # from image constants; any caller-supplied selector is rejected.
-            if (
-                args.hermes_dir
-                or args.hash_file
-                or args.state_file
-                or args.profile
-                or args.expected_config_sha256
-                or args.runtime_plan
-                or args.boundary_validator
-                or args.lock_token
-                or args.state_action
-                or args.state_lock_plan_json
-                or args.shields_mode
-                or args.rollback_shields_mode
-                or args.startup_owner
-            ):
-                raise UnsafePathError(
-                    f"{args.action} accepts no path or selector arguments"
-                )
-        elif args.profile and args.action != "write-config":
-            raise UnsafePathError("--profile is only valid for write-config")
-        elif not args.hermes_dir and not (
-            args.action == "write-config" and args.profile == "api"
-        ):
-            raise UnsafePathError(f"{args.action} requires --hermes-dir")
+        if args.mcp_transition != "preserve" and args.action != "refresh-hashes":
+            raise UnsafePathError("--mcp-transition requires refresh-hashes")
         _validate_action_readiness(args.action, args.startup_owner)
-        _join_managed_runtime_groups()
-        if args.action == "inspect-managed-default-capability":
-            for path, capability in (
-                ("/usr/local/bin/nemoclaw-gateway-control", b"reload-managed-default"),
-                (
-                    "/usr/local/lib/nemoclaw/managed-gateway-control.py",
-                    b"reload-managed-default",
-                ),
-                ("/usr/local/bin/nemoclaw-start", b"reload-managed-default"),
-                (
-                    "/usr/local/lib/nemoclaw/seed-hermes-dashboard-config.py",
-                    b"--managed-default-routing",
-                ),
-            ):
-                opened = _open_regular(path)
-                try:
-                    if (
-                        opened.snapshot.uid != 0
-                        or opened.snapshot.mode & 0o022
-                        or not opened.snapshot.mode & 0o100
-                    ):
-                        raise UnsafePathError(
-                            "managed default lifecycle controller is unavailable"
-                        )
-                    if capability not in opened.read_bytes(1024 * 1024):
-                        raise UnsafePathError(
-                            "managed default lifecycle capability is unavailable"
-                        )
-                finally:
-                    opened.close()
-            print("managed_default_version=1")
-        elif args.action == "write-managed-default":
-            token = write_managed_default(
-                args.expected_config_sha256,
-                sys.stdin.buffer.read(
-                    MAX_CONFIG_INPUT_BYTES * 3 + MAX_ENV_BYTES * 2 + 1
-                ),
-            )
-            print("prepared=1")
-            print(f"lock_token={token}")
-        elif args.action in {
-            "inspect-managed-default-transaction",
-            "mark-managed-default-healthy",
-            "finish-managed-default",
-        }:
-            if not re.fullmatch(r"[0-9a-f]{64}", args.lock_token):
-                raise UnsafePathError(
-                    "managed default requires valid mutation lock token"
-                )
-            if args.action == "inspect-managed-default-transaction":
-                inspect_managed_default_transaction(args.lock_token)
-                print("prepared=1")
-            elif args.action == "mark-managed-default-healthy":
-                mark_managed_default_healthy(args.lock_token)
-                print("healthy=1")
-            else:
-                finish_managed_default(args.lock_token)
-                print("updated=1")
+        if args.action == "verify-nvidia-credential":
+            verify_nvidia_credential(args.hermes_dir, args.expected_model)
+            print("verified=1")
+        elif args.action == "inspect-private-mutable-topology":
+            inspect_private_mutable_topology()
+            print("same-uid-nonroot")
         elif args.action == "ensure-api-key":
             if not args.hash_file:
                 raise UnsafePathError("ensure-api-key requires --hash-file")
@@ -6662,7 +3893,12 @@ def main() -> int:
         elif args.action == "refresh-hashes":
             if not args.hash_file:
                 raise UnsafePathError("refresh-hashes requires --hash-file")
-            refresh_hashes(args.hermes_dir, args.hash_file, args.mode)
+            refresh_hashes(
+                args.hermes_dir,
+                args.hash_file,
+                args.mode,
+                mcp_transition=args.mcp_transition,
+            )
         elif args.action == "inspect-mcp-integrity":
             if not args.hash_file:
                 raise UnsafePathError("inspect-mcp-integrity requires --hash-file")
@@ -6696,6 +3932,7 @@ def main() -> int:
                 args.mode,
                 args.runtime_plan,
                 args.boundary_validator,
+                args.refresh_native_local,
             )
         elif args.action == "publish-startup-ready":
             publish_startup_ready()
@@ -6707,13 +3944,13 @@ def main() -> int:
                 )
             if args.lock_token and not re.fullmatch(r"[0-9a-f]{64}", args.lock_token):
                 raise UnsafePathError("seal-restart requires a valid lock token")
-            original_locked = seal_restart(
+            seal_restart(
                 args.hermes_dir,
                 args.hash_file,
                 args.state_file,
                 mutation_lock_token=args.lock_token or None,
             )
-            print(f"sealed=1 original_locked={int(original_locked)}")
+            print("sealed=1")
         elif args.action == "unseal-restart":
             if not args.state_file:
                 raise UnsafePathError("unseal-restart requires --state-file")
@@ -6727,111 +3964,25 @@ def main() -> int:
                     "inspect-mutation-owner requires a valid lock token"
                 )
             print(inspect_mutation_owner(args.state_file, args.lock_token))
-        elif args.action == "begin-shields-transition":
-            if not args.hash_file or not args.state_file or not args.shields_mode:
-                raise UnsafePathError(
-                    "begin-shields-transition requires --hash-file, --state-file, and --shields-mode"
-                )
-            lock_token, original_locked = begin_shields_transition(
-                args.hermes_dir,
-                args.hash_file,
-                args.state_file,
-                args.shields_mode,
-                args.rollback_shields_mode,
-            )
-            print(f"lock_token={lock_token} original_locked={int(original_locked)}")
-        elif args.action == "apply-shields-transition":
-            if not args.state_file or not re.fullmatch(
-                r"[0-9a-f]{64}", args.lock_token
-            ):
-                raise UnsafePathError(
-                    "apply-shields-transition requires --state-file and a valid --lock-token"
-                )
-            mode, chattr_applied = apply_shields_transition(
-                args.hermes_dir, args.state_file, args.lock_token
-            )
-            print(f"shields_mode={mode} chattr_applied={int(chattr_applied)}")
-        elif args.action == "finish-shields-transition":
+        elif args.action == "write-config":
             if (
                 not args.hash_file
                 or not args.state_file
-                or not re.fullmatch(r"[0-9a-f]{64}", args.lock_token)
+                or not args.expected_config_sha256
             ):
                 raise UnsafePathError(
-                    "finish-shields-transition requires --hash-file, --state-file, and a valid --lock-token"
+                    "write-config requires --hash-file, --state-file, and --expected-config-sha256"
                 )
-            mode, chattr_applied = finish_shields_transition(
-                args.hermes_dir, args.hash_file, args.state_file, args.lock_token
+            config_bytes = sys.stdin.buffer.read(MAX_CONFIG_INPUT_BYTES + 1)
+            write_config_transaction(
+                args.hermes_dir,
+                args.hash_file,
+                args.state_file,
+                args.expected_config_sha256,
+                config_bytes,
+                restore_native_local_credential=args.restore_native_local_credential,
             )
-            print(f"shields_mode={mode} chattr_applied={int(chattr_applied)}")
-        elif args.action == "prepare-shields-abort":
-            if not args.state_file or not re.fullmatch(
-                r"[0-9a-f]{64}", args.lock_token
-            ):
-                raise UnsafePathError(
-                    "prepare-shields-abort requires --state-file and a valid --lock-token"
-                )
-            prepare_shields_abort(args.hermes_dir, args.state_file, args.lock_token)
-            print("abort_prepared=1")
-        elif args.action == "abort-shields-transition":
-            if not args.state_file or not re.fullmatch(
-                r"[0-9a-f]{64}", args.lock_token
-            ):
-                raise UnsafePathError(
-                    "abort-shields-transition requires --state-file and a valid --lock-token"
-                )
-            abort_shields_transition(args.hermes_dir, args.state_file, args.lock_token)
-            print("aborted=1")
-        elif args.action == "write-config":
-            if args.profile == "api":
-                if args.hermes_dir or args.hash_file or args.state_file:
-                    raise UnsafePathError(
-                        "write-config --profile api resolves fixed image paths; "
-                        "caller-supplied paths are refused"
-                    )
-                if not args.expected_config_sha256:
-                    raise UnsafePathError(
-                        "write-config requires --expected-config-sha256"
-                    )
-                config_bytes = sys.stdin.buffer.read(MAX_CONFIG_INPUT_BYTES + 1)
-                write_api_config_transaction(
-                    args.expected_config_sha256, config_bytes
-                )
-            else:
-                if (
-                    not args.hash_file
-                    or not args.state_file
-                    or not args.expected_config_sha256
-                ):
-                    raise UnsafePathError(
-                        "write-config requires --hash-file, --state-file, and --expected-config-sha256"
-                    )
-                config_bytes = sys.stdin.buffer.read(MAX_CONFIG_INPUT_BYTES + 1)
-                write_config_transaction(
-                    args.hermes_dir,
-                    args.hash_file,
-                    args.state_file,
-                    args.expected_config_sha256,
-                    config_bytes,
-                )
             print("updated=1")
-        elif args.action in {"register-api-uploader", "inspect-api-uploader"}:
-            raw = sys.stdin.buffer.read(MAX_CONFIG_INPUT_BYTES + 1)
-            if len(raw) > MAX_CONFIG_INPUT_BYTES:
-                raise UnsafePathError("API uploader payload is oversized")
-            try:
-                payload = json.loads(raw)
-            except (ValueError, UnicodeError) as exc:
-                raise UnsafePathError("invalid API uploader payload") from exc
-            if not isinstance(payload, dict):
-                raise UnsafePathError("API uploader payload must be a mapping")
-            api_uploader_transaction(args.action, payload)
-        elif args.action == "bootstrap-api-profile":
-            bootstrap_api_profile()
-        elif args.action == "verify-api-profile":
-            verify_api_profile()
-        elif args.action == "normalize-api-profile":
-            normalize_api_profile()
         elif args.action == "recover-prestate-lock":
             if not args.state_file:
                 raise UnsafePathError(
@@ -6839,22 +3990,9 @@ def main() -> int:
                 )
             recovered = recover_dead_prestate_mutation_lock(args.state_file)
             print(f"recovered={int(recovered)}")
-        elif args.action == "run-state-dir-transition":
-            if (
-                not args.state_file
-                or not args.state_action
-                or not re.fullmatch(r"[0-9a-f]{64}", args.lock_token)
-            ):
-                raise UnsafePathError(
-                    "run-state-dir-transition requires --state-file, --state-action, and a valid --lock-token"
-                )
-            run_state_dir_transition(
-                args.hermes_dir,
-                args.state_file,
-                args.lock_token,
-                args.state_action,
-                args.state_lock_plan_json,
-            )
+    except NvidiaCredentialRejectedError as exc:
+        print("rejected=1")
+        _die(str(exc))
     except UnsafePathError as exc:
         _die(str(exc))
     except OSError as exc:

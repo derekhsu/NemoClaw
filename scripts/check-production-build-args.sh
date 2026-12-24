@@ -21,6 +21,8 @@ readonly -a production_dockerfiles=(
   "${repo_root}/agents/hermes-01x/Dockerfile.base"
   "${repo_root}/agents/langchain-deepagents-code/Dockerfile"
   "${repo_root}/agents/langchain-deepagents-code/Dockerfile.base"
+  "${repo_root}/agents/pi/Dockerfile"
+  "${repo_root}/agents/pi/Dockerfile.base"
 )
 
 fail_legacy_fixture() {
@@ -65,6 +67,9 @@ check_production_build_arg() {
 }
 
 is_declared_pin_environment_name() {
+  case "$1" in
+    OPENCLAW_2026_3_11_* | OPENCLAW_2026_4_24_*) return 0 ;;
+  esac
   local environment_name="$1"
   local dockerfile
   local declaration

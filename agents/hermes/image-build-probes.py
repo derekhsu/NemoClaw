@@ -5,29 +5,106 @@
 
 from __future__ import annotations
 
+import json
+import os
+import re
+import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 sys.path.insert(0, "/usr/local/lib/nemoclaw")
+
+
+def _run_required_build_command(
+    label: str, argv: Sequence[str], *, env: Mapping[str, str]
+) -> None:
+    result = subprocess.run(argv, env=env, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"{label} exited with status {result.returncode}")
+
+
+def prepare_generated_config(
+    *,
+    hermes: Path = Path("/usr/local/bin/hermes"),
+    node: Path = Path("/usr/local/bin/node"),
+    generator: Path = Path("/opt/nemoclaw-hermes-config/generate-config.ts"),
+    hermes_home: Path = Path("/sandbox/.hermes"),
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Run upstream repair before NemoClaw replaces its generated config."""
+    child_env = dict(os.environ if env is None else env)
+    child_env["HERMES_HOME"] = str(hermes_home)
+    _run_required_build_command(
+        "Hermes doctor", [str(hermes), "doctor", "--fix"], env=child_env
+    )
+    _run_required_build_command(
+        "Hermes config generator",
+        [str(node), str(generator)],
+        env=child_env,
+    )
+
+
+def verify_compatibility_retirement(
+    *,
+    hermes: Path = Path("/usr/local/bin/hermes"),
+    adapter: Path = Path("/usr/local/share/nemoclaw/hermes-cli-adapter-v1.json"),
+    oneshot: Path = Path("/opt/hermes/hermes_cli/oneshot.py"),
+) -> None:
+    """Reject a CLI adapter that does not match the installed Hermes release."""
+    result = subprocess.run(
+        [str(hermes), "--version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"Hermes version probe exited with status {result.returncode}")
+    version_output = result.stdout.strip()
+    match = re.search(
+        r"(?:^|[^0-9])v?([0-9]+\.[0-9]+\.[0-9]+)(?:$|[^0-9])",
+        version_output,
+    )
+    if match is None:
+        raise RuntimeError(f"could not parse Hermes semver from: {version_output}")
+    semver = match.group(1)
+    adapter_contract = json.loads(adapter.read_text(encoding="utf-8"))
+    if adapter_contract.get("upstream_cli_version") != semver:
+        raise RuntimeError(
+            f"installed Hermes {semver} but the CLI adapter targets "
+            f"{adapter_contract.get('upstream_cli_version', 'an unknown version')}"
+        )
+    if "resumed_oneshot" in adapter_contract.get("translations", {}):
+        raise RuntimeError("retired resumed one-shot compatibility translation is still installed")
+    if (
+        "process_registry.wait_for_pending_completions(oneshot_task_id)"
+        not in oneshot.read_text(encoding="utf-8")
+    ):
+        raise RuntimeError("Hermes one-shot completion wait is not scoped to the exact turn")
 
 
 def _verify_profile_config_policy(config: dict, expected: dict[str, object]) -> None:
     from managed_policy import policy_value
 
     for path, value in expected.items():
-        # Hermes v0.21.3 ignores session_reset: gateway sessions never reset by
-        # time, so config-less profiles carry no value to compare.
         if path.startswith("session_reset."):
             continue
         actual = policy_value(config, path)
         assert actual == value, (path, actual, value)
 
 
+def _verify_session_reset_policy(reset_policy: object, expected: dict[str, object]) -> None:
+    for field in ("mode", "at_hour", "idle_minutes"):
+        path = f"session_reset.{field}"
+        actual = getattr(reset_policy, field)
+        assert actual == expected[path], (path, actual, expected[path])
+
+
 def verify_profile_policy() -> None:
     from types import SimpleNamespace
 
     from cli import CLI_CONFIG
+    from gateway.config import SessionResetPolicy
     from hermes_cli import config as hermes_config
     from hermes_cli.config import load_config_readonly
     from hermes_cli.update_cmd_maint import _resolve_pre_update_backup_mode
@@ -46,6 +123,8 @@ def verify_profile_policy() -> None:
     assert _allow_unsafe_browser_evaluate() == expected["browser.allow_unsafe_evaluate"]
     assert _restrict_browser_evaluate() == expected["browser.restrict_evaluate"]
     assert _load_show_reasoning() == expected["display.show_reasoning"]
+    _verify_session_reset_policy(SessionResetPolicy(), expected)
+    _verify_session_reset_policy(SessionResetPolicy.from_dict({}), expected)
     original_load_config = hermes_config.load_config
     try:
 
@@ -118,91 +197,189 @@ def verify_gateway_process_identity() -> None:
     )
 
 
-def verify_neutral_platform_inertness() -> None:
-    import socket
+def verify_external_supervisor_restart() -> None:
+    from gateway import status as gateway_status
+    from gateway import run_shutdown
+    from gateway.restart import EXTERNAL_GATEWAY_SUPERVISOR_ENV
+    from hermes_cli import gateway as gateway_cli
 
-    from gateway.config import Platform, load_gateway_config
-
-    original_connect = socket.socket.connect
-    original_create_connection = socket.create_connection
-
-    def reject_network(*_args, **_kwargs):
-        raise AssertionError("neutral Hermes configuration attempted a network connection")
-
-    socket.socket.connect = reject_network
-    socket.create_connection = reject_network
+    original_get_running_pid = gateway_status.get_running_pid
+    original_capture = gateway_cli._capture_gateway_argv
+    original_budget = gateway_cli._get_restart_exit_wait_budget
+    original_restart = gateway_cli._graceful_restart_via_sigusr1
+    restart_requests: list[tuple[int, float]] = []
     try:
-        config = load_gateway_config()
-    finally:
-        socket.socket.connect = original_connect
-        socket.create_connection = original_create_connection
-    bundled_plugins = {
-        manifest.parent.name
-        for manifest in Path("/opt/hermes/plugins/platforms").glob("*/plugin.yaml")
-    }
-    built_in_optional = {
-        platform.value
-        for platform in Platform
-        if platform.value not in {"api_server", "local"}
-    }
-    expected = bundled_plugins | built_in_optional
-    assert "google_chat" in expected, expected
-    assert "whatsapp_cloud" in expected, expected
+        gateway_status.get_running_pid = lambda: 4242
+        gateway_cli._capture_gateway_argv = lambda pid: [
+            "/usr/local/bin/hermes.real",
+            "gateway",
+            "run",
+            "--external-supervisor",
+        ]
+        gateway_cli._get_restart_exit_wait_budget = lambda: 19.0
+        gateway_cli._graceful_restart_via_sigusr1 = lambda pid, timeout: (
+            restart_requests.append((pid, timeout)) or True
+        )
 
-    for name in expected:
-        platform = Platform(name)
-        platform_config = config.platforms.get(platform)
-        assert platform_config is not None, name
-        assert platform_config.enabled is False, (name, platform_config)
-        assert platform_config.token is None, (name, platform_config.token)
-        assert platform_config.api_key is None, (name, platform_config.api_key)
-        assert platform_config.extra == {}, (name, platform_config.extra)
+        assert gateway_cli._restart_via_external_supervisor()
+        assert restart_requests == [(4242, 19.0)], restart_requests
+
+        gateway_cli._capture_gateway_argv = lambda pid: [
+            "/usr/local/bin/hermes.real",
+            "gateway",
+            "run",
+        ]
+        restart_requests.clear()
+        assert not gateway_cli._restart_via_external_supervisor()
+        assert not restart_requests, restart_requests
+    finally:
+        gateway_status.get_running_pid = original_get_running_pid
+        gateway_cli._capture_gateway_argv = original_capture
+        gateway_cli._get_restart_exit_wait_budget = original_budget
+        gateway_cli._graceful_restart_via_sigusr1 = original_restart
+
+    class Runner:
+        should_exit_with_failure = False
+        exit_reason = None
+        exit_code = None
+        _restart_requested = False
+        _restart_via_service = False
+
+    original_supervisor = os.environ.get(EXTERNAL_GATEWAY_SUPERVISOR_ENV)
+    try:
+        os.environ[EXTERNAL_GATEWAY_SUPERVISOR_ENV] = "1"
+        try:
+            run_shutdown._resolve_gateway_exit_verdict(Runner(), True)
+        except SystemExit as error:
+            assert error.code == 79, error.code
+        else:
+            raise AssertionError("externally supervised SIGTERM did not emit recovery status")
+
+        os.environ.pop(EXTERNAL_GATEWAY_SUPERVISOR_ENV, None)
+        assert not run_shutdown._resolve_gateway_exit_verdict(Runner(), True)
+    finally:
+        if original_supervisor is None:
+            os.environ.pop(EXTERNAL_GATEWAY_SUPERVISOR_ENV, None)
+        else:
+            os.environ[EXTERNAL_GATEWAY_SUPERVISOR_ENV] = original_supervisor
+
+    assert run_shutdown.NEMOCLAW_GATEWAY_RECOVERY_EXIT_CODE == 79
+    start_script = Path("/usr/local/bin/nemoclaw-start").read_text(encoding="utf-8")
+    assert "readonly HERMES_GATEWAY_RECOVERY_STATUS=79" in start_script
+
+
+def verify_auxiliary_token_limit() -> None:
+    """Keep explicit auxiliary limits on the managed inference route."""
+    from agent.auxiliary_client import _build_call_kwargs
+
+    common = {
+        "provider": "custom",
+        "model": "qwen3-vl:4b",
+        "messages": [{"role": "user", "content": "probe"}],
+        "max_tokens": 64,
+        "task": "title_generation",
+    }
+    managed = _build_call_kwargs(
+        **common,
+        base_url="https://inference.local/v1",
+    )
+    external = _build_call_kwargs(
+        **common,
+        base_url="https://example.test/v1",
+    )
+    external_moa = _build_call_kwargs(
+        **{**common, "task": "moa_reference"},
+        base_url="https://example.test/v1",
+    )
+
+    assert managed.get("max_tokens") == 64, managed
+    assert "max_tokens" not in external, external
+    assert "max_completion_tokens" not in external, external
+    assert external_moa.get("max_tokens") == 64, external_moa
 
 
 def verify_cron_runtime_source() -> None:
-    import cron.executions
-    import cron.incidents
+    from cron.executions import EXECUTIONS_FILE, _connect
     from hermes_cli.backup import _QUICK_STATE_FILES
     from hermes_constants import get_hermes_home
 
     expected = get_hermes_home().resolve() / "runtime" / "cron-executions.db"
-    # Hermes v2026.9.14 keeps EXECUTIONS_FILE as an optional override and
-    # resolves the production path lazily so a dashboard-entered profile cannot
-    # leak executions into the import-time home. Prove the lazy resolution —
-    # in executions._connect and the shared incidents._db_path — lands under
-    # runtime/cron-executions.db rather than asserting the override constant.
-    assert cron.executions.EXECUTIONS_FILE is None
-    conn = cron.executions._connect()
+    assert EXECUTIONS_FILE is None
+    connection = _connect()
     try:
-        assert expected.exists(), expected
+        databases = [tuple(row) for row in connection.execute("PRAGMA database_list").fetchall()]
     finally:
-        conn.close()
-    assert cron.incidents._db_path() == expected
+        connection.close()
+    assert databases == [(0, "main", str(expected))], databases
     assert "runtime/cron-executions.db" in _QUICK_STATE_FILES
     assert "cron/executions.db" not in _QUICK_STATE_FILES
 
 
 def verify_session_preview() -> None:
+    import contextlib
+    import io
+    from types import SimpleNamespace
+
+    from hermes_cli.sessions_cmd import cmd_sessions
     from hermes_state import SessionDB
 
     db = SessionDB()
     session_id = "nemoclaw-preview-smoke"
-    db.create_session(session_id, "cli")
+    db.create_session(session_id, "cli", cwd="/sandbox")
+    assert db.set_auto_title(
+        session_id,
+        "NEMOCLAW_PREVIEW_FIRST",
+        source=SessionDB.TITLE_SOURCE_DERIVED,
+    )
     db.append_message(session_id, "user", "NEMOCLAW_PREVIEW_FIRST")
     db.append_message(session_id, "assistant", "ack")
     db.append_message(session_id, "user", "NEMOCLAW_PREVIEW_LATEST")
     rows = db.list_sessions_rich(limit=1)
     assert rows and rows[0]["id"] == session_id, rows
     assert rows[0]["preview"] == "NEMOCLAW_PREVIEW_LATEST", rows
+    db.close()
+
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        result = cmd_sessions(
+            SimpleNamespace(
+                sessions_action="list",
+                source=None,
+                limit=1,
+                workspace=None,
+            )
+        )
+    rendered = output.getvalue()
+    assert result is None, result
+    assert "NEMOCLAW_PREVIEW_LATEST" in rendered, rendered
+    assert "NEMOCLAW_PREVIEW_FIRST" not in rendered, rendered
+
+    db = SessionDB()
+    assert db.set_session_title(session_id, "NEMOCLAW_USER_TITLE")
+    db.close()
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        result = cmd_sessions(
+            SimpleNamespace(
+                sessions_action="list",
+                source=None,
+                limit=1,
+                workspace=None,
+            )
+        )
+    rendered = output.getvalue()
+    assert result is None, result
+    assert "NEMOCLAW_USER_TITLE" in rendered, rendered
+    assert "NEMOCLAW_PREVIEW_LATEST" not in rendered, rendered
 
 
 def verify_session_delete() -> None:
     from hermes_state import SessionDB
 
     db = SessionDB()
-    # The source patch and the managed policy both select SQLite memory mode.
     temp_store = db._conn.execute("PRAGMA temp_store").fetchone()
-    assert temp_store is not None and tuple(temp_store)[0] == 2, temp_store
+    normalized_temp_store = tuple(temp_store) if temp_store is not None else None
+    assert normalized_temp_store and normalized_temp_store[0] == 2, temp_store
     session_id = "nemoclaw-session-delete-smoke"
     db.create_session(session_id, "cli")
     db.append_message(session_id, "user", "probe message 1")
@@ -213,30 +390,121 @@ def verify_session_delete() -> None:
     assert not any(r["id"] == session_id for r in rows), "session still present after delete"
 
 
-def verify_mcp_http_proxy() -> None:
-    import os
+_SESSION_STATE_PROBE_ID = "nemoclaw-cross-uid-session-probe"
+_SESSION_STATE_DIRECTORY = Path("/sandbox/.hermes/runtime")
+_SESSION_STATE_SIDECAR_NAMES = ("state.db-wal", "state.db-shm")
 
-    from tools import mcp_tool_transport as transport
 
-    source = Path(transport.__file__).read_text(encoding="utf-8")
-    assert source.count("**_nemoclaw_env_proxy(url))") == 2, "MCP HTTP transports lack the proxy"
-    names = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
-    saved = {name: os.environ.get(name) for variant in names for name in (variant, variant.upper())}
+def _session_state_journal_mode(db: object) -> str:
+    connection = getattr(db, "_conn")
+    row = connection.execute("PRAGMA journal_mode").fetchone()
+    assert row and isinstance(row[0], str), row
+    journal_mode = row[0].lower()
+    assert journal_mode in {"delete", "wal"}, journal_mode
+    return journal_mode
+
+
+def _verify_session_state_metadata(
+    journal_mode: str, expected_owners: dict[str, str]
+) -> None:
+    import grp
+    import pwd
+    import stat
+
+    expected_names = {"state.db"}
+    if journal_mode == "wal":
+        expected_names.update(_SESSION_STATE_SIDECAR_NAMES)
+    elif journal_mode == "delete":
+        for name in _SESSION_STATE_SIDECAR_NAMES:
+            path = _SESSION_STATE_DIRECTORY / name
+            try:
+                metadata = path.lstat()
+            except FileNotFoundError:
+                continue
+            raise AssertionError((path, metadata))
+    else:
+        raise AssertionError(journal_mode)
+
+    assert set(expected_owners) == expected_names, expected_owners
+    for name in expected_names:
+        path = _SESSION_STATE_DIRECTORY / name
+        metadata = path.lstat()
+        assert stat.S_ISREG(metadata.st_mode), (path, metadata)
+        assert metadata.st_nlink == 1, (path, metadata.st_nlink)
+        assert pwd.getpwuid(metadata.st_uid).pw_name == expected_owners[name], (
+            path,
+            metadata.st_uid,
+        )
+        assert grp.getgrgid(metadata.st_gid).gr_name == "sandbox", (path, metadata.st_gid)
+        assert stat.S_IMODE(metadata.st_mode) == 0o660, (path, oct(metadata.st_mode))
+
+
+def verify_session_state_create() -> None:
+    from hermes_state import SessionDB
+
+    db = SessionDB()
     try:
-        for name in saved:
-            os.environ.pop(name, None)
-        assert transport._nemoclaw_env_proxy("https://gateway.example/mcp/") == {}
-        os.environ["https_proxy"] = "http://10.200.0.1:3128"
-        os.environ["no_proxy"] = "localhost,127.0.0.1"
-        proxied = transport._nemoclaw_env_proxy("https://gateway.example/mcp/")
-        assert proxied == {"proxy": "http://10.200.0.1:3128"}, proxied
-        assert transport._nemoclaw_env_proxy("http://127.0.0.1:8642/mcp") == {}
+        db.create_session(_SESSION_STATE_PROBE_ID, "gateway")
+        db.append_message(_SESSION_STATE_PROBE_ID, "user", "gateway-created")
+        rows = db.list_sessions_rich(limit=10)
+        assert any(row["id"] == _SESSION_STATE_PROBE_ID for row in rows), rows
+        journal_mode = _session_state_journal_mode(db)
+        expected_owners = {"state.db": "gateway"}
+        if journal_mode == "wal":
+            expected_owners.update(
+                {name: "gateway" for name in _SESSION_STATE_SIDECAR_NAMES}
+            )
+        _verify_session_state_metadata(journal_mode, expected_owners)
     finally:
-        for name, value in saved.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
+        db.close()
+
+
+def verify_session_state_reopen() -> None:
+    from hermes_state import SessionDB
+
+    db = SessionDB()
+    try:
+        rows = db.list_sessions_rich(limit=10)
+        assert any(row["id"] == _SESSION_STATE_PROBE_ID for row in rows), rows
+        db.append_message(_SESSION_STATE_PROBE_ID, "assistant", "sandbox-appended")
+        messages = db.get_messages(_SESSION_STATE_PROBE_ID)
+        assert [message["content"] for message in messages[-2:]] == [
+            "gateway-created",
+            "sandbox-appended",
+        ], messages
+        journal_mode = _session_state_journal_mode(db)
+        expected_owners = {"state.db": "gateway"}
+        if journal_mode == "wal":
+            expected_owners.update(
+                {name: "sandbox" for name in _SESSION_STATE_SIDECAR_NAMES}
+            )
+        _verify_session_state_metadata(journal_mode, expected_owners)
+        assert db.delete_session(_SESSION_STATE_PROBE_ID)
+        assert not any(
+            row["id"] == _SESSION_STATE_PROBE_ID
+            for row in db.list_sessions_rich(limit=10)
+        )
+    finally:
+        db.close()
+
+
+def verify_agent_home(*, hermes_home: Path = Path("/sandbox/.hermes")) -> None:
+    from types import SimpleNamespace
+
+    from agent import system_prompt
+    from tools import bot_mode_dm
+
+    ledger = (hermes_home / "state.db").resolve()
+    assert ledger == hermes_home / "runtime" / "state.db", ledger
+    profile_ledger = hermes_home / "profiles" / "agent-home-probe" / "state.db"
+    for db_path, expected in ((ledger, hermes_home), (profile_ledger, profile_ledger.parent)):
+        agent = SimpleNamespace(_session_db=SimpleNamespace(db_path=db_path))
+        homes = (
+            system_prompt._agent_home(agent),
+            system_prompt._agent_skills_dir(agent),
+            bot_mode_dm._agent_home(agent),
+        )
+        assert homes == (expected, expected / "skills", str(expected)), (db_path, homes)
 
 
 def verify_discord_recovery_source() -> None:
@@ -259,6 +527,7 @@ def verify_langfuse_credentials() -> None:
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     validate = module._validate_langfuse_key
+    validate_base_url = module._validate_langfuse_base_url
     assert validate("HERMES_LANGFUSE_PUBLIC_KEY", "pk-lf-public") is None
     assert validate("HERMES_LANGFUSE_SECRET_KEY", "sk-lf-secret") is None
     assert (
@@ -278,10 +547,24 @@ def verify_langfuse_credentials() -> None:
     assert (
         validate(
             "HERMES_LANGFUSE_PUBLIC_KEY",
+            f"openshell:resolve:env:s{'a' * 64}_LANGFUSE_PUBLIC_KEY",
+        )
+        is None
+    )
+    assert (
+        validate(
+            "HERMES_LANGFUSE_PUBLIC_KEY",
             "openshell:resolve:env:LANGFUSE_SECRET_KEY",
         )
         is not None
     )
+    assert validate_base_url("https://cloud.langfuse.com") is None
+    assert validate_base_url("https://langfuse.example.test:8443/base") is None
+    assert validate_base_url("http://cloud.langfuse.com") is not None
+    assert validate_base_url("https://user:pass@cloud.langfuse.com") is not None
+    assert validate_base_url("https://cloud.langfuse.com?project=other") is not None
+    assert validate_base_url("https://cloud.langfuse.com#fragment") is not None
+    assert validate_base_url("https://cloud.langfuse.com:invalid") is not None
     assert (
         validate(
             "HERMES_LANGFUSE_SECRET_KEY",
@@ -289,19 +572,27 @@ def verify_langfuse_credentials() -> None:
         )
         is not None
     )
-
-
-def verify_dashboard_policy(path: Path) -> None:
-    import yaml
-    from managed_policy import load_managed_policy, policy_value
-
-    config = yaml.safe_load(path.read_text(encoding="utf-8"))
-    policy = load_managed_policy()
-    for dotted_path in policy["managed_paths"]:
-        expected = policy_value(policy["config"], dotted_path)
-        actual = policy_value(config, dotted_path)
-        assert actual == expected, (dotted_path, actual, expected)
-    path.unlink()
+    assert (
+        validate(
+            "HERMES_LANGFUSE_PUBLIC_KEY",
+            f"openshell:resolve:env:s{'a' * 63}_LANGFUSE_PUBLIC_KEY",
+        )
+        is not None
+    )
+    assert (
+        validate(
+            "HERMES_LANGFUSE_PUBLIC_KEY",
+            f"openshell:resolve:env:s{'a' * 65}_LANGFUSE_PUBLIC_KEY",
+        )
+        is not None
+    )
+    assert (
+        validate(
+            "HERMES_LANGFUSE_PUBLIC_KEY",
+            f"openshell:resolve:env:s{'A' * 64}_LANGFUSE_PUBLIC_KEY",
+        )
+        is not None
+    )
 
 
 def verify_cron_create() -> None:
@@ -313,6 +604,35 @@ def verify_cron_create() -> None:
     )
     assert created["job_id"] == "nemoclaw-cross-uid-create-probe"
     assert created["status"] == "claimed"
+
+
+def verify_secure_directory_modes() -> None:
+    import stat
+
+    from hermes_cli.config import _secure_dir
+
+    assert os.environ.get("HERMES_SKIP_CHMOD") == "1"
+    expected_modes = {
+        Path("/sandbox/.hermes"): 0o3770,
+        Path("/sandbox/.hermes/runtime"): 0o2770,
+    }
+    for path, expected_mode in expected_modes.items():
+        before = path.stat()
+        assert stat.S_IMODE(before.st_mode) == expected_mode, (
+            path,
+            oct(before.st_mode),
+        )
+        _secure_dir(path)
+        after = path.stat()
+        assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid), (
+            path,
+            before,
+            after,
+        )
+        assert stat.S_IMODE(after.st_mode) == expected_mode, (
+            path,
+            oct(after.st_mode),
+        )
 
 
 def verify_cron_backup() -> None:
@@ -420,163 +740,79 @@ def verify_discord_reopen() -> None:
     assert store.call(reopen_probe) == ("gateway-reopened",)
 
 
-RUNTIME_CONFIG_GUARD = "/usr/local/lib/nemoclaw/hermes-runtime-config-guard.py"
-CAP_DAC_OVERRIDE = 1
-CAP_FSETID = 4
+def verify_googlechat_override_seams(
+    path: Path = Path("/opt/hermes/plugins/platforms/google_chat/adapter.py"),
+) -> None:
+    """Fail the build when a Google Chat definition the channel override binds moves.
 
-
-def _effective_capabilities() -> int:
-    for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
-        if line.startswith("CapEff:"):
-            return int(line.split()[1], 16)
-    raise AssertionError("CapEff is missing from /proc/self/status")
-
-
-def _load_runtime_config_guard():
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "nemoclaw_runtime_config_guard_probe", RUNTIME_CONFIG_GUARD
-    )
-    assert spec is not None and spec.loader is not None
-    guard = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = guard
-    spec.loader.exec_module(guard)
-    return guard
-
-
-def _metadata(path: str) -> tuple[int, int, int]:
-    import os
-    import stat
-
-    st = os.lstat(path)
-    return st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)
-
-
-def _apply_metadata(target: str, source: str) -> None:
-    import os
-
-    uid, gid, mode = _metadata(source)
-    os.chown(target, uid, gid)
-    # chown can clear set-id bits, so chmod follows it.
-    os.chmod(target, mode)
-
-
-def verify_guard_without_dac_override() -> None:
-    """Prove root guard writes need neither CAP_DAC_OVERRIDE nor CAP_FSETID.
-
-    OpenShell 0.0.92 with podman drops both capabilities from every sandbox,
-    so ClawShell's root exec of the guard is held to ordinary permission bits
-    (NemoClaw #21). Run the api profile bootstrap, its retry, normalize,
-    write-config and verify, plus a default-profile write-config against a
-    copy of /sandbox/.hermes, in a process without both capabilities. Then
-    remove every artifact so first boot still seals a fresh api profile.
+    The override subclasses the bundled adapter because ``PlatformEntry`` carries
+    no credential or transport field. Those names are Hermes internals, so pin
+    them: an upgrade that renames one stops the build instead of letting the
+    channel fall back to the stock adapter unnoticed.
     """
-    import contextlib
-    import hashlib
-    import io
-    import os
-    import shutil
-    import tempfile
-
-    assert os.geteuid() == 0 and os.getegid() == 0
-    caps = _effective_capabilities()
-    dropped = (1 << CAP_DAC_OVERRIDE) | (1 << CAP_FSETID)
-    assert not caps & dropped, f"probe must run without DAC_OVERRIDE/FSETID: {caps:#x}"
-
-    guard = _load_runtime_config_guard()
-    # main() joins these groups before dispatching any action.
-    guard._join_managed_runtime_groups()
-    api_dir = guard.HERMES_API_PROFILE_DIR
-    profiles_dir = os.path.dirname(api_dir)
-    api_root = os.path.dirname(profiles_dir)
-    sealed_artifacts = (api_dir, guard.HERMES_API_ANCHOR_FILE, guard.HERMES_API_RECORD_FILE)
-    for path in sealed_artifacts:
-        assert not os.path.lexists(path), path
-    chain = {path: _metadata(path) for path in (api_root, profiles_dir)}
-    assert set(chain.values()) == {(0, 0, 0o711)}, chain
-
-    scratch = tempfile.mkdtemp(prefix="nemoclaw-guard-probe-")
-    try:
-        guard.HERMES_API_STATE_FILE = os.path.join(scratch, "hermes-api-restart-seal.json")
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            guard.bootstrap_api_profile()
-            guard.bootstrap_api_profile()
-            guard.normalize_api_profile()
-            config = Path(api_dir, "config.yaml").read_bytes()
-            guard.write_api_config_transaction(hashlib.sha256(config).hexdigest(), config)
-            guard.verify_api_profile()
-        assert output.getvalue().split() == [
-            "bootstrapped=1",
-            "verified=1",
-            "normalized=1",
-            "verified=1",
-        ], output.getvalue()
-        assert not os.path.lexists(guard.HERMES_API_STATE_FILE)
-
-        # Default profile: seal, replace, and restore /sandbox/.hermes
-        # metadata on a copy, so the image's own sealed files stay untouched.
-        sandbox_copy = os.path.join(scratch, "sandbox")
-        hermes_copy = os.path.join(sandbox_copy, ".hermes")
-        os.mkdir(sandbox_copy, 0o700)
-        os.mkdir(hermes_copy, 0o700)
-        for name in ("config.yaml", ".env"):
-            target = os.path.join(hermes_copy, name)
-            shutil.copyfile(f"/sandbox/.hermes/{name}", target, follow_symlinks=False)
-            _apply_metadata(target, f"/sandbox/.hermes/{name}")
-        strict_text = Path("/etc/nemoclaw/hermes.config-hash").read_text(encoding="utf-8")
-        copied_text = strict_text.replace("  /sandbox/.hermes/", f"  {hermes_copy}/")
-        assert copied_text != strict_text
-        hash_copy = os.path.join(scratch, "hermes.config-hash")
-        for target, source in (
-            (hash_copy, "/etc/nemoclaw/hermes.config-hash"),
-            (os.path.join(hermes_copy, ".config-hash"), "/sandbox/.hermes/.config-hash"),
-        ):
-            Path(target).write_text(copied_text, encoding="utf-8")
-            _apply_metadata(target, source)
-        _apply_metadata(hermes_copy, "/sandbox/.hermes")
-        _apply_metadata(sandbox_copy, "/sandbox")
-        before = {
-            path: _metadata(path)
-            for path in (
-                sandbox_copy,
-                hermes_copy,
-                *(os.path.join(hermes_copy, name) for name in guard.SEALED_FILE_NAMES),
-            )
-        }
-        assert before[hermes_copy] == _metadata("/sandbox/.hermes"), before
-        assert before[sandbox_copy] == _metadata("/sandbox"), before
-        state_dir = os.path.join(scratch, "run")
-        os.mkdir(state_dir, 0o700)
-        state_file = os.path.join(state_dir, "hermes-restart-seal.json")
-        config = Path(hermes_copy, "config.yaml").read_bytes()
-        guard.write_config_transaction(
-            hermes_copy, hash_copy, state_file, hashlib.sha256(config).hexdigest(), config
+    source = path.read_text(encoding="utf-8")
+    expected = {
+        "def _validate_config(self) -> Tuple[str, Optional[str]]:": 1,
+        "def _load_sa_credentials(self) -> Any:": 1,
+        "def _new_authed_http(self) -> Any:": 1,
+        "async def connect(self, *, is_reconnect: bool = False) -> bool:": 1,
+        # The override reports no subscription, so connect() skips both the
+        # gRPC subscriber precheck and the bundled supervisor.
+        "if subscription_path is not None and not await self._check_subscription(subscription_path, credentials):": 1,
+        "self._supervisor_task = asyncio.create_task(self._run_supervisor()) if subscription_path is not None else None": 1,
+    }
+    for needle, count in expected.items():
+        actual = source.count(needle)
+        assert actual == count, (
+            f"{path}: expected {count} occurrence(s) of {needle!r}, found {actual}. "
+            "The Google Chat channel override binds this definition; re-review "
+            "src/lib/messaging/channels/googlechat/runtime/hermes-adapter.py before "
+            "upgrading Hermes."
         )
-        after = {path: _metadata(path) for path in before}
-        assert after == before, (before, after)
-        assert not os.path.lexists(state_file)
-        assert not os.path.lexists(
-            os.path.join(hermes_copy, guard.RESTART_ORPHAN_MARKER_NAME)
-        )
-    finally:
-        # The copies end up sandbox-owned; hand them back to root to remove them.
-        for current, dirs, files in os.walk(scratch):
-            for name in (*dirs, *files):
-                os.chown(os.path.join(current, name), 0, 0, follow_symlinks=False)
-        shutil.rmtree(scratch)
-        if os.path.isdir(api_dir):
-            shutil.rmtree(api_dir)
-        for path in sealed_artifacts[1:]:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(path)
-    for path in sealed_artifacts:
-        assert not os.path.lexists(path), path
-    assert {path: _metadata(path) for path in chain} == chain
+
+
+def verify_managed_runtime_capability() -> None:
+    """Require the packaged ACP adapter and lazy MCP HTTP client surfaces."""
+    import importlib.metadata as metadata
+
+    import acp
+    import mcp
+    from acp_adapter.server import HermesACPAgent
+    from tools import mcp_tool
+
+    _ = (acp, mcp, HermesACPAgent)
+    if metadata.version("agent-client-protocol") != "0.9.0":
+        raise RuntimeError("Hermes ACP SDK version is unavailable")
+    if not mcp_tool._ensure_mcp_sdk() or not getattr(mcp_tool, "_MCP_AVAILABLE", False):
+        raise RuntimeError("Hermes MCP client runtime is unavailable")
+    if not getattr(mcp_tool, "_MCP_HTTP_AVAILABLE", False):
+        raise RuntimeError("Hermes MCP Streamable HTTP runtime is unavailable")
+
+
+def verify_web_search_availability() -> None:
+    """Offer Hermes web tools only when the managed policy keeps a web route."""
+    from hermes_cli.config import load_config
+    from hermes_cli.tools_config import _get_platform_tools
+    from managed_policy import load_managed_policy
+    from model_tools import get_tool_definitions
+
+    web = load_managed_policy()["config"].get("web") or {}
+    expected = web.get("keyless_fallback", True) is not False
+    toolsets = sorted(_get_platform_tools(load_config(), "cli"))
+    names = {
+        item["function"]["name"]
+        for item in get_tool_definitions(enabled_toolsets=toolsets, quiet_mode=True)
+    }
+    for tool in ("web_search", "web_extract"):
+        if (tool in names) != expected:
+            state = "omits" if expected else "offers"
+            raise RuntimeError(f"Hermes {state} {tool} against the managed web policy")
 
 
 COMMANDS: dict[str, Callable[[], None]] = {
+    "agent-home": verify_agent_home,
+    "auxiliary-token-limit": verify_auxiliary_token_limit,
+    "compatibility-retirement": verify_compatibility_retirement,
     "cron-backup": verify_cron_backup,
     "cron-create": verify_cron_create,
     "cron-reopen": verify_cron_reopen,
@@ -585,25 +821,27 @@ COMMANDS: dict[str, Callable[[], None]] = {
     "discord-create": verify_discord_create,
     "discord-recovery-source": verify_discord_recovery_source,
     "discord-reopen": verify_discord_reopen,
+    "external-supervisor-restart": verify_external_supervisor_restart,
     "gateway-process-identity": verify_gateway_process_identity,
+    "googlechat-override-seams": verify_googlechat_override_seams,
     "gateway-runtime-metadata": verify_gateway_runtime_metadata,
-    "guard-without-dac-override": verify_guard_without_dac_override,
     "langfuse-credentials": verify_langfuse_credentials,
-    "mcp-http-proxy": verify_mcp_http_proxy,
-    "neutral-platform-inertness": verify_neutral_platform_inertness,
+    "managed-runtime-capability": verify_managed_runtime_capability,
     "profile-policy": verify_profile_policy,
+    "prepare-generated-config": prepare_generated_config,
     "session-delete": verify_session_delete,
     "session-preview": verify_session_preview,
+    "session-state-create": verify_session_state_create,
+    "session-state-reopen": verify_session_state_reopen,
+    "secure-directory-modes": verify_secure_directory_modes,
+    "web-search-availability": verify_web_search_availability,
 }
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) == 3 and argv[1] == "dashboard-policy":
-        verify_dashboard_policy(Path(argv[2]))
-        return 0
     if len(argv) != 2 or argv[1] not in COMMANDS:
-        commands = ", ".join(sorted([*COMMANDS, "dashboard-policy"]))
-        raise SystemExit(f"usage: {Path(argv[0]).name} <command> [path]\ncommands: {commands}")
+        commands = ", ".join(sorted(COMMANDS))
+        raise SystemExit(f"usage: {Path(argv[0]).name} <command>\ncommands: {commands}")
     COMMANDS[argv[1]]()
     return 0
 

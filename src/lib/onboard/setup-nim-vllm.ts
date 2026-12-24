@@ -1,12 +1,20 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import { isDeepStrictEqual } from "node:util";
+
 import {
   assertEndpointResolvesPublic,
   isTrustedPrivateEndpointCapability,
   type TrustedPrivateEndpointCapability,
 } from "../inference/endpoint-ssrf-preflight";
-import { VLLM_MODELS } from "../inference/vllm-models";
+import type { RequestedServingProfileModel } from "../inference/serving/requested-profile-model";
+import type { ManagedVllmProviderBinding } from "../inference/local";
+import {
+  ManagedVllmInspectionError,
+  UnsafeLegacyVllmBindingsError,
+} from "../inference/serving/vllm-host-local-lifecycle";
+import { resolveVllmModelAlias } from "../inference/vllm-models";
 import { isLoopbackHostname } from "../private-networks";
 import { cliName } from "./branding";
 import type { SetupNimSelectionResult, SetupNimSelectionState } from "./setup-nim-flow";
@@ -25,6 +33,13 @@ export interface SetupNimVllmSelectionOptions {
   managedInstall?: boolean;
   /** True when the already-detected GPU confirms DGX Spark (covers firmware-unknown GB10 hosts). */
   sparkHost?: boolean;
+  /**
+   * Model the serving profile requested for this run declares, when one was and
+   * its backend is vLLM. A running server answers that request only if it serves
+   * that model; otherwise onboarding stores a recorded route the profile does not
+   * describe while the review screen still shows the profile (#9563).
+   */
+  servingProfileModel?: RequestedServingProfileModel | null;
 }
 
 export interface SetupNimVllmDeps {
@@ -32,7 +47,7 @@ export interface SetupNimVllmDeps {
   runCapture(args: string[], options: { ignoreError: boolean }): string;
   getLocalProviderBaseUrl(provider: string): string | null;
   getLocalProviderValidationBaseUrl(provider: string): string | null;
-  getManagedVllmProviderBinding(): { baseUrl: string; apiKey: string } | null;
+  getManagedVllmProviderBinding(): ManagedVllmProviderBinding | null;
   queryVllmModels(baseUrl: string, apiKey: string): string;
   isSafeModelId(model: string): boolean;
   requireValue<T>(value: T | null | undefined, message: string): T;
@@ -139,31 +154,49 @@ function reportedModelMatchesRequest(
   if (detectedModel === requestedModel) return true;
   const root = reportedModelRoot(findVllmModelEntry(models, detectedModel));
   if (!root) return false;
-  const normalizedRequest = requestedModel.toLowerCase();
-  const registeredModel = VLLM_MODELS.find(
-    (model) =>
-      model.id.toLowerCase() === normalizedRequest ||
-      model.servedModelId?.toLowerCase() === normalizedRequest,
-  );
+  const registeredModel = resolveVllmModelAlias(requestedModel);
   return root.toLowerCase() === (registeredModel?.id ?? requestedModel).toLowerCase();
 }
 
-/** Preserve the checkpoint identity proven by the vLLM model response. */
+/**
+ * A running endpoint answers a requested profile under the alias the recipe pins,
+ * or under any alias whose reported root is the declared model. An endpoint that
+ * reports no safe root answers only under the pinned alias.
+ */
+function reportedModelMatchesServingProfile(
+  models: VllmModels,
+  detectedModel: string,
+  profile: RequestedServingProfileModel,
+): boolean {
+  if (detectedModel === profile.servedName) return true;
+  const root = reportedModelRoot(findVllmModelEntry(models, detectedModel));
+  return root !== null && root.toLowerCase() === profile.modelId.toLowerCase();
+}
+
+/** Prefer the owned recipe identity when its reviewed launcher serves a local snapshot. */
 function validatedVllmModelIdentity(
   models: VllmModels,
   detectedModel: string,
   requestedModel: string | null,
+  managedBinding: ManagedVllmProviderBinding | null | undefined,
 ): string | null {
   const root = reportedModelRoot(findVllmModelEntry(models, detectedModel));
+  const registeredModel = resolveVllmModelAlias(requestedModel ?? detectedModel);
+  if (
+    root?.startsWith("/") &&
+    (requestedModel === null || requestedModel === detectedModel) &&
+    managedBinding?.serving &&
+    registeredModel?.runtimeVariants?.some(
+      (variant) =>
+        variant.reviewedCode &&
+        variant.servedModelId === detectedModel &&
+        isDeepStrictEqual(variant.servingCatalog, managedBinding.serving),
+    )
+  ) {
+    return registeredModel.id;
+  }
   if (root) return root;
   if (!requestedModel || detectedModel !== requestedModel) return null;
-  const normalizedRequest = requestedModel.toLowerCase();
-  const registeredModel = VLLM_MODELS.find(
-    (model) =>
-      model.envValue.toLowerCase() === normalizedRequest ||
-      model.id.toLowerCase() === normalizedRequest ||
-      model.servedModelId?.toLowerCase() === normalizedRequest,
-  );
   return registeredModel?.id ?? requestedModel;
 }
 
@@ -244,8 +277,13 @@ export function createSetupNimVllmHandler(
     let managedBinding: ReturnType<SetupNimVllmDeps["getManagedVllmProviderBinding"]>;
     try {
       managedBinding = deps.getManagedVllmProviderBinding();
-    } catch {
-      console.error("  Managed vLLM authentication state is unsafe or unreadable.");
+    } catch (error) {
+      console.error(
+        error instanceof UnsafeLegacyVllmBindingsError ||
+          error instanceof ManagedVllmInspectionError
+          ? `  ${error.message}`
+          : "  Managed vLLM authentication state is unsafe or unreadable.",
+      );
       deps.exitProcess(1);
     }
     state.endpointUrl = managedBinding?.baseUrl ?? deps.getLocalProviderBaseUrl(state.provider);
@@ -258,7 +296,9 @@ export function createSetupNimVllmHandler(
     const requiredModel = typeof state.model === "string" ? state.model : null;
 
     const validationBaseUrl =
-      managedBinding?.baseUrl ?? deps.getLocalProviderValidationBaseUrl(state.provider);
+      managedBinding?.validationBaseUrl ??
+      managedBinding?.baseUrl ??
+      deps.getLocalProviderValidationBaseUrl(state.provider);
     if (!validationBaseUrl) {
       console.error("  Local vLLM validation URL could not be determined.");
       deps.exitProcess(1);
@@ -309,6 +349,37 @@ export function createSetupNimVllmHandler(
       console.error("  Detected vLLM model ID contains invalid characters.");
       deps.exitProcess(1);
     }
+    const servingProfile = options.servingProfileModel ?? null;
+    if (
+      servingProfile &&
+      !reportedModelMatchesServingProfile(models, detectedModel, servingProfile)
+    ) {
+      const declared = `serves '${servingProfile.modelId}' as '${servingProfile.servedName}'`;
+      console.error(
+        managedEndpoint
+          ? `  Serving profile '${servingProfile.presetId}' ${declared}, but the managed vLLM ` +
+              `endpoint reports '${detectedModel}'.`
+          : `  Serving profile '${servingProfile.presetId}' ${declared}, but vLLM on ` +
+              `localhost:${deps.VLLM_PORT} reports '${detectedModel}'.`,
+      );
+      console.error(
+        "  Onboarding would store that model as the sandbox's recorded route, so the agent " +
+          "would use a model the profile does not declare.",
+      );
+      console.error(
+        managedEndpoint
+          ? "  Stop the managed vLLM deployment, then rerun the original install/onboard command."
+          : `  Stop the existing vLLM server on localhost:${deps.VLLM_PORT}, then rerun the ` +
+              "original install/onboard command.",
+      );
+      console.error(
+        `  To keep '${detectedModel}' instead, start detailed setup without a profile:`,
+      );
+      console.error("    unset NEMOCLAW_SERVING_PRESET NEMOCLAW_PROVIDER");
+      console.error(`    ${cliName()} onboard --fresh`);
+      console.error("  Then select Local vLLM when prompted.");
+      deps.exitProcess(1);
+    }
     if (
       requiredModel &&
       detectedModel !== requiredModel &&
@@ -330,7 +401,12 @@ export function createSetupNimVllmHandler(
       console.error("  Then select Local vLLM when prompted.");
       deps.exitProcess(1);
     }
-    const modelIdentity = validatedVllmModelIdentity(models, detectedModel, requiredModel);
+    const modelIdentity = validatedVllmModelIdentity(
+      models,
+      detectedModel,
+      requiredModel,
+      managedBinding,
+    );
     state.model = detectedModel;
     state.assertRouteCompatible?.();
     console.log(`  Detected model: ${state.model}`);

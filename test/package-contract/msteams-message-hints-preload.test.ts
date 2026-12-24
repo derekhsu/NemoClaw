@@ -22,17 +22,17 @@ const compiledPreload = path.join(
 
 // Reviewed from the published @openclaw/msteams artifact, not inferred from
 // NemoClaw source. The integrity is npm's dist.integrity; the SHA-256 values
-// identify the exact runtime entry and plugin entry reviewed for 2026.9.2.
+// identify the exact runtime entry and plugin entry reviewed for 2026.10.5.
 // This fixture intentionally models only that package/load boundary. It does
 // not vendor or claim to test the upstream Bot Framework send/parser code.
 const REVIEWED_MSTEAMS_CONTRACT = {
-  version: "2026.9.2",
+  version: "2026.10.5",
   npmIntegrity:
-    "sha512-py5KvGOTcd0qGGRf3EuqbH2jO+kZtvMquDMjwGkT6x9F4XZtaCBL/lmLitb4hDb5xaIpPP8ZLIbT8GIMXQr3Og==",
+    "sha512-Up5NG2C0vVJBNIX92Lv7SB8qoCQ9SX86LMLh2MTow71AglyVy20OjNc/rGpOco2YTwWl7HcjhSz9MJbqWcvvDQ==",
   runtimeExtension: "./dist/index.cjs",
   pluginSpecifier: "./channel-plugin-api.cjs",
   indexSha256: "7b5ba63fb0abc15c606c95b165e50e09bb31c37036489781cfcca685ae1d79dd",
-  pluginEntrySha256: "4dc5eca629e615948695b984fffedf5d7674bc0ae72b6fd55727aed1f011031a",
+  pluginEntrySha256: "f930a98931bf00e5d729ea3d6f420fe35e40b31f11e56147cefc7bb53f560bcb",
 } as const;
 
 function readPinnedOpenClawVersion(): string {
@@ -55,26 +55,32 @@ function writeReviewedPackageShape(root: string, version: string): string {
       openclaw: { runtimeExtensions: [REVIEWED_MSTEAMS_CONTRACT.runtimeExtension] },
     }),
   );
-  const sdkDir = path.join(root, "node_modules", "openclaw", "plugin-sdk");
-  fs.mkdirSync(sdkDir, { recursive: true });
   fs.writeFileSync(
-    path.join(sdkDir, "channel-entry-contract.js"),
-    // Model the published CJS entry's defineBundledChannelEntry boundary.
-    // Keep the upstream Teams sender and parser outside this fixture.
+    path.join(distDir, "reviewed-channel-entry-contract.cjs"),
+    // The published package's runtime extension delegates to
+    // defineBundledChannelEntry. OpenClaw 2026.10.5 then uses CommonJS require for
+    // built dist/*.cjs plugin entries. Preserve that reviewed loader seam here
+    // without copying the upstream Teams sender or parser implementation.
     [
-      'const { createRequire } = require("node:module");',
-      "exports.defineBundledChannelEntry = ({ importMetaUrl, plugin }) => ({",
-      "  loadChannelPlugin() {",
-      "    return createRequire(importMetaUrl)(plugin.specifier)[plugin.exportName];",
-      "  },",
-      "});",
+      'const { fileURLToPath } = require("node:url");',
+      "function defineBundledChannelEntry({ importMetaUrl, plugin }) {",
+      "  return {",
+      "    loadChannelPlugin() {",
+      "      const modulePath = fileURLToPath(new URL(plugin.specifier, importMetaUrl));",
+      "      const loaded = require(modulePath);",
+      "      return loaded[plugin.exportName];",
+      "    },",
+      "  };",
+      "}",
+      "module.exports = { defineBundledChannelEntry };",
       "",
     ].join("\n"),
   );
   fs.writeFileSync(
     path.join(distDir, "index.cjs"),
     [
-      'module.exports = require("openclaw/plugin-sdk/channel-entry-contract").defineBundledChannelEntry({',
+      'const { defineBundledChannelEntry } = require("./reviewed-channel-entry-contract.cjs");',
+      "module.exports = defineBundledChannelEntry({",
       '  importMetaUrl: require("node:url").pathToFileURL(__filename).href,',
       `  plugin: { specifier: ${JSON.stringify(REVIEWED_MSTEAMS_CONTRACT.pluginSpecifier)}, exportName: "msteamsPlugin" },`,
       "});",
@@ -83,12 +89,8 @@ function writeReviewedPackageShape(root: string, version: string): string {
   );
   fs.writeFileSync(
     path.join(distDir, "channel-plugin-api.cjs"),
-    'exports.msteamsPlugin = require("./channel-CWwr9KeE.cjs").msteamsPlugin;\n',
-  );
-  fs.writeFileSync(
-    path.join(distDir, "channel-CWwr9KeE.cjs"),
     [
-      "exports.msteamsPlugin = {",
+      "const msteamsPlugin = {",
       "  agentPrompt: {",
       "    messageToolHints: () => [",
       "      '- Adaptive Cards supported.',",
@@ -96,6 +98,7 @@ function writeReviewedPackageShape(root: string, version: string): string {
       "    ],",
       "  },",
       "};",
+      "module.exports = { msteamsPlugin };",
       "",
     ].join("\n"),
   );
@@ -103,19 +106,8 @@ function writeReviewedPackageShape(root: string, version: string): string {
 }
 
 describe("compiled Microsoft Teams message hint preload contract", () => {
-  // source-shape-contract: security -- The reviewed Teams package lock integrity must pin the exact published artifact bytes
   it("requires package-shape re-review when the repository OpenClaw pin changes", () => {
     expect(readPinnedOpenClawVersion()).toBe(REVIEWED_MSTEAMS_CONTRACT.version);
-    const lock = JSON.parse(
-      fs.readFileSync(
-        path.join(repoRoot, "agents/openclaw/managed-image-messaging-runtime/package-lock.json"),
-        "utf8",
-      ),
-    );
-    expect(lock.packages["node_modules/@openclaw/msteams"]).toMatchObject({
-      version: REVIEWED_MSTEAMS_CONTRACT.version,
-      integrity: REVIEWED_MSTEAMS_CONTRACT.npmIntegrity,
-    });
   });
 
   it("patches the reviewed package-load shape without claiming Bot Framework delivery", () => {

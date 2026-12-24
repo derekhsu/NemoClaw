@@ -7,7 +7,8 @@ import {
   dockerPush as adapterDockerPush,
 } from "../adapters/docker/image";
 import { dockerImageInspectFormat } from "../adapters/docker/inspect";
-import { hermesBaseImageSupportsMcp } from "../agent/base-image";
+import { hermesBaseImageSupportsRuntime } from "../agent/base-image";
+import { loadAgent } from "../agent/defs";
 import { readHermesPinnedBaseImageRef } from "../agent/hermes-base-image-pin";
 import { type ResolveBaseImageOptions, resolveSandboxBaseImage } from "../sandbox-base-image";
 import { resolveAgentImageDefinition } from "./agent-image-definition";
@@ -54,7 +55,7 @@ export type ResolveBaseImageInput = {
 export type ResolveDefaultImageBuildBaseImageDeps = {
   resolveSandboxBaseImage?: typeof resolveSandboxBaseImage;
   readHermesPinnedBaseImageRef?: typeof readHermesPinnedBaseImageRef;
-  validateHermesBaseImage?: typeof hermesBaseImageSupportsMcp;
+  validateHermesBaseImage?: (imageRef: string) => boolean;
 };
 
 export type ImageBuildDeps = {
@@ -147,13 +148,19 @@ export async function resolveDefaultImageBuildBaseImage(
   };
   if (input.agent === "hermes") {
     const readPin = deps.readHermesPinnedBaseImageRef ?? readHermesPinnedBaseImageRef;
-    const validate = deps.validateHermesBaseImage ?? hermesBaseImageSupportsMcp;
+    const expectedVersion = loadAgent("hermes").expectedVersion?.trim();
+    if (!expectedVersion) {
+      throw new Error("The Hermes agent manifest does not set expected_version.");
+    }
+    const validate =
+      deps.validateHermesBaseImage ??
+      ((imageRef: string) => hermesBaseImageSupportsRuntime(imageRef, expectedVersion));
     const pinnedRemoteRef = readPin(input.dockerfilePath);
     options.inputPaths = [input.dockerfilePath];
     options.pinnedRemoteRef = pinnedRemoteRef;
-    options.preferPinnedRemoteRef = true;
+    options.requirePinnedRemoteRef = true;
     options.validateImage = validate;
-    options.validationDescription = "the required MCP Streamable HTTP runtime";
+    options.validationDescription = `Hermes ${expectedVersion} with the required MCP Streamable HTTP and ACP runtimes`;
   }
   const resolve = deps.resolveSandboxBaseImage ?? resolveSandboxBaseImage;
   const resolution = resolve(options);

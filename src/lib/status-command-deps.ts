@@ -4,12 +4,11 @@
 import { spawnSync } from "node:child_process";
 import type { CaptureOpenshellResult } from "./adapters/openshell/client";
 import { captureOpenshellCommand } from "./adapters/openshell/client";
+import { createSynchronousCliOpenShellInferenceRouteObserver } from "./adapters/openshell/inference-route-cli";
 import { resolveOpenshell } from "./adapters/openshell/resolve";
-import { OPENSHELL_PROBE_TIMEOUT_MS } from "./adapters/openshell/timeouts";
 import { isObjectRecord } from "./core/json-types";
 import { GATEWAY_PORT } from "./core/ports";
 import { getNamedGatewayLifecycleState } from "./gateway-runtime-action";
-import { getLiveGatewayInference } from "./inference/live";
 import type {
   GatewayHealth,
   MessagingBridgeHealth,
@@ -23,16 +22,23 @@ import {
   runMessagingStatusHooks,
 } from "./messaging/hooks/status-runner";
 import type { MessagingAgentId } from "./messaging/manifest";
-import { resolveGatewayName } from "./onboard/gateway-binding";
+import { resolveGatewayName, resolveSandboxGatewayName } from "./onboard/gateway-binding";
+import { classifyHermesPortableRegistry } from "./onboard/experimental/hermes-portable-onboarding";
+import { inspectPortableAgentReceiptAuthorityForClassification } from "./onboard/experimental/hermes-portable-receipt";
+import { defaultPortableDemoStateDir } from "./onboard/experimental/portable-runtime-receipt-readiness";
+import * as policy from "./policy";
 import { summarizeForDebug } from "./state/onboard-session";
 import * as registry from "./state/registry";
-import { createSystemDeps, parseSshProcesses } from "./state/sandbox-session";
+import { getHermesPortableHostAuthorityEntryCount } from "./state/portable-uninstall-retirement";
+import { createSystemDeps, getActiveSandboxSessions } from "./state/sandbox-session";
 import { getServiceStatuses, showStatus as showServiceStatus } from "./tunnel/services";
+
+const INVENTORY_POLICY_PROBE_TIMEOUT_MS = 2_000;
 
 function captureOpenshell(
   rootDir: string,
   args: string[],
-  opts: { timeout?: number } = {},
+  opts: { maxBuffer?: number; timeout?: number } = {},
 ): CaptureOpenshellResult {
   const openshell = resolveOpenshell();
   if (!openshell) {
@@ -41,6 +47,7 @@ function captureOpenshell(
   return captureOpenshellCommand(openshell, args, {
     cwd: rootDir,
     ignoreError: true,
+    maxBuffer: opts.maxBuffer,
     timeout: opts.timeout,
   });
 }
@@ -216,10 +223,10 @@ function readGatewayLog(rootDir: string, sandboxName: string): string | null {
   }
 }
 
-function probeGatewayHealth(): GatewayHealth {
+async function probeGatewayHealth(): Promise<GatewayHealth> {
   try {
     const expectedGateway = resolveGatewayName(GATEWAY_PORT);
-    const lifecycle = getNamedGatewayLifecycleState(expectedGateway);
+    const lifecycle = await getNamedGatewayLifecycleState(expectedGateway);
     if (lifecycle.state === "healthy_named") {
       return { healthy: true, state: lifecycle.state };
     }
@@ -232,7 +239,7 @@ function probeGatewayHealth(): GatewayHealth {
     return {
       healthy: false,
       state: lifecycle.state,
-      reason: reasonByState[lifecycle.state],
+      reason: lifecycle.error?.message ?? reasonByState[lifecycle.state],
     };
   } catch {
     // A transient probe failure must not mask a real gateway problem, but
@@ -245,9 +252,14 @@ function probeGatewayHealth(): GatewayHealth {
 export function buildStatusCommandDeps(rootDir: string): ShowStatusCommandDeps {
   const opsBin = resolveOpenshell();
   const sessionDeps = opsBin ? createSystemDeps(opsBin) : null;
+  const onboardSummary = summarizeForDebug();
   // Cache the SSH process probe once per command invocation — avoids
   // spawning ps per sandbox row. #2604; mirrors buildListCommandDeps.
   let cachedSshOutput: string | null | undefined;
+  const inferenceRouteObserver = createSynchronousCliOpenShellInferenceRouteObserver((args, opts) =>
+    captureOpenshell(rootDir, args, { maxBuffer: opts.maxBuffer, timeout: opts.timeout }),
+  );
+
   const getCachedSshOutput = (): string | null => {
     if (cachedSshOutput === undefined && sessionDeps) {
       try {
@@ -261,24 +273,38 @@ export function buildStatusCommandDeps(rootDir: string): ShowStatusCommandDeps {
 
   return {
     listSandboxes: () => registry.listSandboxes(),
-    getLiveInference: () =>
-      getLiveGatewayInference(
-        (args, opts) =>
-          captureOpenshell(rootDir, args, {
-            timeout: opts?.timeout,
-          }),
-        { timeout: OPENSHELL_PROBE_TIMEOUT_MS },
-      ).inference,
+    getPolicyPresets: async (sandboxName) => {
+      try {
+        return await policy.getAppliedPresets(sandboxName, INVENTORY_POLICY_PROBE_TIMEOUT_MS);
+      } catch {
+        return [];
+      }
+    },
+    getLiveInference: async () => {
+      const result = await inferenceRouteObserver.observeInferenceRoute({
+        target: { kind: "named", gatewayName: resolveGatewayName(GATEWAY_PORT) },
+      });
+      return result.ok && result.value.state === "configured" ? result.value.route : null;
+    },
     showServiceStatus,
     getServiceStatuses,
     getGatewayHealth: probeGatewayHealth,
-    getGatewayAuthority: () => summarizeForDebug()?.gatewayAuthority ?? null,
+    getGatewayAuthority: () => onboardSummary?.gatewayAuthority ?? null,
+    loadLastSession: () => onboardSummary,
     getActiveSessionCount: sessionDeps
-      ? (name) => {
+      ? (sandbox) => {
           try {
             const sshOutput = getCachedSshOutput();
             if (sshOutput === null) return null;
-            return parseSshProcesses(sshOutput, name).length;
+            const gatewayName =
+              sandbox.gatewayName != null || sandbox.gatewayPort != null
+                ? resolveSandboxGatewayName(sandbox)
+                : resolveGatewayName(GATEWAY_PORT);
+            return getActiveSandboxSessions(
+              sandbox.name,
+              { ...sessionDeps, getSshProcesses: () => sshOutput },
+              gatewayName,
+            ).sessions.length;
           } catch {
             return null;
           }
@@ -288,6 +314,25 @@ export function buildStatusCommandDeps(rootDir: string): ShowStatusCommandDeps {
       checkMessagingBridgeHealth(rootDir, sandboxName, channels, agent),
     findMessagingOverlaps,
     readGatewayLog: (sandboxName) => readGatewayLog(rootDir, sandboxName),
+    getHermesPortablePhase: (sandboxName) => {
+      const authority = inspectPortableAgentReceiptAuthorityForClassification(
+        sandboxName,
+        defaultPortableDemoStateDir(process.env),
+      );
+      if (authority.kind !== "hermes") return null;
+      const disposition = classifyHermesPortableRegistry(
+        authority.snapshot.receipt,
+        registry.getSandbox(sandboxName),
+      );
+      if (disposition.kind !== "matching") {
+        throw new Error(
+          "Global status found a Hermes portable receipt that disagrees with its registry row.",
+        );
+      }
+      return authority.snapshot.receipt.phase;
+    },
+    getHermesPortableHostAuthorityCount: () =>
+      getHermesPortableHostAuthorityEntryCount(defaultPortableDemoStateDir(process.env)),
     log: console.log,
   };
 }

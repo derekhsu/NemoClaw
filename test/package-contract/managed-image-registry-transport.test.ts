@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,29 +35,38 @@ describe("managed image registry transport package contract", () => {
     const productionDependencies = JSON.parse(productionTree.stdout) as {
       dependencies?: { undici?: { version?: string } };
     };
-    expect(productionDependencies.dependencies?.undici?.version).toBe("8.12.2");
+    expect(productionDependencies.dependencies?.undici?.version).toBe("8.12.3");
 
     const fixtureRoot = createPackageFixture({
       prefix: "nemoclaw-managed-registry-pack-",
-      entries: ["dist"],
-      // npm 10.9.x crashes in Arborist's peer-set walk when `--omit=dev`
-      // leaves devDependency peer edges unresolved. The packed CLI's
-      // omit-dev install contract only depends on production deps.
-      omitDevDependencies: true,
+      entries: [
+        "dist",
+        "node_modules/@nvidia/openshell-sdk",
+        "node_modules/@bufbuild/protobuf",
+        "node_modules/@connectrpc/connect",
+        "node_modules/@connectrpc/connect-node",
+      ],
     });
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-managed-registry-package-"));
+    const archiveRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "nemoclaw-managed-registry-archive-"),
+    );
+    const consumerRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "nemoclaw-managed-registry-consumer-"),
+    );
     try {
       const packed = spawnSync(
         "npm",
-        ["pack", "--ignore-scripts", "--silent", "--pack-destination", tempDir],
+        ["pack", "--ignore-scripts", "--silent", "--pack-destination", archiveRoot],
         { cwd: fixtureRoot, encoding: "utf8", timeout: 120_000 },
       );
       expect(packed.status, `${packed.stdout}${packed.stderr}`).toBe(0);
-      const archives = fs.readdirSync(tempDir).filter((entry) => entry.endsWith(".tgz"));
+      const archives = fs.readdirSync(archiveRoot).filter((entry) => entry.endsWith(".tgz"));
       expect(archives).toHaveLength(1);
-      execFileSync("tar", ["-xzf", path.join(tempDir, archives[0]!), "-C", tempDir]);
 
-      const installedRoot = path.join(tempDir, "package");
+      fs.writeFileSync(
+        path.join(consumerRoot, "package.json"),
+        `${JSON.stringify({ name: "managed-image-registry-consumer", private: true })}\n`,
+      );
       const installed = spawnSync(
         "npm",
         [
@@ -67,10 +76,12 @@ describe("managed image registry transport package contract", () => {
           "--no-audit",
           "--no-fund",
           "--no-package-lock",
+          "--no-save",
           "--prefer-offline",
+          path.join(archiveRoot, archives[0]!),
         ],
         {
-          cwd: installedRoot,
+          cwd: consumerRoot,
           encoding: "utf8",
           timeout: 120_000,
           env: { ...process.env, npm_config_update_notifier: "false" },
@@ -81,7 +92,7 @@ describe("managed image registry transport package contract", () => {
       const installedProductionTree = spawnSync(
         "npm",
         ["ls", "undici", "--omit=dev", "--all", "--json"],
-        { cwd: installedRoot, encoding: "utf8" },
+        { cwd: consumerRoot, encoding: "utf8" },
       );
       expect(
         installedProductionTree.status,
@@ -90,7 +101,7 @@ describe("managed image registry transport package contract", () => {
       const installedProductionDependencies = JSON.parse(installedProductionTree.stdout) as {
         dependencies?: { undici?: { version?: string } };
       };
-      expect(installedProductionDependencies.dependencies?.undici?.version).toBe("8.12.2");
+      expect(installedProductionDependencies.dependencies?.undici?.version).toBe("8.12.3");
 
       const probe = spawnSync(
         process.execPath,
@@ -110,13 +121,18 @@ session.close().then(
 );
 `,
         ],
-        { cwd: installedRoot, encoding: "utf8", timeout: 10_000 },
+        {
+          cwd: path.join(consumerRoot, "node_modules", "nemoclaw"),
+          encoding: "utf8",
+          timeout: 10_000,
+        },
       );
       expect(probe.status, `${probe.stdout}${probe.stderr}`).toBe(0);
       expect(probe.stdout).toBe("constructed");
     } finally {
       fs.rmSync(fixtureRoot, { recursive: true, force: true });
-      fs.rmSync(tempDir, { recursive: true, force: true });
+      fs.rmSync(archiveRoot, { recursive: true, force: true });
+      fs.rmSync(consumerRoot, { recursive: true, force: true });
     }
   });
 });

@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 title: "Architecture Details"
 sidebar-title: "Architecture Details"
-description: "Learn how NemoClaw combines a host CLI, sandbox integration layer, and versioned blueprint to run compatible agents in controlled OpenShell sandboxes."
-description-agent: "Describes the NemoClaw integration layer and blueprint architecture and how they orchestrate compatible agent sandboxes. Use when looking up architecture, agent integration, plugin structure, or blueprint design."
+description: "Learn how NemoClaw combines a host CLI, sandbox integration layer, and versioned blueprint to run supported agent runtimes in controlled OpenShell sandboxes."
+description-agent: "Describes the NemoClaw integration layer and blueprint architecture and how they orchestrate supported agent runtimes in sandboxes. Use when looking up architecture, agent integration, plugin structure, or blueprint design."
 keywords: ["nemoclaw architecture", "nemoclaw agent architecture", "nemoclaw plugin blueprint structure"]
 content:
   type: "reference"
@@ -13,7 +13,7 @@ NemoClaw combines a host CLI, an in-sandbox integration layer, and a versioned Y
 
 ## System Overview
 
-NVIDIA OpenShell is a general-purpose agent runtime.
+NVIDIA OpenShell is a general-purpose sandbox runtime and policy platform.
 It provides sandbox containers, a credential-storing gateway, inference proxying, and policy enforcement, but it has no opinions about what runs inside.
 NemoClaw is an opinionated reference stack built on OpenShell that handles what goes in the sandbox, prepares agent-specific integration, and makes the setup accessible.
 
@@ -29,7 +29,8 @@ graph LR
     USER(["👤 User"]):::user
 
     subgraph EXTERNAL["External Services"]
-        INFERENCE["Inference Provider<br/><small>NVIDIA Endpoints · OpenAI<br/>Anthropic · Ollama · vLLM · Model Router</small>"]:::external
+        SHARED_INFERENCE["Shared-route inference providers<br/><small>Other custom and local routes<br/>Local NVIDIA NIM</small>"]:::external
+        NVIDIA_INFERENCE["Native inference providers<br/><small>NVIDIA · fixed hosted providers<br/>Deep Agents and Hermes local endpoints</small>"]:::external
         INTEGRATIONS["Integration APIs<br/><small>MCP · GitHub · package indexes</small>"]:::external
         INTERNET["Internet<br/><small>PyPI · npm · GitHub · APIs</small>"]:::external
     end
@@ -38,9 +39,9 @@ graph LR
 
         subgraph NEMOCLAW["NemoClaw"]
             direction TB
-            NCLI["CLI + Onboarding<br/><small>Guided setup · provider selection<br/>credential validation · deploy</small>"]:::nemoclaw
+            NCLI["CLI + Onboarding<br/><small>Guided setup · provider selection<br/>credential validation · sandbox setup</small>"]:::nemoclaw
             BP["Blueprint<br/><small>Hardened Dockerfile<br/>Network policies · Presets<br/>Security configuration</small>"]:::nemoclaw
-            STATE["State Management<br/><small>Rebuild backups<br/>Credential stripping<br/>Integrity verification</small>"]:::nemoclaw
+            STATE["State Management<br/><small>Whole-home rebuild transfer<br/>Fail-closed credential checks<br/>Integrity verification</small>"]:::nemoclaw
         end
 
         subgraph OPENSHELL["OpenShell"]
@@ -51,7 +52,7 @@ graph LR
 
             subgraph SANDBOX["Sandbox Container 🔒"]
                 direction TB
-                AGENT["Compatible Agent<br/><small>Selected managed runtime</small>"]:::agent
+                AGENT["Supported Agent Runtime<br/><small>Selected managed runtime</small>"]:::agent
                 PLUG["NemoClaw Integration<br/><small>Managed configuration<br/>and runtime context</small>"]:::sandbox
             end
         end
@@ -64,8 +65,9 @@ graph LR
     BP -->|"Defines sandbox<br/>shape + policies"| SANDBOX
     STATE -->|"Backup + restore"| SANDBOX
 
-    AGENT -->|"Inference requests<br/><small>no credentials</small>"| GW
-    GW -->|"Proxied with<br/>credential injected"| INFERENCE
+    AGENT -->|"Shared-route requests<br/><small>inference.local · placeholder credentials</small>"| GW
+    GW -->|"Shared-route request with<br/>credential injected"| SHARED_INFERENCE
+    AGENT -->|"Attached native provider<br/><small>restricted request · placeholder credential</small>"| NVIDIA_INFERENCE
 
     INTEGRATIONS -->|"External APIs"| INTEG
     INTEG -->|"Policy-gated access"| AGENT
@@ -86,27 +88,52 @@ Before adoption, NemoClaw asks systemd for the unit's effective `ExecStart`.
 When systemd returns the service identity, NemoClaw requires trusted package paths for both the unit and its effective binary.
 It then checks the effective binary's version against the blueprint range (`min_openshell_version` through `max_openshell_version`).
 This check prevents a supported user-local OpenShell install from hiding an out-of-range binary selected by the package unit's absolute `ExecStart`.
-NemoClaw declines a known version below the minimum or a known stable version above the maximum.
-An above-maximum development build remains eligible when `NEMOCLAW_OPENSHELL_CHANNEL=dev`, and an undetermined version also remains eligible.
-When the systemd identity query fails, the package unit also remains eligible for later startup inspection.
-NemoClaw declines the package unit when systemd positively identifies an untrusted unit or effective binary.
-For a version rejection, NemoClaw reports the version once.
-After either rejection, it selects an existing marked NemoClaw user service when available.
-Otherwise, onboarding continues with the standalone gateway fallback.
+NemoClaw rejects a known version below the minimum, above the maximum, or identified as a development build.
+Managed installations require exact stable OpenShell 0.0.116; the development channel is not eligible.
+An undetermined version or an unsupported version stops package-unit adoption.
+When the systemd identity query reports a recognized unavailable user manager, NemoClaw checks the standard user unit paths before standalone fallback.
+It checks `.wants`, `.requires`, and `.upholds` activation links for both gateway service names.
+When `NEMOCLAW_GATEWAY_PORT` selects port `8080` and no activation path exists, NemoClaw keeps the standalone gateway on port `8080`.
+When the port is unset, one canonical package-service activation can make the installer select a separate standalone NemoClaw port from `8990` through `9005` only after offline unit and environment checks prove that the service uses port `8080`.
+The selector rejects a listener, an existing gateway registration, port-scoped NemoClaw state, reserved ports, and configured service ports.
+It fails closed when no supported listener probe can conclusively confirm that a candidate is unused.
+The installer records a pending automatic port under its port-scoped state root before onboarding runs or is deferred. Successful installer-driven or direct CLI onboarding promotes it to the completed identity.
+Later installer and CLI processes restore either identity when `NEMOCLAW_GATEWAY_PORT` is unset, so deferred or interrupted onboarding returns to the same port-scoped recovery state.
+A supported explicit non-default port remains authoritative and bypasses automatic selection.
+An explicit port of `8080`, multiple activation paths, a noncanonical service, a drop-in, or another effective service port blocks fallback.
+An active `SYSTEMD_UNIT_PATH` override also blocks fallback because NemoClaw cannot verify its activation state.
+Other identity-query failures stop package-unit adoption.
+NemoClaw stops when systemd identifies an untrusted unit or effective binary.
+For a version rejection, NemoClaw reports the version once and blocks another gateway lifecycle.
+Identity and path-trust failures also block another gateway lifecycle.
 After `systemctl --user daemon-reload` and systemd identity validation, startup checks the effective binary's version again before any service-state mutation.
 If a known version is now unsupported, startup does not stop, enable, or restart the package service.
-Onboarding continues with the standalone fallback.
+Onboarding stops instead of starting a standalone gateway.
 For tarball installs, the NemoClaw installer stages a marked user-level `nemoclaw-openshell-gateway.service` based on the upstream unit.
 Onboarding validates and reuses a healthy selected service.
 It enables or restarts the service when startup or verified runtime drift requires it, then checks gateway health.
 The marked service generates the local OpenShell mTLS bundle and reads `$XDG_CONFIG_HOME/openshell/gateway.env`, or `~/.config/openshell/gateway.env` when `XDG_CONFIG_HOME` is not absolute.
 NemoClaw preserves unrelated environment entries, accepts `DOCKER_HOST` only for an absolute local `unix://` socket, and refuses foreign or symlinked managed files.
-If the selected systemd user service fails inspection, startup, or its health check, NemoClaw prints its `journalctl` log command and attempts the standalone fallback.
+For ordinary startup or health failures, NemoClaw prints the `journalctl` log command and attempts the standalone fallback.
+Unknown inspection, trust, and version failures stop onboarding.
 
 On Apple Silicon macOS, Homebrew makes the official OpenShell formula authoritative.
-The installer stages the formula and onboarding starts its `openshell` service.
-If the service fails inspection, startup, or its health check, NemoClaw prints the formula log command and attempts the standalone fallback.
-A host without Homebrew, or with no installed OpenShell formula, also uses the standalone macOS gateway.
+The installer stages the checksum-pinned formula and runs installation inside a formula-scoped Homebrew trust boundary.
+Onboarding uses the same boundary for formula inspection and each service start or stop operation.
+Each operation verifies the staged formula, removes any inherited formula trust, grants temporary trust only to `nvidia/openshell/openshell`, and removes that trust when the operation finishes.
+An inability to grant or remove trust is a hard failure.
+If the service fails inspection, startup, shutdown, or its health check, NemoClaw prints the formula log command and stops so Homebrew remains lifecycle authority.
+A host without Homebrew, or with no staged formula and no installed OpenShell keg, uses the standalone macOS gateway.
+A legacy installation, missing pin, changed formula, failed Homebrew operation, or invalid official-tap identity stops with repair guidance instead of changing lifecycle authority.
+NemoClaw collects operation telemetry to help improve the project.
+Ordinary installer and supported CLI operations attempt to send telemetry about completed operations to NVIDIA's fixed Production receiver by default.
+To disable NemoClaw telemetry, run `export NEMOCLAW_DISABLE_TELEMETRY=1` in each shell before installation or CLI use.
+Refer to [Operation Telemetry](/user-guide/openclaw/security/best-practices#operation-telemetry) for details.
+Rerunning the standard NemoClaw installer downloads and stages the pinned formula before onboarding is retried:
+
+```bash
+curl -fsSL https://www.nvidia.com/nemoclaw.sh | bash
+```
 On both platforms, standalone startup requires exclusive ownership of the gateway port.
 A positively untrusted upstream package service is declined as described above.
 Trust failures in a marked NemoClaw service or Homebrew formula, and unsafe environment configuration, remain hard failures.
@@ -144,16 +171,18 @@ graph TB
 
         subgraph DOCKER["Docker daemon"]
             direction TB
-            SANDBOX["Sandbox container 🔒<br/><small>Landlock + seccomp + netns<br/>Compatible agent + NemoClaw integration</small>"]:::sandbox
+            SANDBOX["Sandbox container 🔒<br/><small>Landlock + seccomp + netns<br/>Supported agent runtime + NemoClaw integration</small>"]:::sandbox
         end
     end
 
-    INFER["Inference provider<br/><small>NVIDIA Endpoints · OpenAI<br/>Anthropic · Ollama · vLLM · Model Router</small>"]:::external
+    SHARED_INFER["Shared-route inference provider<br/><small>Other custom and local routes<br/>Local NVIDIA NIM</small>"]:::external
+    NVIDIA_INFER["Native inference providers<br/><small>NVIDIA · fixed hosted providers<br/>Deep Agents and Hermes local endpoints</small>"]:::external
 
     CLI -->|"openshell CLI<br/>(orchestrates)"| GW
     GW -->|"creates/recreates<br/>Docker-driver sandbox"| SANDBOX
-    SANDBOX -->|"inference requests<br/><small>placeholder credentials</small>"| GW
-    GW -->|"egress with real credentials<br/>injected at the L7 proxy"| INFER
+    SANDBOX -->|"shared-route requests<br/><small>inference.local · placeholder credentials</small>"| GW
+    GW -->|"shared-route egress<br/>credential injected at L7 proxy"| SHARED_INFER
+    SANDBOX -->|"attached native provider<br/><small>restricted egress · placeholder rewritten</small>"| NVIDIA_INFER
 
     class HOST host
     class DOCKER docker
@@ -168,11 +197,15 @@ Layering from top to bottom:
 | Host CLI | Host process (`$$nemoclaw` on Node.js) | Orchestrates OpenShell via `openshell` CLI calls. |
 | OpenShell gateway | Host process by default; optional Linux compatibility container when the gateway binary needs a newer host ABI | Hosts the credential store, owns sandbox lifecycle coordination, and provides the L7 proxy. |
 | Docker daemon | Host service | Runs the Docker-driver sandbox container and, on affected Linux hosts, the optional gateway compatibility container. |
-| Sandbox container | Docker container | Runs the selected compatible agent and NemoClaw integration under Landlock + seccomp + netns. |
-| OpenShell L7 proxy | Gateway process | Intercepts agent egress and rewrites `Authorization` headers (Bearer/Bot) and URL-path segments to inject the real credential at the network boundary. |
+| Sandbox container | Docker container | Runs the selected supported agent runtime and NemoClaw integration under Landlock + seccomp + netns. |
+| OpenShell L7 proxy | Gateway process | Intercepts shared-route agent egress and rewrites `Authorization` headers (Bearer/Bot) and URL-path segments to inject the real credential at the network boundary. |
+| OpenShell attached native provider | Provider profile attached to the sandbox | Restricts NVIDIA, fixed hosted, and qualified Deep Agents and Hermes local provider egress by host, method, path, and binary, then rewrites the placeholder credential at the egress boundary. |
 
 NemoClaw never gives the sandbox a raw provider key.
-At onboard time it registers credentials with OpenShell's provider/placeholder system, and the L7 proxy substitutes the real value into outbound requests at egress.
+At onboard time it registers credentials with OpenShell's provider and placeholder system.
+Shared routes use the gateway L7 proxy to substitute the real value at egress.
+NVIDIA Endpoints, supported fixed hosted providers, new hosted compatible selections outside the Personal tier, and qualified local endpoints use sandbox-attached provider profiles.
+These profiles restrict requests and replace placeholder credentials at egress.
 The CLI helper `isInferenceRouteReady` (in `src/lib/onboard.ts`) is a host-side readiness check used by the resume flow to decide whether the active route already covers the chosen provider and model.
 It is not a runtime component.
 
@@ -189,34 +222,60 @@ The concrete files differ by agent because each runtime has its own plugin syste
 | OpenClaw | `nemoclaw/openclaw.plugin.json`, `nemoclaw/src/runtime-context.ts`, and the TypeScript package under `nemoclaw/src/` | Registers the `/nemoclaw` slash command, adds the NemoClaw inference provider, and injects sandbox and policy context into OpenClaw turns. |
 </AgentOnly>
 <AgentOnly variant="hermes">
-| Hermes | `agents/hermes/manifest.yaml`, `agents/hermes/plugin/plugin.yaml`, `agents/hermes/generate-config.ts`, `agents/hermes/config/`, and `agents/hermes/start.sh` | Declares the Hermes agent contract, installs the NemoClaw Hermes plugin, writes `/sandbox/.hermes/config.yaml` and `/sandbox/.hermes/.env`, and launches `hermes gateway run` behind the OpenShell proxy. |
+| Hermes | `agents/hermes/manifest.yaml`, `agents/hermes/runtime-config-guard.py`, `agents/hermes/config/`, and `agents/hermes/start.sh` | Declares the Hermes agent contract, materializes and guards managed runtime configuration during startup, and launches `hermes gateway run` behind the OpenShell proxy. |
 </AgentOnly>
 <AgentOnly variant="deepagents">
-| Deep Agents | `agents/langchain-deepagents-code/manifest.yaml`, `agents/langchain-deepagents-code/generate-config.ts`, `agents/langchain-deepagents-code/start.sh`, and the managed `dcode` launchers | Declares the terminal agent contract, writes `/sandbox/.deepagents/config.toml`, installs managed wrappers for `dcode` and `dcode -n`, and routes inference through `inference.local`. |
+| Deep Agents | `agents/langchain-deepagents-code/manifest.yaml`, `agents/langchain-deepagents-code/generate-config.ts`, `agents/langchain-deepagents-code/start.sh`, and the managed `dcode` launchers | Declares the terminal agent contract, writes `/sandbox/.deepagents/config.toml`, installs managed wrappers for `dcode` and `dcode -n`, and routes inference through the selected OpenShell-managed path. |
 </AgentOnly>
 
 <AgentOnly variant="openclaw">
 The OpenClaw integration is a thin TypeScript plugin that runs in-process with the OpenClaw gateway inside the sandbox.
 Its durable entry points are `nemoclaw/src/index.ts`, `nemoclaw/src/runtime-context.ts`, and `nemoclaw/openclaw.plugin.json`.
 The `nemoclaw/src/commands/` directory contains in-sandbox `/nemoclaw` command handlers and migration helpers.
-The `nemoclaw/src/blueprint/` directory contains runner, state, snapshot, SSRF, and private-network validation code.
+The `nemoclaw/src/blueprint/` directory contains runner, persistent-state, internal rollback-capture, SSRF, and private-network validation code.
 
-Before an OpenClaw turn starts, the plugin prepends a short system-context block with the active sandbox name, sandbox phase, network policy summary, and filesystem policy summary.
+Before each OpenClaw turn, the plugin prepends a system-context block with the active sandbox name, network and filesystem policy summaries, and web-research guidance.
 This guidance stays out of the visible chat transcript.
-When the policy or phase changes during a session, the plugin sends a smaller update block instead of repeating the full context.
+The web-research guidance distinguishes configured search availability from tool availability and successful retrieval.
+It directs the agent to disclose unavailable search, report failed fetches, and label local knowledge as unverified.
+A press release or announcement must not be presented as installation documentation.
+When web search is disabled, the plugin classifies each request before inference.
+Requests for external research, including official documentation without a supplied source, receive an empty per-turn tool allowlist.
+This restriction applies when any part of the request asks for external research, even if another part supplies a local source or URL.
+Admission requires a nonempty text prompt while web search is disabled.
+If OpenClaw omits that prompt, admission blocks the turn before reserving state, and prompt construction withholds tools.
+Check the gateway logs before retrying a turn rejected for missing prompt evidence.
+Admission reserves turn state and records supplied retrieval URLs and local-source scope independently.
+Prompt construction only selects tools and adds context.
+Ordinary local work and retrieval from user-supplied sources retain their tools when the request does not also ask for external research.
+Quoted research topics do not supply local sources.
+For a filename with spaces, quote an explicit path such as `"./my folder/report.md"`.
+The classifier splits a prompt at sentence and line ends and parses it in windows of about 1,024 UTF-16 code units.
+Each window shares one work budget across its clauses and relationships between local resources, so a long setup prompt that only reads and writes files keeps its tools.
+A prompt of up to 4,096 code units may contain a single sentence or line of that length.
+A longer prompt must break into sentences or lines of at most 1,024 code units, not counting the line break or space that ends each one, and no prompt may exceed 16,384 code units.
+A request that continues across a line break counts as one sentence or line for that limit.
+This applies to an instruction followed by a line break and its URL, and to coordinated verbs such as `Search and` on one line and `read README.md` on the next.
+Keep the combined text within 1,024 code units, or split it into separate turns.
+If any limit is exceeded while search is disabled, the whole turn loses tool access and supplied-source grants.
+Split an overly complex request into smaller turns before retrying.
+After a denied search attempt, tool interception permits `web_fetch` only for the recorded URLs, including wrapped calls.
+Local-source turns retain local reads and memory queries, but cannot use a shell, browser, or unrelated URL as a substitute.
+The agent can use content successfully retrieved from a user-supplied URL when search is disabled.
 The context tells the agent to try allowed network and filesystem operations before reporting them unavailable, and to distinguish policy denials from DNS, timeout, TLS, or filesystem errors.
 </AgentOnly>
 
 <AgentOnly variant="hermes">
 The Hermes integration follows the generic agent-manifest path instead of the OpenClaw plugin package path.
-The manifest declares Hermes' binary, health probe, config directory, state directories, and OpenAI-compatible API endpoint.
+The manifest declares Hermes' binary, health probe, config directory, and OpenAI-compatible API endpoint.
 Messaging channel availability is declared by each channel manifest's `supportedAgents` list under `src/lib/messaging/channels/`, not by the Hermes agent manifest.
-The build-time config generator turns NemoClaw onboarding choices into Hermes YAML and environment files, and the Hermes plugin manifest exposes NemoClaw tools and an `on_session_start` hook.
+Managed startup materializes Hermes YAML and environment state from the recorded onboarding choices.
+The runtime configuration guard validates that state before the supervised Hermes gateway starts.
 </AgentOnly>
 <AgentOnly variant="deepagents">
 The Deep Agents integration follows the generic agent-manifest path for terminal runtimes.
-The manifest declares the `dcode` binary, smoke checks, config directory, state directories, and OpenAI-compatible inference route.
-The build-time config generator turns NemoClaw onboarding choices into `config.toml`, and the managed launchers enforce the supported credential, MCP, tracing, and sandbox boundaries before `dcode` starts.
+The manifest declares the `dcode` binary, smoke checks, config directory, and OpenAI-compatible inference route.
+The configuration generator turns NemoClaw onboarding choices into `config.toml`, and the managed launchers enforce the supported credential, MCP, tracing, and sandbox boundaries before `dcode` starts.
 </AgentOnly>
 
 ## NemoClaw Blueprint
@@ -229,7 +288,6 @@ The blueprint defines the sandbox shape, default policies, and inference profile
 nemoclaw-blueprint/
 ├── blueprint.yaml                  Manifest: version, profiles, compatibility
 ├── model-specific-setup/           Agent-scoped model/provider compatibility manifests
-├── router/                         Model Router config and routing engine
 ├── policies/
 │   └── presets/                    Shared policy presets
 ```
@@ -294,19 +352,20 @@ The maintained onboarding path for this agent does not consume the component.
 
 ## Sandbox Environment
 
-<AgentOnly variant="openclaw,hermes">
-Normal NemoClaw onboarding builds from the [`ghcr.io/nvidia/nemoclaw/sandbox-base`](https://github.com/NVIDIA/NemoClaw/pkgs/container/nemoclaw%2Fsandbox-base) base image and layers the NemoClaw runtime Dockerfile on top.
-</AgentOnly>
-<AgentOnly variant="deepagents">
-Deep Agents onboarding builds from the agent-specific `agents/langchain-deepagents-code/Dockerfile.base` image and layers the managed Deep Agents runtime Dockerfile on top.
-That base installs Node, Python, shell tools, and the hash-locked `deepagents-code` package needed by the terminal harness.
-</AgentOnly>
+Stock onboarding through the default Docker provider or the explicitly selected native Podman provider for OpenClaw, Hermes, and LangChain Deep Agents Code selects an immutable managed image for the installed release and host architecture.
+Before selecting one agent image, NemoClaw validates a complete three-agent cohort with one release, source revision, publication cohort, and compatible startup and capability contracts.
+If registry or catalog availability prevents resolution, stock onboarding stops before sandbox creation and does not build a shipped Dockerfile.
+Available catalog evidence that is incomplete, mixed, mutable, wrong-platform, or identity-inconsistent fails closed before sandbox creation.
+An explicit `--from <Dockerfile>` remains a separate complete custom-image path.
+Native Podman is selected with `NEMOCLAW_GATEWAY_RUNTIME=podman`, consumes the registered Podman provider bundle, and accepts exact managed-image receipts plus digest-pinned OpenClaw and Hermes external-image receipts.
+Native Podman does not select generated or user-supplied Dockerfile sources.
+Its managed-image onboarding does not build an image locally.
 <AgentOnly variant="openclaw">
 The direct blueprint runner still carries a pinned OpenShell Community OpenClaw image for legacy `openshell sandbox create --from` compatibility.
 </AgentOnly>
 Inside the sandbox:
 
-- The selected compatible agent runs with the NemoClaw integration layer installed or generated for that agent.
+- The selected supported agent runtime runs with the NemoClaw integration layer installed or generated for that runtime.
 - Inference calls are routed through OpenShell to the configured provider.
 - Network egress is restricted by the baseline policy for the selected agent profile.
 - Filesystem access is confined to `/sandbox` and `/tmp` for read-write access, with system paths read-only.
@@ -328,15 +387,23 @@ Inside the sandbox:
 
 ## Inference Routing
 
-Inference requests from the agent never leave the sandbox directly.
-OpenShell intercepts them and routes them to the configured provider:
+Agent inference follows one of two OpenShell-managed paths.
+Owned Local NVIDIA NIM, compatible endpoints without a native attachment, and retained shared routes use `inference.local` through the OpenShell gateway:
 
 ```text
-Compatible agent (sandbox)  ──▶  OpenShell gateway  ──▶  Provider endpoint
+Supported agent runtime (sandbox)  ──▶  inference.local  ──▶  OpenShell gateway  ──▶  Provider endpoint
 ```
 
-When you select the Model Router provider, the OpenShell gateway routes to a host-side router process instead of a single upstream model.
-The router selects from the configured pool, then calls the upstream NVIDIA endpoint with the credential held outside the sandbox.
+NVIDIA Endpoints, supported fixed hosted providers, and new hosted compatible selections outside the Personal tier use restricted providers attached to the sandbox. Qualified new local selections also use this path where the agent supports them. Pi native routing remains gated by its activation status. For example, NVIDIA Endpoints uses this path:
+
+```text
+Supported agent runtime (sandbox)  ──▶  integrate.api.nvidia.com  ──▶  NVIDIA Endpoints
+                                      OpenShell attached-provider policy and placeholder rewrite
+```
+
+Hermes live qualification for the new local lifecycle remains pending.
+The NVIDIA request does not use the shared `inference.local` route.
+The attached OpenShell profile allows only the configured endpoint, methods, paths, and binaries, and it replaces the placeholder credential at egress.
 
 Some model and provider combinations need agent-specific compatibility setup.
 NemoClaw keeps those declarations under `nemoclaw-blueprint/model-specific-setup/<agent>/` so fixes for each supported agent can be tested and reviewed independently.
@@ -355,9 +422,10 @@ Refer to [Choose an Inference Provider](../inference/learn-and-choose/choose-inf
 
 ## Provider Credential Storage
 
-Provider credentials live in the OpenShell gateway store, not on the host filesystem.
+Provider credentials live in OpenShell's credential store, not on the host filesystem.
 NemoClaw never writes them to host disk.
-The OpenShell L7 proxy injects values at egress.
+The OpenShell L7 proxy injects values for shared routes.
+Sandbox-attached native providers rewrite placeholder credentials at egress.
 Refer to [Credential Storage](../security/credential-storage) for the inspection, rotation, and migration flow.
 
 ## Host-Side State and Config
@@ -367,9 +435,9 @@ NemoClaw keeps non-secret operator-facing state on the host rather than inside t
 | Path | Purpose |
 |---|---|
 | `~/.nemoclaw/sandboxes.json` | Registered sandbox metadata for the default gateway port, including the default sandbox selection. |
-| `~/.nemoclaw/gateways/<port>/` | Segregated host state root (its own registry, snapshots, and legacy credential-migration files) for a non-default `NEMOCLAW_GATEWAY_PORT`. On upgrade, rows and related state move out of the legacy shared root only when their recorded gateway identity matches the selected port. Provider credentials remain in the OpenShell gateway store. The default gateway port uses the top-level `~/.nemoclaw/` location, so existing single-gateway hosts are unchanged. |
+| `~/.nemoclaw/gateways/<port>/` | Segregated host state root (its own registry, rebuild backups, and legacy credential-migration files) for a non-default `NEMOCLAW_GATEWAY_PORT`. On upgrade, rows and related state move out of the legacy shared root only when their recorded gateway identity matches the selected port. Provider credentials remain in the OpenShell gateway store. The Ollama auth proxy token, backend URL, PID, and status files stay in the top-level `~/.nemoclaw/` location for every gateway port, because one proxy on the host serves them all. The default gateway port uses the top-level `~/.nemoclaw/` location, so existing single-gateway hosts are unchanged. |
 <AgentOnly variant="openclaw">
-| `~/.openclaw/openclaw.json` | Host OpenClaw configuration that NemoClaw snapshots or restores during migration flows. |
+| `~/.openclaw/openclaw.json` | Host OpenClaw configuration that NemoClaw backs up or restores during migration flows. |
 </AgentOnly>
 
 The following environment variables configure optional services and local access.
@@ -384,9 +452,10 @@ The following environment variables configure optional services and local access
 | `SLACK_BOT_TOKEN` | Slack bot token (`xoxb-...`) you provide before `$$nemoclaw onboard`. Stored as an OpenShell provider; never passed directly to the sandbox. |
 | `SLACK_APP_TOKEN` | Slack app-level token (`xapp-...`) required for Socket Mode. Stored alongside `SLACK_BOT_TOKEN` during onboarding. |
 | `SLACK_ALLOWED_USERS` | Comma-separated Slack member IDs for DM and channel `@mention` user allowlisting. |
-| `SLACK_ALLOWED_CHANNELS` | Comma-separated Slack channel IDs where channel `@mention` events are enabled (e.g. `C012AB3CD,C987ZY6XW`). Baked into the sandbox image at build time. Combine with `SLACK_ALLOWED_USERS` to restrict both channel and member. |
+| `SLACK_ALLOWED_CHANNELS` | Comma-separated Slack channel IDs where channel `@mention` events are enabled (e.g. `C012AB3CD,C987ZY6XW`). Included in the generated sandbox configuration during onboarding. Combine with `SLACK_ALLOWED_USERS` to restrict both channel and member. |
 | `CHAT_UI_URL` | URL for the optional chat UI endpoint. |
-| `NEMOCLAW_DISABLE_DEVICE_AUTH` | Build-time-only toggle that disables gateway device pairing when set to `1` before the sandbox image is created. |
+| `NEMOCLAW_DISABLE_DEVICE_AUTH` | Legacy compatibility input retained while managed Dockerfile callers transition. OpenClaw 2026.9.1 retired the bypass, so NemoClaw accepts but does not read, validate, or emit this toggle into generated OpenClaw configuration; pairing remains required. |
+| `NEMOCLAW_DEVICE_AUTH_OPT_OUT_SOURCE` | Legacy provenance input retained for the same transition. NemoClaw validates an explicit value as `operator` or `managed-onboard`, but no longer reads it as an authorization decision or emits it into generated OpenClaw configuration. |
 </AgentOnly>
 <AgentOnly variant="hermes">
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token you provide before `$$nemoclaw onboard`. OpenShell stores it in a provider; the sandbox receives placeholders, not the raw secret. |
@@ -398,10 +467,10 @@ The following environment variables configure optional services and local access
 </AgentOnly>
 <AgentOnly variant="deepagents">
 | `NEMOCLAW_POLICY_TIER` | Optional non-interactive policy tier selection during onboarding. |
-| `TAVILY_API_KEY` | Host-side input for the optional managed Tavily provider. Register it with `$$nemoclaw credentials add tavily-search --type tavily --credential TAVILY_API_KEY` before attaching the provider to Deep Agents. |
+| `TAVILY_API_KEY` | Host-side input for the optional managed Tavily provider. Register it with `$$nemoclaw credentials add tavily-search --type tavily --agent dcode --credential TAVILY_API_KEY` before attaching the provider to Deep Agents. |
 </AgentOnly>
 
 For normal setup and reconfiguration, prefer `$$nemoclaw onboard` over editing these files by hand.
 <AgentOnly variant="openclaw">
-Do not treat `NEMOCLAW_DISABLE_DEVICE_AUTH` as a runtime setting for an already-created sandbox.
+Do not rely on `NEMOCLAW_DISABLE_DEVICE_AUTH` to bypass pairing; it is a retired compatibility input and has no effect on generated OpenClaw configuration.
 </AgentOnly>

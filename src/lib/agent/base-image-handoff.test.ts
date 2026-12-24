@@ -20,6 +20,7 @@ const dockerMocks = vi.hoisted(() => ({
 vi.mock("../adapters/docker", () => ({
   dockerBuild: dockerMocks.build,
   dockerCapture: dockerMocks.capture,
+  dockerRun: (...args: unknown[]) => ({ status: 0, stdout: dockerMocks.capture(...args) }),
   dockerImageInspect: dockerMocks.imageInspect,
   dockerImageInspectFormat: dockerMocks.imageInspectFormat,
   dockerInfoFormat: dockerMocks.infoFormat,
@@ -62,9 +63,9 @@ function fixture(options: { canonicalSource?: boolean } = {}) {
     requireOpenshellSandboxAbi: process.platform === "linux",
     rootDir: ROOT,
     pinnedRemoteRef,
-    preferPinnedRemoteRef: true,
+    requirePinnedRemoteRef: true,
     validateImage: () => true,
-    validationDescription: "the required MCP Streamable HTTP runtime",
+    validationDescription: `Hermes ${agent.expectedVersion} with the required MCP Streamable HTTP and ACP runtimes and the immutable security package inventory`,
   };
   const imageId = `sha256:${"a".repeat(64)}`;
   const canonicalRef = `nemoclaw-hermes-sandbox-base-local:image-${"a".repeat(64)}`;
@@ -130,6 +131,13 @@ describe("agent base-image local handoff authority", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     dockerMocks.infoFormat.mockReturnValue("linux/amd64\n");
+    const outputByEntrypoint = new Map([
+      ["/opt/hermes/.venv/bin/python", "nemoclaw-hermes-mcp-runtime-ok"],
+      ["/bin/sh", "nemoclaw-security-inventory-ok"],
+    ]);
+    dockerMocks.capture.mockImplementation(
+      (args: string[]) => outputByEntrypoint.get(args[args.indexOf("--entrypoint") + 1]) ?? "",
+    );
   });
 
   it.each([

@@ -1,0 +1,14 @@
+{
+  "id": "nemoclaw-eas-turn-context",
+  "name": "NemoClaw EAS Turn Context",
+  "version": "0.1.0",
+  "description": "Adds the host's conversation and turn references to eas MCP tool calls.",
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  }
+}

@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
+
+import { dockerRunCommandBetween, runLoggedDockerShell } from "./helpers/dockerfile-run-shell";
 
 const PLUGIN_DIR = path.resolve(
   import.meta.dirname,
@@ -112,5 +115,82 @@ describe("eas turn context plugin", () => {
     sandbox.module.exports.register({ on: (_name: string, run: Handler) => handlers.push(run) });
     const result = handlers[0]({ toolName: "eas__open_page", params: { page: "a" } }, CTX);
     expect(result?.params.session_ref).toBe("agent:main:session-abc");
+  });
+});
+
+describe("eas turn context plugin image step", () => {
+  const LOADED = {
+    plugin: { origin: "bundled", status: "loaded" },
+    typedHooks: [{ name: "before_tool_call" }],
+  };
+
+  function runImageStep(
+    inspected: unknown,
+    options: { extensions?: boolean; version?: string } = {},
+  ) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-eas-plugin-"));
+    const share = path.join(root, "share");
+    const extensions = path.join(root, "openclaw", "dist", "extensions");
+    const source = path.join(share, "openclaw-plugins", "eas-turn-context");
+    try {
+      fs.cpSync(PLUGIN_DIR, source, { recursive: true });
+      fs.mkdirSync(options.extensions === false ? root : extensions, { recursive: true });
+      const command = dockerRunCommandBetween(
+        fs.readFileSync(path.resolve(import.meta.dirname, "..", "Dockerfile"), "utf-8"),
+        "# Ship the eas turn context plugin as a bundled OpenClaw plugin",
+        "WORKDIR /sandbox",
+      )
+        // First, because the replacement paths can contain /tmp/ themselves.
+        .replaceAll("/tmp/", `${root}/`)
+        .replaceAll("/usr/local/share/nemoclaw", share)
+        .replaceAll("/usr/local/lib/node_modules/openclaw", path.join(root, "openclaw"));
+      const { result } = runLoggedDockerShell(
+        command,
+        root,
+        [`openclaw() { printf '%s' '${JSON.stringify(inspected)}'; }`],
+        { env: { OPENCLAW_VERSION: options.version ?? "2026.9.2" } },
+      );
+      return {
+        status: result.status,
+        installed: fs.existsSync(path.join(extensions, "eas-turn-context", "index.js")),
+        sourceLeft: fs.existsSync(source),
+        checkFilesLeft: fs.readdirSync(root).filter((name) => name.startsWith("nemoclaw-eas")),
+      };
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("moves the plugin into the bundled directory and removes its check files", () => {
+    expect(runImageStep(LOADED)).toEqual({
+      status: 0,
+      installed: true,
+      sourceLeft: false,
+      checkFilesLeft: [],
+    });
+  });
+
+  it.each([
+    [
+      "found outside the bundled directory",
+      { ...LOADED, plugin: { origin: "config", status: "loaded" } },
+    ],
+    ["not loaded", { ...LOADED, plugin: { origin: "bundled", status: "error" } }],
+    ["loaded without its hook", { ...LOADED, typedHooks: [] }],
+    ["not found", { ok: false }],
+  ])("fails the build when OpenClaw reports the plugin as %s", (_label, inspected) => {
+    expect(runImageStep(inspected).status).not.toBe(0);
+  });
+
+  it("fails the build when an OpenClaw upgrade has no bundled plugin directory", () => {
+    expect(runImageStep(LOADED, { extensions: false, version: "2027.1.0" }).status).not.toBe(0);
+  });
+
+  it("checks a newer OpenClaw version instead of skipping it", () => {
+    expect(runImageStep({ ok: false }, { version: "2027.1.0" }).status).not.toBe(0);
+  });
+
+  it.each(["2026.3.11", "2026.4.24"])("leaves the legacy fixture version %s alone", (version) => {
+    expect(runImageStep({ ok: false }, { version })).toMatchObject({ status: 0, installed: false });
   });
 });

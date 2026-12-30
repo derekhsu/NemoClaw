@@ -147,14 +147,19 @@ describe("eas turn context plugin image step", () => {
       const { result } = runLoggedDockerShell(
         command,
         root,
-        [`openclaw() { printf '%s' '${JSON.stringify(inspected)}'; }`],
-        { env: { OPENCLAW_VERSION: options.version ?? "2026.9.2" } },
+        [
+          // OpenClaw run as root leaves a lock directory in /tmp and a cache in TMPDIR.
+          `openclaw() { mkdir "${root}/openclaw-state-locks-0"; touch "$TMPDIR/openclaw-cache"; printf '%s' '${JSON.stringify(inspected)}'; }`,
+        ],
+        { env: { OPENCLAW_VERSION: options.version ?? "2026.9.2", TMPDIR: root } },
       );
       return {
         status: result.status,
         installed: fs.existsSync(path.join(extensions, "eas-turn-context", "index.js")),
         sourceLeft: fs.existsSync(source),
-        checkFilesLeft: fs.readdirSync(root).filter((name) => name.startsWith("nemoclaw-eas")),
+        checkFilesLeft: fs
+          .readdirSync(root)
+          .filter((name) => /^(nemoclaw-eas|openclaw-)/u.test(name)),
       };
     } finally {
       fs.rmSync(root, { recursive: true, force: true });

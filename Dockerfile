@@ -1988,10 +1988,10 @@ RUN set -eu; \
     mv /usr/local/share/nemoclaw/openclaw-plugins/eas-turn-context \
         /usr/local/lib/node_modules/openclaw/dist/extensions/eas-turn-context; \
     check_root="$(mktemp -d /tmp/nemoclaw-eas-plugin-check.XXXXXX)"; \
-    trap 'rm -rf "$check_root"' EXIT; \
+    trap 'rm -rf "$check_root" /tmp/openclaw-state-locks-0' EXIT; \
     printf '%s\n' '{"plugins":{"entries":{"nemoclaw-eas-turn-context":{"enabled":true}}}}' \
         > "$check_root/openclaw.json"; \
-    HOME="$check_root" OPENCLAW_HOME="$check_root" OPENCLAW_STATE_DIR="$check_root" \
+    TMPDIR="$check_root" HOME="$check_root" OPENCLAW_HOME="$check_root" OPENCLAW_STATE_DIR="$check_root" \
         OPENCLAW_CONFIG_PATH="$check_root/openclaw.json" \
         openclaw plugins inspect nemoclaw-eas-turn-context --runtime --json > "$check_root/plugin.json"; \
     node -e 'const { plugin, typedHooks } = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); if (plugin?.origin !== "bundled" || plugin.status !== "loaded" || !typedHooks?.some((hook) => hook.name === "before_tool_call")) { console.error("ERROR: OpenClaw does not load the bundled eas turn context plugin"); process.exit(1); }' \

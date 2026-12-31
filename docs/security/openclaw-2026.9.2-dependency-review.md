@@ -572,3 +572,78 @@ The subsequent installed-runtime probe did not run because the Docker socket bec
 That diagnostic build does not establish acceptance of the complete image recipe or the installed native stream behavior.
 These results do not reproduce a complete provider session or the live `sessions_spawn` and `sessions_yield` sequence.
 The complete image recipe build, real sandbox and model acceptance, multi-architecture builds, publication, and deployment remain separate validation steps.
+
+## libzstd, passwd, http-cache-semantics, and debug Findings
+
+On December 31, 2026, the OpenClaw Standard Verify scan (run `52912701739`, derekhsu/NemoClaw#108) reported 24 fixable CRITICAL and HIGH findings on amd64 and arm64.
+Eighteen of them are in `tar` `7.5.21` and remain open (derekhsu/NemoClaw#120).
+This update addresses the other six.
+
+| Package | Location | Installed | Fixed in | Findings |
+| --- | --- | --- | --- | --- |
+| `libzstd1` | Debian package from the Node base image | `1.5.7+dfsg-1` | `1.5.7+dfsg-1+deb13u1` | `CVE-2026-124851` (HIGH) |
+| `passwd`, `login.defs` | Debian packages from the Node base image | `1:4.17.4-2` | `1:4.17.5-0+deb13u1` | `CVE-2026-150246` (HIGH, one per package) |
+| `http-cache-semantics` | npm private tree | `4.2.0` | `4.3.0` | `CVE-2026-93750` (HIGH) |
+| `debug` | Homebrew portable Ruby `4.0.10` | `1.11.1` | `1.11.2` | `CVE-2026-162279`, `CVE-2026-162280` (CRITICAL) |
+
+### Debian packages
+
+`Dockerfile.base` installs the three fixed Debian versions from `trixie-security`, which has them for amd64 and arm64.
+The OpenClaw security inventory records these versions.
+The Hermes and Deep Agents Code bases and their inventories do not change.
+This update does not check those bases for these findings.
+
+### http-cache-semantics
+
+`scripts/lib/patch-bundled-npm-http-cache-semantics.mts` follows the `undici` replacement contract.
+It requires `main: index.js`, `types: index.js`, the `BSD-2-Clause` license, no `engines` field, and no dependencies.
+npm's `make-fetch-happen` declares `http-cache-semantics@^4.1.1`, which accepts `4.3.0`.
+
+| Replacement | npm SRI | Registry Git Commit |
+| --- | --- | --- |
+| `http-cache-semantics@4.3.0` | `sha512-M5t5LlJpS1UHMjvwRQVdFHvPISGeLAxNcrWuJkeGh0KxsqCHZ1O3NXZU/8x7cD0BDcGW8kapxMKTvwlqrNkHkA==` | `b1d4bd682fbab0252985de45219f4e7497c0067c` |
+
+Only the OpenClaw base image and the OpenClaw sandbox image run this helper.
+
+### debug
+
+`Dockerfile.base` uninstalls the `debug` gem in the `RUN` instruction that installs the portable Ruby, so no image layer contains the gem.
+Homebrew `7.0.24` still ships portable Ruby `4.0.10`, so a Homebrew update does not fix these findings.
+A replacement with `1.11.2` requires a native extension build for each architecture.
+The removal has these effects:
+
+- Homebrew `7.0.16` loads `debug` only in its test helper and in the `brew debugger` developer command.
+  `brew debugger` therefore does not work in the image.
+- No other gem in the amd64 and arm64 portable Ruby archives declares a dependency on `debug`.
+  The `irb` debugger commands load `debug` on demand and do not work without it.
+- Homebrew checks the Ruby program, its `current` link, and `bundle`.
+  It does not check for `debug`, so the removal does not cause another Ruby download.
+
+After the removal, the build stops if one of these conditions is true:
+
+- A `debug` gem file or the `rdbg` program remains, or the search for them fails.
+- Ruby cannot load `irb`.
+- `brew config` does not report the portable Ruby.
+
+When a Homebrew update changes the portable Ruby, remove this step if that Ruby has no `debug` gem or has `debug` `1.11.2` or later.
+If the step remains and that Ruby has a `debug` version other than `1.11.1`, the build stops.
+
+### Validation
+
+- Unit tests cover the `http-cache-semantics` replacement, rollback, and rejection cases.
+- Tests run the `debug` removal step from `Dockerfile.base` with stub programs.
+- The OpenClaw Standard Verify workflow runs `brew install` in the built image under nested Landlock on amd64 and arm64.
+  The workflow now runs this check before the findings gate.
+  The gate still fails while the `tar` findings remain open.
+
+The update adds no Trivy exception.
+
+On December 31, 2026, the workflow ran on commit `8a8a45d1a4` (run `52926306397`), with these results on amd64 and arm64:
+
+- The base image and the standard image built, and the build log shows the removal of `debug` `1.11.1`.
+- The `brew install` check passed.
+- The Trivy scan reported 18 fixable CRITICAL and HIGH findings, all in `tar` `7.5.21`.
+  The findings gate failed on them.
+
+A later commit makes the `debug` removal check stop the build when `find` fails.
+That run does not include this change.

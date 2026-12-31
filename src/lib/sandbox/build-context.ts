@@ -458,6 +458,10 @@ function stageOptimizedSandboxBuildContext(
     path.join(stagedScriptsDir, "lib", "patch-bundled-npm-ip-address.mts"),
   );
   fs.copyFileSync(
+    path.join(rootDir, "scripts", "lib", "patch-bundled-npm-http-cache-semantics.mts"),
+    path.join(stagedScriptsDir, "lib", "patch-bundled-npm-http-cache-semantics.mts"),
+  );
+  fs.copyFileSync(
     path.join(rootDir, "scripts", "lib", "patch-bundled-npm-undici.mts"),
     path.join(stagedScriptsDir, "lib", "patch-bundled-npm-undici.mts"),
   );

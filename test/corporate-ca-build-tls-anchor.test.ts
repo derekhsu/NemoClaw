@@ -49,6 +49,24 @@ describe("corporate proxy CA build-time TLS anchor (#6839)", () => {
     expect(anchorIndex).toBeLessThan(curlAnchorIndex);
     expect(curlAnchorIndex).toBeLessThan(ipAddressPatchIndex);
     expect(anchorIndex).toBeLessThan(auditSignaturesIndex);
+
+    const httpCacheSemanticsRuns = dockerfileInstructions(dockerfile).filter(
+      (instruction) =>
+        instruction.keyword === "RUN" &&
+        instruction.body.includes(
+          "node --experimental-strip-types /scripts/lib/patch-bundled-npm-http-cache-semantics.mts",
+        ),
+    );
+
+    expect(httpCacheSemanticsRuns.map((instruction) => instruction.text.trim())).toEqual([
+      [
+        "RUN if [ -f /usr/local/share/nemoclaw/corporate-ca.pem ]; then \\",
+        "      export CURL_CA_BUNDLE=/usr/local/share/nemoclaw/corporate-ca.pem; \\",
+        "    fi; \\",
+        "    node --experimental-strip-types /scripts/lib/patch-bundled-npm-http-cache-semantics.mts \\",
+        "      --npm-root /usr/local/lib/node_modules/npm",
+      ].join("\n"),
+    ]);
   });
 });
 

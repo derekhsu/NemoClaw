@@ -33,9 +33,8 @@ runtime lock is `agents/openclaw/wechat-runtime/package-lock.json` with
 SHA-256 `74856e20d229528ee7e2d107e6238e2204beea36c0deb733a7102082bcd4e5ea`.
 
 OpenClaw `2026.9.2` requires Node
-`>=22.22.3 <23 || >=24.15.0 <25 || >=25.9.0`. The reviewed managed base image
-already reports Node `22.23.1`, which stays inside that contract, so the base
-image pin does not move.
+`>=22.22.3 <23 || >=24.15.0 <25 || >=25.9.0`. The pinned base image uses
+Node.js `24.22.1`, which is inside that contract.
 
 The long-term source of truth for these behaviors remains upstream OpenClaw,
 and this upgrade does not turn NemoClaw's compiled-dist shims into supported
@@ -234,7 +233,7 @@ The existing SDK token-issuer review still applies.
 
 Body-parser's source history at the registry commit identifies the fix for `GHSA-27r3-jxmh-p828`.
 It also adds `zstd` content decoding and stops mutating parser options and request objects while reading bodies.
-Express's `^2.2.1` range accepts `2.4.0`, and its Node.js `>=18` floor remains below the image's Node.js `22.23.1`.
+Express's `^2.2.1` range accepts `2.4.0`, and its Node.js `>=18` floor remains below the image's Node.js version (`22.23.1` at this review, now `24.22.1`).
 Its changed transitive ranges include `content-type@^2.1.0`, `iconv-lite@^0.7.3`, and `qs@^6.16.1`.
 
 The official Zod `v4.6.6` release checks array, set, and map bounds before element parsing.
@@ -245,7 +244,7 @@ Mcporter's `^4.2.1` range accepts this replacement; OpenClaw's exact `4.4.3` pin
 
 The official Undici `v8.12.2` release fixes TLS renegotiation process crashes, dropped TLS verification callbacks, redirect-cache origin confusion, and excessive content-encoding crashes.
 It also fixes decompression errors, mixed-case SRI algorithms, and unbounded EventSource and WebSocket buffering.
-The package requires Node.js `>=22.19.0`, which the image's Node.js `22.23.1` satisfies.
+The package requires Node.js `>=22.19.0`, which the image's Node.js version satisfies (`22.23.1` at this review, now `24.22.1`).
 Validation must exercise OpenClaw's HTTP dispatch, TLS options, streaming, and schema consumers before publication.
 
 The review used official npm version records, the SDK package inventory and body-parser history at the immutable commits above, and official Zod and Undici release inventories.
@@ -487,6 +486,14 @@ A check on the installed lock passed with Node.js `24.22.1` and `22.23.4`:
 
 Mcporter declares `es-toolkit@^1.43.0`, which accepts `1.53.1`.
 
+### js-yaml in the NemoClaw CLI
+
+`GHSA-2xrw-5p2q-h55j` affects `js-yaml` `>=3.0.0 <3.15.3` and `>=4.0.0 <4.3.3`.
+A YAML document that repeats an alias inside a sequence used as a mapping key can exhaust memory and stop the process.
+The root `package.json` now declares `js-yaml@^4.3.3`, and the root lock moves from `4.3.2` to `4.3.3` (`sha512-Ba8qCsNXxvfnGJyExbqwstn5IFwq8XC2HkzWmJasttDy0B+wDPhZ6CfwcSpSUcgjChic8VBPQG0yumFhofT0rQ==`).
+The CLI uses `js-yaml` to read agent manifests.
+The OpenClaw and mcporter runtime locks do not contain `js-yaml`.
+
 ### Remaining findings
 
 The `reviewed-archive-graph` still reports the four `ws` advisories for `8.21.3` and the two `domutils` advisories for `3.2.2`.
@@ -494,7 +501,15 @@ That graph installs the published archives without the runtime overrides.
 The managed messaging runtime lock also resolves `ws@8.21.3`, `domutils@3.2.2`, and `domutils@4.0.2`.
 The published Discord, Slack, and WhatsApp plugin archives bundle three of that lock's four `ws` copies.
 An override cannot replace those three copies.
-derekhsu/NemoClaw#122 tracks both graphs.
+derekhsu/NemoClaw#122 tracks the `ws` and `domutils` findings in both graphs.
+
+The published `openclaw@2026.9.2` archive also embeds `domutils@3.2.2` and `htmlparser2@10.1.0` in `dist/extensions/imap/index.js`.
+The npm audit does not report embedded copies, and an override cannot replace them.
+The IMAP extension is disabled by default.
+A code search found no call to the affected `removeSubsets` function or to `parseFeed`, the only caller of the affected `getFeed` function, in the published `dist` files.
+This result comes from reading the code, not from running the extension.
+derekhsu/NemoClaw#122 does not cover this copy, and this section does not list every embedded copy in the runtime graph.
+
 This update adds no audit exception.
 
 ## Existing security and runtime contracts

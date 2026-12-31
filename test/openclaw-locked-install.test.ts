@@ -211,7 +211,9 @@ describe("locked OpenClaw production installation (#5896)", () => {
       reviewedMetadata,
     );
     expect(verified).toContain(MCPORTER_PACKAGE_SPEC);
-    expect(verified).toContain("es-toolkit@1.53.1");
+    expect(verified.filter((entry) => entry.startsWith("es-toolkit@"))).toEqual([
+      "es-toolkit@1.53.1",
+    ]);
     expect(verified).toContain("@modelcontextprotocol/sdk@1.32.0");
     expect(verified).toContain("body-parser@2.4.0");
     expect(verified).toContain("zod@4.6.6");

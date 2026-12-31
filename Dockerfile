@@ -1976,6 +1976,33 @@ RUN case "$NEMOCLAW_MANAGED_IMAGE_CAPABILITY_UNION" in \
 # hadolint ignore=DL3059
 RUN OPENCLAW_VERSION="${OPENCLAW_VERSION}" node --experimental-strip-types /src/lib/messaging/applier/build/messaging-build-applier.mts --agent openclaw --phase runtime-setup
 
+# Ship the eas turn context plugin as a bundled OpenClaw plugin. A bundled
+# plugin needs no plugins.load.paths entry; a path that is missing from an image
+# stops the whole gateway. The plugin stays disabled until a deployment enables
+# it. OpenClaw itself must report it as bundled and loaded with its hook, so an
+# upgrade that moves the directory or changes the hook fails the build here.
+# Node does not load TypeScript from node_modules, so the types are removed here
+# and only index.js, which package.json names, is shipped.
+# The legacy fixture versions do not ship it.
+# hadolint ignore=DL3059
+RUN set -eu; \
+    case "$OPENCLAW_VERSION" in 2026.3.11|2026.4.24) exit 0 ;; esac; \
+    plugin_dir=/usr/local/share/nemoclaw/openclaw-plugins/eas-turn-context; \
+    node --no-warnings -e 'const fs = require("node:fs"); const [source, target] = process.argv.slice(1); fs.writeFileSync(target, require("node:module").stripTypeScriptTypes(fs.readFileSync(source, "utf8")));' \
+        "$plugin_dir/index.ts" "$plugin_dir/index.js"; \
+    chmod 644 "$plugin_dir/index.js"; \
+    rm "$plugin_dir/index.ts"; \
+    mv "$plugin_dir" /usr/local/lib/node_modules/openclaw/dist/extensions/eas-turn-context; \
+    check_root="$(mktemp -d /tmp/nemoclaw-eas-plugin-check.XXXXXX)"; \
+    trap 'rm -rf "$check_root" /tmp/openclaw-state-locks-0' EXIT; \
+    printf '%s\n' '{"plugins":{"entries":{"nemoclaw-eas-turn-context":{"enabled":true}}}}' \
+        > "$check_root/openclaw.json"; \
+    TMPDIR="$check_root" HOME="$check_root" OPENCLAW_HOME="$check_root" OPENCLAW_STATE_DIR="$check_root" \
+        OPENCLAW_CONFIG_PATH="$check_root/openclaw.json" \
+        openclaw plugins inspect nemoclaw-eas-turn-context --runtime --json > "$check_root/plugin.json"; \
+    node -e 'const { plugin, typedHooks } = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); if (plugin?.origin !== "bundled" || plugin.status !== "loaded" || !typedHooks?.some((hook) => hook.name === "before_tool_call")) { console.error("ERROR: OpenClaw does not load the bundled eas turn context plugin"); process.exit(1); }' \
+        "$check_root/plugin.json"
+
 WORKDIR /sandbox
 RUN test "$(id -u sandbox):$(id -g sandbox):$(pwd)" = "998:998:/sandbox"
 # The image ABI requires the sandbox account; its uid and gid were checked above.

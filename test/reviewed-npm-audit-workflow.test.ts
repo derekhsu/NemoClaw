@@ -14,6 +14,7 @@ import {
   materializeSourceGraph,
   normalizeOpenClawSignatureAlias,
   parseAuditConfig,
+  reviewedArchiveGraphManifest,
   selectReviewedLockSha256,
   verifyMaterializedLockedGraph,
 } from "../scripts/audit-reviewed-npm-graph.mts";
@@ -266,6 +267,21 @@ esac
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("overrides the vulnerable versions that the published archives pin (#122)", () => {
+    expect(reviewedArchiveGraphManifest()).toEqual({
+      name: "nemoclaw-reviewed-production-graph",
+      overrides: {
+        "@modelcontextprotocol/sdk": "1.32.0",
+        domutils: "4.1.0",
+        "undici@>=8.0.0 <8.12.2": "8.12.2",
+        ws: "8.23.4",
+        zod: "4.6.6",
+      },
+      private: true,
+      version: "1.0.0",
+    });
   });
 
   it("materializes the NemoClaw production graph without changing its lock (#8116)", () => {

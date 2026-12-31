@@ -57,7 +57,7 @@ upstream APIs.
   - `sha512-LUO8Lg07IhzJfEzxn+GSij8WMS/uX3hTmv0SydTy/0fKSN7iZksf74TaZg50kOoBi8FzeqeXo/zoGVuk0Mj1Ig==`
 - `@openclaw/slack@2026.9.2`
   - `sha512-6M1M6gL3iXahpalNsYAUuA+wvnV8lbMlNNH2ToegFvaSJcIll4S9kFa5mv3GFoquhMRHQjEjnkXPHP/pXwaWcA==`
-  - remediated package tree: `sha512-li/y4SFf6t3Z6JvP2R2H8dfauu0eybiwzd408QMCR9+zzi6oVVVffi+LGRDDYMh2TFCGgQ8Pnv2a5FiXMmPt1A==`
+  - remediated package tree: `sha512-Q2xVTplRXYEL97cH2fKbYSeNolAybcFDjXvRskW9M8y1gtvy69KXQQMkBdMdrBdhijdR/TjTXEam7Kvi7ILUCg==`
 - `@openclaw/whatsapp@2026.9.2`
   - `sha512-vOWQIk7FpLHrhMmO+FaLi+pnFB82hiWNJJFJONkBuofERh2SMEz7EMut/vECFFEjFnmOZSVlYfRlxhbNkd/R6g==`
 - `@openclaw/msteams@2026.9.2`
@@ -105,7 +105,7 @@ package with `proxy-addr@2.0.8` after verifying the Slack, Bolt, Express, and
 proxy-addr package identities and dependency shapes. The messaging runtime
 manifest's own `proxy-addr@2.0.8` override covers the resolved top-level graph.
 The Slack remediation's remediated package tree is pinned to
-`sha512-li/y4SFf6t3Z6JvP2R2H8dfauu0eybiwzd408QMCR9+zzi6oVVVffi+LGRDDYMh2TFCGgQ8Pnv2a5FiXMmPt1A==`
+`sha512-Q2xVTplRXYEL97cH2fKbYSeNolAybcFDjXvRskW9M8y1gtvy69KXQQMkBdMdrBdhijdR/TjTXEam7Kvi7ILUCg==`
 and was reproduced byte-for-byte on the real `2026.9.2` archive.
 
 The isolated OpenClaw and mcporter remediation candidates each report `moderate=8`, `high=0`, and `critical=0`.
@@ -420,7 +420,8 @@ OpenClaw declares an exact `ws@8.21.3` dependency, so the `ws@8.23.1` override r
 The other `ws` dependents in the OpenClaw graph declare `^8.13.0` or `^8.18.0`.
 
 The reviewed npm audit passes without the seven removed exceptions.
-The `reviewed-archive-graph` exception for `ws` `GHSA-37g9-w4hg-h9qr` remains, because that graph audits the published archives without the overrides.
+At this review, the `reviewed-archive-graph` exception for `ws` `GHSA-37g9-w4hg-h9qr` remained, because that graph audited the published archives without overrides.
+The archive graph update below removes that exception.
 The managed messaging runtime lock still resolves `cross-spawn@7.0.6` and `ws@8.21.3` (derekhsu/NemoClaw#105).
 
 ## Runtime ws, domutils, and es-toolkit Update
@@ -496,12 +497,11 @@ The OpenClaw and mcporter runtime locks do not contain `js-yaml`.
 
 ### Remaining findings
 
-The `reviewed-archive-graph` still reports the four `ws` advisories for `8.21.3` and the two `domutils` advisories for `3.2.2`.
-That graph installs the published archives without the runtime overrides.
+The archive graph update below fixes the four `ws` advisories for `8.21.3` and the two `domutils` advisories for `3.2.2` in the `reviewed-archive-graph`.
 The managed messaging runtime lock also resolves `ws@8.21.3`, `domutils@3.2.2`, and `domutils@4.0.2`.
 The published Discord, Slack, and WhatsApp plugin archives bundle three of that lock's four `ws` copies.
 An override cannot replace those three copies.
-derekhsu/NemoClaw#122 tracks the `ws` and `domutils` findings in both graphs.
+derekhsu/NemoClaw#122 tracks the `ws` and `domutils` findings in that lock.
 
 The published `openclaw@2026.9.2` archive also embeds `domutils@3.2.2` and `htmlparser2@10.1.0` in `dist/extensions/imap/index.js`.
 The npm audit does not report embedded copies, and an override cannot replace them.
@@ -511,6 +511,39 @@ This result comes from reading the code, not from running the extension.
 derekhsu/NemoClaw#122 does not cover this copy, and this section does not list every embedded copy in the runtime graph.
 
 This update adds no audit exception.
+
+## Archive Graph Update
+
+The `reviewed-archive-graph` audits the published archives (derekhsu/NemoClaw#122).
+Its root manifest now overrides the packages that an override can reach:
+
+| Package | Published | Override | Source |
+| --- | --- | --- | --- |
+| `@modelcontextprotocol/sdk` | `1.30.0` | `1.32.0` | OpenClaw |
+| `undici` | `8.10.2` | `8.12.2` | OpenClaw |
+| `zod` | `4.4.3` | `4.6.6` | OpenClaw and Microsoft Teams |
+| `ws` | `8.21.3` | `8.23.4` | OpenClaw |
+| `domutils` | `3.2.2` | `4.1.0` | OpenClaw through `linkedom` |
+
+The overrides use the versions from the OpenClaw runtime manifest.
+
+The published Discord, Slack, and WhatsApp archives each bundle an unchanged copy of `ws@8.21.3`.
+The archive remediation replaces each copy with `ws@8.23.4` (`sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==`).
+It verifies the source tree, the replacement archive, and the replacement tree before it changes the package.
+Discord and Slack pin `ws` exactly, so the remediation also changes that pin in their manifests.
+WhatsApp reaches `ws` through `baileys@7.0.0-rc14`, which declares `^8.13.0`.
+
+| Archive | Remediated package tree |
+| --- | --- |
+| `@openclaw/discord@2026.9.2` | `sha512-0MZiizx1pre4MkgLCI1gbQExBRXJiCh9yx1eXmEQY2CVihgae79CS30GWjHLd5ClpohzJJcN68etBCzLeBs9dQ==` |
+| `@openclaw/slack@2026.9.2` | `sha512-Q2xVTplRXYEL97cH2fKbYSeNolAybcFDjXvRskW9M8y1gtvy69KXQQMkBdMdrBdhijdR/TjTXEam7Kvi7ILUCg==` |
+| `@openclaw/whatsapp@2026.9.2` | `sha512-rqJviy6k5xzHq2imIwL684jx5/XNQ4LTQcWyHWudMCZPz2VEX1z30b14EbltL4ct5OppX9F/rtbwmX9x0M8j0A==` |
+
+A comparison with the previous remediated Discord and Slack trees, and with the published WhatsApp tree, shows changes only in the bundled `ws` files and in the Discord and Slack `ws` pins.
+
+This update removes the 10 `reviewed-archive-graph` exceptions for `@modelcontextprotocol/sdk`, `undici`, `zod`, and `ws`, and adds none.
+The exceptions for `tar@7.5.22` and `@azure/msal-node@5.6.0` remain in that graph.
+With Node.js `24.22.1` and npm `12.0.2` on December 31, 2026, the reviewed npm audit reported no unaccepted finding at the `high` threshold and no unused exception.
 
 ## Existing security and runtime contracts
 

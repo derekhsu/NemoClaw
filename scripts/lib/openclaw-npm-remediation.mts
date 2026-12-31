@@ -42,6 +42,7 @@ type Remediation = Readonly<{
     | "legacy-core"
     | "slack-proxy-addr"
     | "undici"
+    | "websocket"
     | "zod";
   version: "2026.3.11" | "2026.6.10" | "2026.7.1" | "2026.9.2" | "2026.9.5";
 }>;
@@ -268,7 +269,31 @@ const BUNDLED_ZOD_VERSIONS: Readonly<Record<string, string>> = {
   "@openclaw/googlechat@2026.9.5": "4.5.4",
 };
 
+const WEBSOCKET_REPLACEMENT = {
+  version: "8.23.4",
+  integrity:
+    "sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==",
+  tarball: "https://registry.npmjs.org/ws/-/ws-8.23.4.tgz",
+  tree: "sha512-3+C6QNKuILTrLObIa1N5dBOS15c9n5kyJh7Becs1cdmI1xR1o25RYztkygRYYxDxBefX6RSi7VicfUMh5cgiGw==",
+} as const;
+// Upstream ws@8.21.3 (sha512-201TZ/kPWxoPr/OKWjquZR1SWKXcvxdH+e1xrx89b3YbmzLMFCLfnaG1HFIgWzJOEWZ7MvpK++odZufgYR50Rw==),
+// as bundled unchanged by the 2026.9.2 Discord, Slack, and WhatsApp archives.
+const BUNDLED_WEBSOCKET_VERSION = "8.21.3";
+const BUNDLED_WEBSOCKET_SOURCE_TREE =
+  "sha512-Le83inpUaAUDcM5or5lQ0uyKOwZv4ER2vjUcoSylQlqaaQCDzh//gD/rB7QYuA7EGY+ij1jl+SAE/hc3PvVp8A==";
+const BUNDLED_WEBSOCKET_PLUGIN_SPECS: ReadonlySet<string> = new Set([
+  "@openclaw/discord@2026.9.2",
+  "@openclaw/slack@2026.9.2",
+  "@openclaw/whatsapp@2026.9.2",
+]);
+
 const REMEDIATIONS: Readonly<Record<string, Remediation>> = Object.freeze({
+  "@openclaw/whatsapp@2026.9.2": {
+    expectedPatchedTreeIntegrity:
+      "sha512-rqJviy6k5xzHq2imIwL684jx5/XNQ4LTQcWyHWudMCZPz2VEX1z30b14EbltL4ct5OppX9F/rtbwmX9x0M8j0A==",
+    kind: "websocket",
+    version: "2026.9.2",
+  },
   "@openclaw/googlechat@2026.9.2": {
     expectedPatchedTreeIntegrity:
       "sha512-Eg4tVTLq3kfVB7thJU3Sarzt0BUGtg/z+Jt2Y5+pyCra6/NhQAq4/7IjWj72pfkNLGTr2xxxvq8Im++bZRrfXA==",
@@ -277,7 +302,7 @@ const REMEDIATIONS: Readonly<Record<string, Remediation>> = Object.freeze({
   },
   "@openclaw/discord@2026.9.2": {
     expectedPatchedTreeIntegrity:
-      "sha512-8Vqg663sVwrfHial8BR9oDEksR3slSjbJjsS7s+UHmQW25XRr8wVtSIgqE4WT+cANzo3zTwfpiqJwAmghPFQeA==",
+      "sha512-0MZiizx1pre4MkgLCI1gbQExBRXJiCh9yx1eXmEQY2CVihgae79CS30GWjHLd5ClpohzJJcN68etBCzLeBs9dQ==",
     kind: "zod",
     version: "2026.9.2",
   },
@@ -301,7 +326,7 @@ const REMEDIATIONS: Readonly<Record<string, Remediation>> = Object.freeze({
   },
   "@openclaw/slack@2026.9.2": {
     expectedPatchedTreeIntegrity:
-      "sha512-gDqUjFN17GG4Oq51xz8wxHo0xdy7YelJljOhIHTpmZDVeWA4c95dtXq1MHeK1LG16PddWAoFbncYjfcGQ54W6w==",
+      "sha512-Q2xVTplRXYEL97cH2fKbYSeNolAybcFDjXvRskW9M8y1gtvy69KXQQMkBdMdrBdhijdR/TjTXEam7Kvi7ILUCg==",
     kind: "slack-proxy-addr",
     version: "2026.9.2",
   },
@@ -1580,6 +1605,81 @@ function migrateDiscordSdk(packageDirectory: string, replacementDirectory: strin
   copyReplacementPackage(replacementDirectory, join(packageDirectory, "node_modules", "zod"));
 }
 
+function requireRealPackagePath(root: string, relativePath: string): string {
+  let current = resolve(root);
+  for (const part of ["", ...relativePath.split("/")]) {
+    current = join(current, part);
+    const metadata = lstatSync(current);
+    if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
+      throw new Error("Bundled WebSocket remediation requires real package directories");
+    }
+  }
+  return current;
+}
+
+/** Replace the bundled ws copies that npm overrides cannot reach. */
+export function patchOpenClawBundledWebSocket(
+  packageDirectory: string,
+  workingDirectory: string,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  requireRealPackagePath(packageDirectory, "");
+  const metadataPath = join(packageDirectory, "package.json");
+  const metadataStat = lstatSync(metadataPath);
+  if (!metadataStat.isFile() || metadataStat.isSymbolicLink() || metadataStat.nlink !== 1) {
+    throw new Error("Bundled WebSocket remediation requires single regular plugin metadata");
+  }
+  const metadata = readJson(metadataPath);
+  if (!BUNDLED_WEBSOCKET_PLUGIN_SPECS.has(`${metadata.name}@${metadata.version}`)) {
+    throw new Error("Bundled WebSocket plugin identity changed after review");
+  }
+  // WhatsApp reaches ws through Baileys, whose range already accepts the replacement.
+  // Discord and Slack pin ws exactly, so their manifests move with the bundled package.
+  const whatsapp = metadata.name === "@openclaw/whatsapp";
+  const owner = whatsapp
+    ? requireRealPackagePath(packageDirectory, "node_modules/baileys")
+    : packageDirectory;
+  if (whatsapp) {
+    const baileys = readJson(join(owner, "package.json"));
+    requirePackageIdentity(baileys, "baileys", "7.0.0-rc14", "WhatsApp WebSocket consumer");
+    if (baileys.dependencies?.ws !== "^8.13.0") {
+      throw new Error("Bundled WebSocket dependency changed after review");
+    }
+  } else if (
+    ![BUNDLED_WEBSOCKET_VERSION, WEBSOCKET_REPLACEMENT.version].includes(metadata.dependencies?.ws)
+  ) {
+    throw new Error("Bundled WebSocket dependency changed after review");
+  }
+  const target = requireRealPackagePath(owner, "node_modules/ws");
+  const targetTree = hashPackageTree(target);
+  if (targetTree !== WEBSOCKET_REPLACEMENT.tree) {
+    if (targetTree !== BUNDLED_WEBSOCKET_SOURCE_TREE) {
+      throw new Error("Bundled WebSocket source integrity mismatch");
+    }
+    const archive = packReplacement(
+      `ws@${WEBSOCKET_REPLACEMENT.version}`,
+      WEBSOCKET_REPLACEMENT.integrity,
+      WEBSOCKET_REPLACEMENT.tarball,
+      workingDirectory,
+      env,
+    );
+    const replacement = extractArchive(
+      archive.archivePath,
+      join(workingDirectory, `ws-${WEBSOCKET_REPLACEMENT.version}`),
+      workingDirectory,
+      env,
+    );
+    if (hashPackageTree(replacement) !== WEBSOCKET_REPLACEMENT.tree) {
+      throw new Error("Bundled WebSocket replacement tree integrity mismatch");
+    }
+    copyReplacementPackage(replacement, target);
+  }
+  if (!whatsapp && metadata.dependencies.ws !== WEBSOCKET_REPLACEMENT.version) {
+    metadata.dependencies.ws = WEBSOCKET_REPLACEMENT.version;
+    writeJson(metadataPath, metadata);
+  }
+}
+
 export function patchOpenClawBundledZodPackageGraph(
   packageDirectory: string,
   replacementDirectory: string,
@@ -2638,6 +2738,10 @@ export function buildRemediatedOpenClawPluginArchive(
   }
 
   remediateBundledUndici(sourcePackage, request.packageSpec, remediationRoot, env);
+
+  if (BUNDLED_WEBSOCKET_PLUGIN_SPECS.has(request.packageSpec)) {
+    patchOpenClawBundledWebSocket(sourcePackage, remediationRoot, env);
+  }
 
   const outputDirectory = join(remediationRoot, "output");
   mkdirSync(outputDirectory, { recursive: true, mode: 0o700 });

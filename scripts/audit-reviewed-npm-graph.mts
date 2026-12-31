@@ -166,12 +166,29 @@ function readConfig(): AuditConfig {
   return parseAuditConfig(fs.readFileSync(CONFIG_PATH, "utf-8"));
 }
 
+// The published archives pin versions that these reviewed versions replace.
+// Overrides cannot reach packages bundled in an archive; the archive remediation handles those.
+export function reviewedArchiveGraphManifest() {
+  return {
+    name: "nemoclaw-reviewed-production-graph",
+    overrides: {
+      "@modelcontextprotocol/sdk": "1.32.0",
+      domutils: "4.1.0",
+      "undici@>=8.0.0 <8.12.2": "8.12.2",
+      ws: "8.23.4",
+      zod: "4.6.6",
+    },
+    private: true,
+    version: "1.0.0",
+  } as const;
+}
+
 function materializeArchiveGraph(packages: readonly ReviewedPackage[], tempRoot: string): string {
   const graphDirectory = path.join(tempRoot, "reviewed-archive-graph");
   fs.mkdirSync(graphDirectory);
   fs.writeFileSync(
     path.join(graphDirectory, "package.json"),
-    `${JSON.stringify({ name: "nemoclaw-reviewed-production-graph", private: true, version: "1.0.0" }, null, 2)}\n`,
+    `${JSON.stringify(reviewedArchiveGraphManifest(), null, 2)}\n`,
   );
   const archives = packages.map((reviewed) => {
     const archive = packReviewedNpmArchive({

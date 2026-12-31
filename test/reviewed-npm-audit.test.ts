@@ -133,13 +133,15 @@ describe("reviewed npm audit gate", () => {
           exception.installedVersion === "3.25.76",
       ),
     ).toEqual([]);
-    expect(
-      CHECKED_IN_POLICY.exceptions.filter(
-        (exception) =>
-          (exception.package === "undici" && exception.installedVersion === "8.10.2") ||
-          (exception.package === "zod" && exception.installedVersion === "4.4.3"),
-      ),
-    ).toHaveLength(5);
+  });
+  it("keeps only the tar and msal-node exceptions in the archive graph (#122)", () => {
+    const archiveGraphPackages = CHECKED_IN_POLICY.exceptions
+      .filter((exception) => exception.graph === "reviewed-archive-graph")
+      .map((exception) => `${exception.package}@${exception.installedVersion}`);
+    expect([...new Set(archiveGraphPackages)].sort()).toEqual([
+      "@azure/msal-node@5.6.0",
+      "tar@7.5.22",
+    ]);
   });
 
   it("fails at high or critical findings while retaining lower severities", () => {

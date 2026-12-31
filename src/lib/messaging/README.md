@@ -46,7 +46,7 @@ The workflow has these stages.
 3. `ManifestCompiler` filters supported channels, resolves inputs, runs compiler-time hooks, and compiles a `SandboxMessagingPlan`.
 4. `MessagingSetupApplier` serializes the plan through `NEMOCLAW_MESSAGING_PLAN_B64` and applies provider, policy, agent config, and hook phases on the host side.
 5. `src/lib/onboard/dockerfile-patch.ts` passes the encoded plan into image builds.
-6. `applier/build/messaging-build-applier.mts` applies build-time package installs, render entries, post-agent-install files, and the reduced runtime plan artifact.
+6. `applier/build/messaging-build-applier.mts` applies build-time package installs, repairs reviewed dependencies in installed official OpenClaw plugins, applies render entries and post-agent-install files, and writes the reduced runtime plan artifact.
 7. `MessagingHostStateApplier` persists compact plan state under the sandbox registry entry.
 8. Rebuild hydrates persisted plans from current manifests so compacted render, host-forward, package, runtime, and hook fields stay current.
    Non-empty persisted `networkPolicy` entries are preserved and regenerated only when they are absent or empty.

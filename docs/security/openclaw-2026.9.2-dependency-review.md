@@ -26,9 +26,10 @@ reviewed overrides for `@modelcontextprotocol/sdk@1.32.0`, `hono@4.12.34`,
 
 The managed messaging runtime manifest selects the `2026.9.2` channel plugin
 graph, `@tencent-weixin/openclaw-weixin@2.4.9`, `@emnapi/core@1.11.1`,
-`@emnapi/runtime@1.11.3`, `axios@1.19.0`, `undici@8.10.2`, and the reviewed npm
+`@emnapi/runtime@1.11.3`, `axios@1.19.0`, `undici@8.12.2`, and the reviewed npm
 alias overrides `fast-uri@4.1.4`, `ip-address@10.5.0`, `protobufjs@8.7.2`,
-`qs@6.15.3`, `uuid@14.0.2`, and `proxy-addr@2.0.8`. The committed WeChat
+`qs@6.15.3`, `uuid@14.0.2`, and `proxy-addr@2.0.8`. The manifest also overrides
+`cross-spawn@7.1.2`, `domutils@4.1.0`, and `ws@8.23.4`. The committed WeChat
 runtime lock is `agents/openclaw/wechat-runtime/package-lock.json` with
 SHA-256 `74856e20d229528ee7e2d107e6238e2204beea36c0deb733a7102082bcd4e5ea`.
 
@@ -57,7 +58,7 @@ upstream APIs.
   - `sha512-LUO8Lg07IhzJfEzxn+GSij8WMS/uX3hTmv0SydTy/0fKSN7iZksf74TaZg50kOoBi8FzeqeXo/zoGVuk0Mj1Ig==`
 - `@openclaw/slack@2026.9.2`
   - `sha512-6M1M6gL3iXahpalNsYAUuA+wvnV8lbMlNNH2ToegFvaSJcIll4S9kFa5mv3GFoquhMRHQjEjnkXPHP/pXwaWcA==`
-  - remediated package tree: `sha512-li/y4SFf6t3Z6JvP2R2H8dfauu0eybiwzd408QMCR9+zzi6oVVVffi+LGRDDYMh2TFCGgQ8Pnv2a5FiXMmPt1A==`
+  - remediated package tree: `sha512-Q2xVTplRXYEL97cH2fKbYSeNolAybcFDjXvRskW9M8y1gtvy69KXQQMkBdMdrBdhijdR/TjTXEam7Kvi7ILUCg==`
 - `@openclaw/whatsapp@2026.9.2`
   - `sha512-vOWQIk7FpLHrhMmO+FaLi+pnFB82hiWNJJFJONkBuofERh2SMEz7EMut/vECFFEjFnmOZSVlYfRlxhbNkd/R6g==`
 - `@openclaw/msteams@2026.9.2`
@@ -71,8 +72,8 @@ upstream APIs.
 - `tar@7.5.21` (NemoClaw plugin direct dependency)
   - `sha512-XdhtCvlMywwxpCW8YEq3lOXBJpUPTR2OHHcwLPO3HwsJqOHa2Ok/oJ7ruGzp+JrKoRPVCzJwAdEjqLW/vNRPHA==`
   - `https://registry.npmjs.org/tar/-/tar-7.5.21.tgz`
-- `undici@8.10.2` (NemoClaw CLI and managed messaging pin; OpenClaw runtime overrides to `8.12.2`)
-  - `https://registry.npmjs.org/undici/-/undici-8.10.2.tgz`
+- `undici@8.12.2` (NemoClaw CLI and managed messaging pin; OpenClaw runtime override)
+  - `https://registry.npmjs.org/undici/-/undici-8.12.2.tgz`
 - `proxy-addr@2.0.8` (Slack bundled-dependency remediation)
   - `sha512-5nnx0yGyVUcY6t9RnWcARWtwT9F1D8O9rt08htPvnd49W1IgZtmLkhu9WfMzQj1cFxjHIO6connUNVW5k7AVyQ==`
   - `https://registry.npmjs.org/proxy-addr/-/proxy-addr-2.0.8.tgz`
@@ -93,6 +94,7 @@ under Node `22.23.1` against the official registry:
   `critical=0`, `clean`.
 - Managed messaging locked runtime (advisory scan, not a threshold gate):
   `info=0`, `low=0`, `moderate=4`, `high=1`, `critical=1`.
+  This scan predates the managed messaging lock update below.
 
 Lower-severity findings remain visible below the configured `high`
 threshold.
@@ -105,7 +107,7 @@ package with `proxy-addr@2.0.8` after verifying the Slack, Bolt, Express, and
 proxy-addr package identities and dependency shapes. The messaging runtime
 manifest's own `proxy-addr@2.0.8` override covers the resolved top-level graph.
 The Slack remediation's remediated package tree is pinned to
-`sha512-li/y4SFf6t3Z6JvP2R2H8dfauu0eybiwzd408QMCR9+zzi6oVVVffi+LGRDDYMh2TFCGgQ8Pnv2a5FiXMmPt1A==`
+`sha512-Q2xVTplRXYEL97cH2fKbYSeNolAybcFDjXvRskW9M8y1gtvy69KXQQMkBdMdrBdhijdR/TjTXEam7Kvi7ILUCg==`
 and was reproduced byte-for-byte on the real `2026.9.2` archive.
 
 The isolated OpenClaw and mcporter remediation candidates each report `moderate=8`, `high=0`, and `critical=0`.
@@ -129,6 +131,8 @@ severity advisory affecting `>=1.7.0 <1.20.0` published after the reviewed
 upstream pin. Axios is the messaging runtime's own HTTP client; the finding is
 recorded here and remains under review rather than silently overriding the
 reviewed pin.
+On December 31, 2026, the npm registry listed 8 high and 6 moderate advisories for `axios@1.19.0`.
+`GHSA-6746-99mh-37fc` is fixed in `1.21.0`.
 
 The `2026.7.1` core remediations are intentionally absent from the `2026.9.2`
 graph: the published `openclaw@2026.9.2` archive ships corrected
@@ -150,13 +154,10 @@ npm-generated tar metadata, which can vary between npm patch releases without
 changing package contents.
 
 OpenClaw `2026.9.2` installs official plugins into package-specific managed
-npm projects. Remediating the archive alone does not guarantee the installed
-project tree carries the replacement when the managed project re-resolves its
-own dependency graph. The installed-tree `proxy-addr` verification and repair
-that upstream added for this boundary is tracked as follow-up work for the
-managed messaging install path; until it lands, the Slack channel's installed
-bundled tree keeps the reviewed but advisory-affected `proxy-addr@2.0.7`, and
-the top-level messaging graph override keeps the resolved `2.0.8`.
+npm projects. OpenClaw installs the published archive, so the archive
+remediation does not change the installed project tree. The image build performs
+the installed-tree `proxy-addr` verification and repair after it installs the
+Slack plugin. The installed channel plugin repair below describes this step.
 
 The reviewed installer verifies each registry identity and downloaded tarball
 integrity. `scripts/lib/reviewed-npm-archive.mts` uses `npm pack --json` and
@@ -184,8 +185,8 @@ plugin boundary verifies the committed SHA-512 identities for
 `@openclaw/tavily-plugin@2026.9.2`. The WeChat dependencies
 `openclaw-weixin@2.4.9`, `qrcode-terminal@0.12.0`, and `zod@4.6.6` use
 committed SHA-256 source checksums and their lockfile SHA-512 identities.
-The managed-messaging lock selects `430` unique archives: `410` common
-archives plus `10` architecture-specific archives for each of `linux-x64` and
+The managed-messaging lock selects `429` unique archives: `413` common
+archives plus `8` architecture-specific archives for each of `linux-x64` and
 `linux-arm64`. Archive basenames that collide across scopes carry a
 SHA-256-of-URL prefix so distinct packages can never share one cache entry.
 The Dockerfile selects the exact platform stage, verifies every archive again
@@ -420,8 +421,10 @@ OpenClaw declares an exact `ws@8.21.3` dependency, so the `ws@8.23.1` override r
 The other `ws` dependents in the OpenClaw graph declare `^8.13.0` or `^8.18.0`.
 
 The reviewed npm audit passes without the seven removed exceptions.
-The `reviewed-archive-graph` exception for `ws` `GHSA-37g9-w4hg-h9qr` remains, because that graph audits the published archives without the overrides.
-The managed messaging runtime lock still resolves `cross-spawn@7.0.6` and `ws@8.21.3` (derekhsu/NemoClaw#105).
+At this review, the `reviewed-archive-graph` exception for `ws` `GHSA-37g9-w4hg-h9qr` remained, because that graph audited the published archives without overrides.
+The archive graph update below removes that exception.
+At this review, the managed messaging runtime lock still resolved `cross-spawn@7.0.6` and `ws@8.21.3` (derekhsu/NemoClaw#105).
+The managed messaging lock update below replaces both outside plugin archives.
 
 ## Runtime ws, domutils, and es-toolkit Update
 
@@ -496,12 +499,11 @@ The OpenClaw and mcporter runtime locks do not contain `js-yaml`.
 
 ### Remaining findings
 
-The `reviewed-archive-graph` still reports the four `ws` advisories for `8.21.3` and the two `domutils` advisories for `3.2.2`.
-That graph installs the published archives without the runtime overrides.
-The managed messaging runtime lock also resolves `ws@8.21.3`, `domutils@3.2.2`, and `domutils@4.0.2`.
-The published Discord, Slack, and WhatsApp plugin archives bundle three of that lock's four `ws` copies.
-An override cannot replace those three copies.
-derekhsu/NemoClaw#122 tracks the `ws` and `domutils` findings in both graphs.
+The archive graph update below fixes the four `ws` advisories for `8.21.3` and the two `domutils` advisories for `3.2.2` in the `reviewed-archive-graph`.
+The managed messaging lock update below fixes the same advisories for the packages that the lock resolves outside plugin archives.
+The published Discord, Slack, and WhatsApp plugin archives still bundle `ws@8.21.3`, and the lock records those three copies.
+An override cannot replace them.
+derekhsu/NemoClaw#122 tracks these copies.
 
 The published `openclaw@2026.9.2` archive also embeds `domutils@3.2.2` and `htmlparser2@10.1.0` in `dist/extensions/imap/index.js`.
 The npm audit does not report embedded copies, and an override cannot replace them.
@@ -511,6 +513,122 @@ This result comes from reading the code, not from running the extension.
 derekhsu/NemoClaw#122 does not cover this copy, and this section does not list every embedded copy in the runtime graph.
 
 This update adds no audit exception.
+
+## Archive Graph Update
+
+The `reviewed-archive-graph` covers the published archives that `ci/reviewed-npm-audit.json` lists (derekhsu/NemoClaw#122).
+The audit applies the archive remediation, and then installs the archives under a root manifest.
+That manifest now overrides these packages outside plugin archives:
+
+| Package | Published | Override | Source |
+| --- | --- | --- | --- |
+| `@modelcontextprotocol/sdk` | `1.30.0` | `1.32.0` | OpenClaw |
+| `undici` | `8.10.2` | `8.12.2` | OpenClaw |
+| `zod` | `4.4.3` | `4.6.6` | OpenClaw and Microsoft Teams |
+| `ws` | `8.21.3` | `8.23.4` | OpenClaw |
+| `domutils` | `3.2.2` | `4.1.0` | OpenClaw through `linkedom` |
+
+The overrides use the versions from the OpenClaw runtime manifest.
+
+The published Discord, Slack, and WhatsApp archives each bundle an unchanged copy of `ws@8.21.3`.
+Before the audit installs these archives, the archive remediation replaces each copy with `ws@8.23.4` (`sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==`).
+It verifies the source tree, the replacement archive, and the replacement tree before it changes the package.
+Discord and Slack pin `ws` exactly, so the remediation also changes that pin in their manifests.
+WhatsApp reaches `ws` through `baileys@7.0.0-rc14`, which declares `^8.13.0`.
+
+| Archive | Remediated package tree |
+| --- | --- |
+| `@openclaw/discord@2026.9.2` | `sha512-0MZiizx1pre4MkgLCI1gbQExBRXJiCh9yx1eXmEQY2CVihgae79CS30GWjHLd5ClpohzJJcN68etBCzLeBs9dQ==` |
+| `@openclaw/slack@2026.9.2` | `sha512-Q2xVTplRXYEL97cH2fKbYSeNolAybcFDjXvRskW9M8y1gtvy69KXQQMkBdMdrBdhijdR/TjTXEam7Kvi7ILUCg==` |
+| `@openclaw/whatsapp@2026.9.2` | `sha512-rqJviy6k5xzHq2imIwL684jx5/XNQ4LTQcWyHWudMCZPz2VEX1z30b14EbltL4ct5OppX9F/rtbwmX9x0M8j0A==` |
+
+A comparison with the previous remediated Discord and Slack trees, and with the published WhatsApp tree, shows changes only in the bundled `ws` files and in the Discord and Slack `ws` pins.
+
+This update removes the 10 `reviewed-archive-graph` exceptions for `@modelcontextprotocol/sdk`, `undici`, `zod`, and `ws`, and adds none.
+The exceptions for `tar@7.5.22` and `@azure/msal-node@5.6.0` remain in that graph.
+With Node.js `24.22.1` and npm `12.0.2` on December 31, 2026, the reviewed npm audit reported no unaccepted finding at the `high` threshold and no unused exception.
+This result does not cover the managed messaging lock or establish final image acceptance.
+
+## Managed Messaging Lock Update
+
+The managed messaging runtime manifest now adds these overrides (derekhsu/NemoClaw#122):
+
+| Package | Previous | Override |
+| --- | --- | --- |
+| `cross-spawn` | `7.0.6` | `7.1.2` |
+| `domutils` | `3.2.2`, `4.0.2` | `4.1.0` |
+| `undici` from `8.0.0` up to, but not including, `8.12.2` | `8.10.2` | `8.12.2` |
+| `ws` | `8.21.3` | `8.23.4` |
+
+The lock no longer selects the archives for `cross-spawn@7.0.6`, `dom-serializer@2.0.0`, `domutils@3.2.2`, `domutils@4.0.2`, `entities@4.5.0`, `undici@8.10.2`, and `ws@8.21.3`.
+It adds the archives for `cross-spawn@7.1.2`, `domutils@4.1.0`, and `ws@8.23.4`.
+The `Dockerfile` source checksums change to match.
+None of the three added packages declares an install-time lifecycle script.
+
+The overrides do not change packages bundled in the published plugin archives.
+The lock therefore still records these bundled copies:
+
+- `ws@8.21.3` in Discord, Slack, and WhatsApp
+- `undici@8.10.2` in Discord
+- `undici@7.29.1`, `body-parser@2.3.0`, `proxy-addr@2.0.7`, and `qs@6.15.3` in Slack
+- `zod@4.4.3` in Discord, Google Chat, and Slack
+- `zod@3.25.76` in the Discord embedded app SDK
+
+The lock also keeps `zod@4.4.3` and `@azure/msal-node@5.6.0` outside plugin archives.
+OpenClaw and the Microsoft Teams plugin pin `zod@4.4.3` exactly, and this manifest does not override it.
+`GHSA-mrhx-c7xc-m3w5` affects `zod@4.4.3`, and `GHSA-xcx6-jx8p-x3h5` affects `@azure/msal-node@5.6.0`.
+The installed channel plugin repair below replaces the plugin copies in the image, but the lock still records them (derekhsu/NemoClaw#122).
+The repair does not change OpenClaw's `zod` copy. The OpenClaw runtime lock overrides that copy to `4.6.6`.
+
+OpenClaw declares exact `undici@8.10.2` and `ws@8.21.3` dependencies.
+These overrides replace upstream exact pins and require downstream runtime validation.
+The offline cache contains the replacement archives that the five `2026.9.2` channel plugin repairs request.
+
+The reviewed npm audit does not include this lock.
+This update adds no audit exception.
+
+## Installed Channel Plugin Repair
+
+The messaging build applier installs the published archive of each official channel plugin.
+It then replaces these packages in the installed plugin (derekhsu/NemoClaw#122):
+
+| Plugin | Published | Installed after repair |
+| --- | --- | --- |
+| Discord | `undici@8.10.2`, `ws@8.21.3`, `zod@4.4.3`, `zod@3.25.76` in the embedded app SDK | `undici@8.12.2`, `ws@8.23.4`, `zod@4.6.6` for both copies |
+| Google Chat | `zod@4.4.3` | `zod@4.6.6` |
+| Microsoft Teams | `@azure/msal-node@5.6.0`, `zod@4.4.3` | `@azure/msal-node@7.1.0`, `zod@4.6.6` |
+| Slack | `body-parser@2.3.0`, `proxy-addr@2.0.7`, `qs@6.15.3`, `undici@7.29.1`, `ws@8.21.3`, `zod@4.4.3` | `body-parser@2.4.0`, `proxy-addr@2.0.8`, `qs@6.16.1`, `undici@7.30.1`, `ws@8.23.4`, `zod@4.6.6` |
+| WhatsApp | `ws@8.21.3` in `baileys` | `ws@8.23.4` |
+
+Before the repair, the applier requires the exact registry provenance and an install path inside the OpenClaw state directory.
+After the repair, it compares the version and complete file tree of each replacement with a reviewed digest.
+It also checks the dependency versions in the Discord, Google Chat, and Slack manifests, and the migrated files in the Discord embedded app SDK.
+The Microsoft Teams manifest still declares `zod@4.4.3`, because the repair does not change that file.
+The build stops when a replacement archive is unavailable, the repair fails, or a check does not match.
+The error names the plugin and the failed step or package path.
+
+A macOS trial with OpenClaw `2026.9.2` ran the managed image install phase for the five plugins from the offline messaging cache.
+All five plugins matched the reviewed contract after `openclaw doctor --fix --non-interactive`, and OpenClaw loaded each plugin.
+In a second trial without the `ws@8.23.4` archive in the cache, the applier stopped with exit code `2`.
+Neither trial built an image.
+The first trial skipped the WeChat lock verifier, because its paths exist only in the image.
+The verifier passed when it ran separately on the npm projects from that trial.
+
+### Limits
+
+- The repair runs only during the image build. It does not change a plugin that is installed or reinstalled after the image build.
+- The repair accepts only the `2026.9.2` plugin versions. Another version stops the build until its dependency contract is reviewed.
+- Sign-in, message sending, and message receipt with real accounts were not tested for any of the five channels.
+- An image build that is not the managed image downloads the replacement archives from the npm registry. That path was not run.
+- The repair replaces only the packages in the table. In the trial install, the Microsoft Teams plugin project still resolved these versions, which that project's `package.json` pins through overrides:
+  - `axios@1.19.0`, with 8 high and 6 moderate advisories
+  - `follow-redirects@1.16.0`, with 3 high advisories: `GHSA-mrwp-f3q8-3g9p`, `GHSA-q3jh-wrc6-jgq8`, and `GHSA-8r9p-f939-6h3c`
+  - `qs@6.15.3`, with 3 moderate advisories: `GHSA-x5fp-wj9c-mxmx`, `GHSA-4mjr-xmp4-gh2g`, and `GHSA-6pq8-jhm2-2vcw`
+- The advisory counts come from the npm registry on December 31, 2026. The reviewed npm audit does not report the `axios` and `follow-redirects` findings.
+- The managed messaging lock still records the bundled and exactly pinned versions listed in the previous section.
+
+This repair adds no audit exception.
+The `@azure/msal-node@5.6.0` exception remains, because the `reviewed-archive-graph` manifest does not override that package and the archive remediation does not replace it.
 
 ## Existing security and runtime contracts
 

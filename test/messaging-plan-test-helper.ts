@@ -309,6 +309,7 @@ function credentialAvailability(): Record<string, boolean> {
     "SLACK_BOT_TOKEN",
     "SLACK_APP_TOKEN",
     "MSTEAMS_APP_PASSWORD",
+    "GOOGLECHAT_SERVICE_ACCOUNT",
   ];
   return Object.fromEntries(keys.map((key) => [key, true]));
 }

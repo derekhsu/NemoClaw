@@ -42,7 +42,11 @@
       }
     },
     "proxy-addr": "2.0.8",
-    "body-parser": "2.4.0"
+    "body-parser": "2.4.0",
+    "ws": "8.23.4",
+    "domutils": "4.1.0",
+    "cross-spawn": "7.1.2",
+    "undici@>=8.0.0 <8.12.2": "8.12.2"
   },
   "engines": {
     "node": ">=22.19.0"

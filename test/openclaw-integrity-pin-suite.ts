@@ -115,7 +115,7 @@ const PINNED_WECHAT_PLUGIN_INTEGRITY =
 const PINNED_PROXY_ADDR_INTEGRITY =
   "sha512-5nnx0yGyVUcY6t9RnWcARWtwT9F1D8O9rt08htPvnd49W1IgZtmLkhu9WfMzQj1cFxjHIO6connUNVW5k7AVyQ==";
 const PINNED_SLACK_REMEDIATED_TREE_INTEGRITY =
-  "sha512-li/y4SFf6t3Z6JvP2R2H8dfauu0eybiwzd408QMCR9+zzi6oVVVffi+LGRDDYMh2TFCGgQ8Pnv2a5FiXMmPt1A==";
+  "sha512-Q2xVTplRXYEL97cH2fKbYSeNolAybcFDjXvRskW9M8y1gtvy69KXQQMkBdMdrBdhijdR/TjTXEam7Kvi7ILUCg==";
 const LEGACY_REBUILD_OPENCLAW_VERSION = "2026.3.11";
 const LEGACY_REBUILD_OPENCLAW_INTEGRITY =
   "sha512-bxwiBmHPakwfpY5tqC9lrV5TCu5PKf0c1bHNc3nhrb+pqKcPEWV4zOjDVFLQUHr98ihgWA+3pacy4b3LQ8wduQ==";
@@ -732,7 +732,7 @@ export function registerOpenClawIntegrityPinTests(group: OpenClawIntegrityPinTes
         expect(reviewNote).toContain("`@slack/bolt@5.0.0`");
         expect(reviewNote).toContain("`express@5.2.1`");
         expect(reviewNote).toContain("NPM_CONFIG_OFFLINE=true");
-        expect(reviewNote).toContain("`430` unique archives");
+        expect(reviewNote).toContain("`429` unique archives");
         expect(reviewNote).toContain("`2026.3.11`");
         expect(reviewNote).toContain("`2026.4.24`");
         expect(reviewNote).toContain("must be re-verified against the `2026.9.2` dist");

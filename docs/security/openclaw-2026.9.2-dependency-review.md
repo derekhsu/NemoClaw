@@ -621,7 +621,7 @@ The removal has these effects:
 
 After the removal, the build stops if one of these conditions is true:
 
-- A `debug` gem file or the `rdbg` program remains.
+- A `debug` gem file or the `rdbg` program remains, or the search for them fails.
 - Ruby cannot load `irb`.
 - `brew config` does not report the portable Ruby.
 
@@ -637,4 +637,13 @@ If the step remains and that Ruby has a `debug` version other than `1.11.1`, the
   The gate still fails while the `tar` findings remain open.
 
 The update adds no Trivy exception.
-The image build, the `brew install` check, and the Trivy scan of this update remain pending.
+
+On December 31, 2026, the workflow ran on commit `8a8a45d1a4` (run `52926306397`), with these results on amd64 and arm64:
+
+- The base image and the standard image built, and the build log shows the removal of `debug` `1.11.1`.
+- The `brew install` check passed.
+- The Trivy scan reported 18 fixable CRITICAL and HIGH findings, all in `tar` `7.5.21`.
+  The findings gate failed on them.
+
+A later commit makes the `debug` removal check stop the build when `find` fails.
+That run does not include this change.

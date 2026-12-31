@@ -36,7 +36,7 @@ function writeExecutable(file: string, body: string): void {
 }
 
 /** Runs the removal step from Dockerfile.base against stub gem, ruby, and brew programs. */
-function runRemoval(options: { gem: string; ruby?: string; brewRuby?: string }) {
+function runRemoval(options: { gem: string; ruby?: string; brewRuby?: string; find?: string }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-homebrew-debug-"));
   temporaryDirectories.push(root);
   const ruby = path.join(root, "portable-ruby", "current");
@@ -54,6 +54,10 @@ function runRemoval(options: { gem: string; ruby?: string; brewRuby?: string }) 
     `echo 'Homebrew Ruby: 4.0.10 => ${options.brewRuby ?? `${ruby}/bin/ruby`}'`,
   );
 
+  const stubBin = path.join(root, "bin");
+  fs.mkdirSync(stubBin);
+  if (options.find) writeExecutable(path.join(stubBin, "find"), options.find);
+
   const body = homebrewRun();
   const step = body
     .slice(
@@ -64,7 +68,10 @@ function runRemoval(options: { gem: string; ruby?: string; brewRuby?: string }) 
     .replaceAll(AS_SANDBOX_USER, "")
     .replaceAll("/usr/local/bin/brew", brew)
     .replace(/\\\s*$/u, "");
-  return spawnSync("/bin/bash", ["-o", "pipefail", "-c", step], { encoding: "utf8" });
+  return spawnSync("/bin/bash", ["-o", "pipefail", "-c", step], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: `${stubBin}:${process.env.PATH}` },
+  });
 }
 
 const REMOVE_ALL =
@@ -102,6 +109,7 @@ describe("Homebrew portable Ruby debug gem removal (#108)", () => {
     ],
     ["the rdbg program remains", { gem: 'rm -rf "$ruby_root"/lib/ruby/gems/4.0.0/*/debug-*' }],
     ["the portable Ruby is missing", { gem: 'rm -rf "$ruby_root"' }],
+    ["find fails before it reports a match", { gem: REMOVE_ALL, find: "exit 1" }],
     ["Ruby cannot load irb", { gem: REMOVE_ALL, ruby: "exit 1" }],
     ["brew uses a different Ruby", { gem: REMOVE_ALL, brewRuby: "/usr/bin/ruby" }],
   ])("stops the build when %s", (_name, options) => {

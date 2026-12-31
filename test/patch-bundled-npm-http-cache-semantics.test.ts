@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   AFFECTED_HTTP_CACHE_SEMANTICS_VERSION,
+  FIXED_HTTP_CACHE_SEMANTICS_TARBALL,
   FIXED_HTTP_CACHE_SEMANTICS_VERSION,
   patchBundledNpmHttpCacheSemantics,
   patchBundledNpmHttpCacheSemanticsFromRegistry,
@@ -139,6 +140,27 @@ describe("npm bundled http-cache-semantics remediation", () => {
       }),
     ).toMatchObject({ state: "fixed" });
     expect(commands).toEqual(["npm", "npx"]);
+    expectAffectedTreeUnchanged(target);
+  });
+
+  it("rejects a downloaded archive with the wrong bytes before extraction", () => {
+    const target = fixture(AFFECTED_HTTP_CACHE_SEMANTICS_VERSION);
+    const commands: string[] = [];
+    let archivePath = "";
+
+    expect(() =>
+      patchBundledNpmHttpCacheSemanticsFromRegistry(target.npmRoot, {
+        commandRunner(command, args) {
+          commands.push(command);
+          expect(args.at(-1)).toBe(FIXED_HTTP_CACHE_SEMANTICS_TARBALL);
+          archivePath = args[args.indexOf("--output") + 1]!;
+          fs.writeFileSync(archivePath, "unexpected archive bytes");
+        },
+      }),
+    ).toThrow("http-cache-semantics replacement integrity mismatch");
+
+    expect(commands).toEqual(["curl"]);
+    expect(fs.existsSync(path.dirname(archivePath))).toBe(false);
     expectAffectedTreeUnchanged(target);
   });
 

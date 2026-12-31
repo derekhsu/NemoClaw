@@ -767,7 +767,8 @@ RUN mkdir -p /home/linuxbrew/.linuxbrew/bin \
         env HOME=/sandbox "$portable_ruby/bin/gem" uninstall debug --version 1.11.1 --executables \
     && test -x "$portable_ruby/bin/ruby" \
     && test -d "$portable_ruby/lib/ruby/gems" \
-    && test -z "$(find "$portable_ruby/" \( -name 'debug-[0-9]*' -o -name rdbg \))" \
+    && debug_files="$(find "$portable_ruby/" \( -name 'debug-[0-9]*' -o -name rdbg \))" \
+    && test -z "$debug_files" \
     && /usr/bin/setpriv --reuid=sandbox --regid=sandbox --init-groups -- \
         env HOME=/sandbox "$portable_ruby/bin/ruby" -e 'require "irb"' \
     && /usr/bin/setpriv --reuid=sandbox --regid=sandbox --init-groups -- \

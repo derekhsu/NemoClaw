@@ -30,6 +30,7 @@ on:
       - agents/openclaw/openclaw-runtime/package-lock.json
       - agents/openclaw/mcporter-runtime/package.json
       - agents/openclaw/mcporter-runtime/package-lock.json
+      - nemoclaw-blueprint/openclaw-plugins/eas-turn-context/**
       - nemoclaw/package-lock.json
   workflow_dispatch:
 
@@ -131,6 +132,37 @@ jobs:
           for name, ok in checks.items():
               print(("PASS " if ok else "FAIL ") + name)
           sys.exit(0 if all(checks.values()) else 1)
+          PY
+
+      # The plugin is off by default, so a throwaway config turns it on. The
+      # Dockerfile checks the same as root during the build; this uses the
+      # finished image and its default user, who must not be able to change it.
+      - name: Check that OpenClaw loads the eas turn context plugin
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --entrypoint bash "$STANDARD_IMAGE" -euc '
+            dir=/usr/local/lib/node_modules/openclaw/dist/extensions/eas-turn-context
+            echo "user $(id -un)"
+            stat -c "%U:%G %a %n" "$dir/.." "$dir" "$dir"/*
+            [ "$(stat -c "%U %a" "$dir/index.js")" = "root 644" ] || { echo "FAIL index.js is not root 644"; exit 1; }
+            for path in "$dir/.." "$dir" "$dir"/*; do
+              [ -r "$path" ] && [ ! -w "$path" ] || { echo "FAIL $path must be readable and not writable"; exit 1; }
+            done
+          ' | tee "$OUT/eas-plugin-files.txt"
+          docker run --rm --network none --entrypoint bash "$STANDARD_IMAGE" -euc '
+            root="$(mktemp -d)"
+            echo "{\"plugins\":{\"entries\":{\"nemoclaw-eas-turn-context\":{\"enabled\":true}}}}" >"$root/openclaw.json"
+            export HOME="$root" OPENCLAW_HOME="$root" OPENCLAW_STATE_DIR="$root" OPENCLAW_CONFIG_PATH="$root/openclaw.json"
+            openclaw plugins inspect nemoclaw-eas-turn-context --runtime --json
+          ' >"$OUT/eas-plugin.json"
+          python3 - "$OUT/eas-plugin.json" <<'PY'
+          import json, sys
+          found = json.load(open(sys.argv[1]))
+          plugin = found.get("plugin") or {}
+          hooks = [hook["name"] for hook in found.get("typedHooks") or []]
+          print(plugin.get("origin"), plugin.get("status"), hooks, plugin.get("error") or "")
+          loaded = (plugin.get("origin"), plugin.get("status")) == ("bundled", "loaded")
+          sys.exit(0 if loaded and hooks == ["before_tool_call"] * 2 else 1)
           PY
 
       # The Dockerfile validates openclaw.json only when NEMOCLAW_MANAGED_IMAGE_CAPABILITY_UNION=1,

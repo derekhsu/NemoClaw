@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
+import YAML from "yaml";
 
 import plugin from "../nemoclaw-blueprint/openclaw-plugins/eas-turn-context/index";
 import { dockerRunCommandBetween, runLoggedDockerShell } from "./helpers/dockerfile-run-shell";
@@ -241,5 +243,69 @@ describe("eas turn context plugin image step", () => {
 
   it.each(["2026.3.11", "2026.4.24"])("leaves the legacy fixture version %s alone", (version) => {
     expect(runImageStep({ ok: false }, { version })).toMatchObject({ status: 0, installed: [] });
+  });
+});
+
+describe("eas turn context plugin check of the finished image", () => {
+  const workflow = YAML.parse(
+    fs.readFileSync(
+      path.resolve(import.meta.dirname, "../.github/workflows/openclaw-standard-image-verify.yaml"),
+      "utf-8",
+    ),
+  );
+  const hook = { name: "before_tool_call" };
+  const LOADED = {
+    plugin: { origin: "bundled", status: "loaded" },
+    typedHooks: [hook, hook],
+  };
+
+  function runCheck(inspected: unknown, filesStatus = 0) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-eas-check-"));
+    try {
+      const step = workflow.jobs.verify.steps.find(({ name }: { name?: string }) =>
+        name?.includes("eas turn context plugin"),
+      );
+      fs.writeFileSync(path.join(root, "inspected.json"), JSON.stringify(inspected));
+      // Stands for the image: the first call looks at the files, the second asks OpenClaw.
+      fs.writeFileSync(
+        path.join(root, "docker"),
+        `#!/bin/sh
+echo "$*" | grep -q -- "--rm --network none" || exit 9
+case "$*" in *"plugins inspect"*) cat "${root}/inspected.json" ;; *) echo files; exit ${filesStatus} ;; esac
+`,
+        { mode: 0o755 },
+      );
+      const result = spawnSync("bash", ["-c", step.run], {
+        encoding: "utf-8",
+        env: { PATH: `${root}:${process.env.PATH}`, OUT: root, STANDARD_IMAGE: "image" },
+      });
+      const evidence = ["eas-plugin-files.txt", "eas-plugin.json"].filter((name) =>
+        fs.existsSync(path.join(root, name)),
+      );
+      return { status: result.status, stdout: result.stdout, evidence };
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("passes for a loaded plugin, shows what it found and keeps it as evidence", () => {
+    const { status, stdout, evidence } = runCheck(LOADED);
+    expect(status).toBe(0);
+    expect(stdout).toContain("bundled loaded ['before_tool_call', 'before_tool_call']");
+    expect(evidence).toEqual(["eas-plugin-files.txt", "eas-plugin.json"]);
+  });
+
+  it.each([
+    ["is not loaded", { ...LOADED, plugin: { origin: "bundled", status: "disabled" } }],
+    ["is not the bundled one", { ...LOADED, plugin: { origin: "config", status: "loaded" } }],
+    ["has only one hook", { ...LOADED, typedHooks: [hook] }],
+    ["has no hooks", { plugin: LOADED.plugin }],
+    ["is not found", { error: "not found" }],
+  ])("fails when the plugin %s", (_label, inspected) => {
+    expect(runCheck(inspected).status).not.toBe(0);
+  });
+
+  it("fails when the files are not as they should be", () => {
+    expect(runCheck(LOADED, 1).status).not.toBe(0);
   });
 });

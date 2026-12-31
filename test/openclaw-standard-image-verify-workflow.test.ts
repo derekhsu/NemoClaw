@@ -30,6 +30,7 @@ const imageDependencyFiles = [
   "agents/openclaw/openclaw-runtime/package-lock.json",
   "agents/openclaw/mcporter-runtime/package.json",
   "agents/openclaw/mcporter-runtime/package-lock.json",
+  "nemoclaw-blueprint/openclaw-plugins/eas-turn-context/**",
   "nemoclaw/package-lock.json",
 ];
 
@@ -40,7 +41,7 @@ describe("OpenClaw standard image verify workflow paths", () => {
 
   it("names only files that exist in the repository (#36)", () => {
     for (const file of imageDependencyFiles) {
-      expect(fs.existsSync(path.join(repoRoot, file)), file).toBe(true);
+      expect(fs.existsSync(path.join(repoRoot, file.replace("/**", ""))), file).toBe(true);
     }
   });
 });

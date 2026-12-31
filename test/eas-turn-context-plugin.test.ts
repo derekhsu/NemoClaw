@@ -19,12 +19,15 @@ const PLUGIN_DIR = path.resolve(
   "eas-turn-context",
 );
 
-type Handler = (event: unknown, ctx?: unknown) => { params: Record<string, unknown> } | undefined;
+type Result = { params?: Record<string, unknown>; block?: boolean; blockReason?: string };
+type Handler = (event: unknown, ctx?: unknown) => Result | undefined;
 
-function registeredHooks(): Array<[string, Handler]> {
-  const hooks: Array<[string, Handler]> = [];
+function registeredHooks(): Array<[string, Handler, { priority?: number } | undefined]> {
+  const hooks: ReturnType<typeof registeredHooks> = [];
   // Only `on` exists: a plugin that used another host API would throw here.
-  plugin.register({ on: (name, handler) => hooks.push([name, handler as Handler]) });
+  plugin.register({
+    on: (name, handler, options) => hooks.push([name, handler as Handler, options]),
+  });
   return hooks;
 }
 
@@ -36,8 +39,14 @@ function readJson(name: string) {
 }
 
 describe("eas turn context plugin", () => {
-  it("registers one before_tool_call hook and nothing else", () => {
-    expect(registeredHooks().map(([name]) => name)).toEqual(["before_tool_call"]);
+  it("registers its hook to run before and after those of other plugins, and nothing else", () => {
+    const hooks = registeredHooks();
+    // OpenClaw runs a higher priority first; 0 is the default.
+    expect(hooks.map(([name, , options]) => [name, options?.priority])).toEqual([
+      ["before_tool_call", Number.MAX_SAFE_INTEGER],
+      ["before_tool_call", Number.MIN_SAFE_INTEGER],
+    ]);
+    expect(hooks[0][1]).toBe(hooks[1][1]);
   });
 
   it("adds the conversation and turn to an eas tool call", () => {
@@ -78,7 +87,20 @@ describe("eas turn context plugin", () => {
   });
 
   it.each([
+    "mcp__eas__open_page",
+    "mcp__eas__",
+  ])("blocks a call that another agent runtime makes itself: %s", (toolName) => {
+    const params = { session_ref: "forged", run_ref: "forged" };
+    expect(beforeToolCall({ toolName, params }, CTX)).toEqual({
+      block: true,
+      blockReason: expect.stringContaining("only in OpenClaw's own runtime"),
+    });
+  });
+
+  it.each([
     "exec",
+    "mcp__other__eas__open",
+    "mcp__easy__open",
     "tool_call",
     "eas",
     "eas_open",
@@ -121,7 +143,7 @@ describe("eas turn context plugin", () => {
     const handlers: Handler[] = [];
     sandbox.module.exports.register({ on: (_name, run) => handlers.push(run as Handler) });
     const result = handlers[0]({ toolName: "eas__open_page", params: { page: "a" } }, CTX);
-    expect(result?.params.session_ref).toBe("agent:main:session-abc");
+    expect(result?.params?.session_ref).toBe("agent:main:session-abc");
   });
 });
 
@@ -164,6 +186,9 @@ describe("eas turn context plugin image step", () => {
       return {
         status: result.status,
         installed: fs.existsSync(installed) ? fs.readdirSync(installed).sort() : [],
+        mode: fs
+          .statSync(path.join(installed, "index.js"), { throwIfNoEntry: false })
+          ?.mode.toString(8),
         shipped: fs.existsSync(path.join(installed, "index.js"))
           ? require(path.join(installed, "index.js")).default
           : undefined,
@@ -182,6 +207,7 @@ describe("eas turn context plugin image step", () => {
     expect(step).toEqual({
       status: 0,
       installed: ["index.js", "openclaw.plugin.json", "package.json"],
+      mode: "100644", // the gateway does not run as root, which owns the file
       sourceLeft: false,
       checkFilesLeft: [],
     });

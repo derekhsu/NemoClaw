@@ -6,18 +6,28 @@
 // replace them. Without a host value the field is empty and the server refuses.
 // A hook that throws blocks the tool call, and this one runs for every tool.
 //
+// Precondition: no other plugin rewrites eas__* calls. OpenClaw gives every hook
+// the original parameters and keeps the ones returned last, so this hook runs
+// last. But after a hook asked for an approval, OpenClaw ignores the parameters of
+// later hooks, so this one runs first as well. That still leaves a hook that asks
+// for an approval and returns parameters itself, or one with a lower priority.
+//
+// Other agent runtimes call the server themselves, as mcp__eas__*. OpenClaw cannot
+// change such a call, so it is blocked where OpenClaw runs hooks for it.
+//
 // The image build removes the types and ships index.js: Node does not load
 // TypeScript from node_modules. Use only type syntax that can be erased.
 
 type ToolCallEvent = { toolName?: unknown; params?: unknown; runId?: unknown };
 type ToolCallContext = { sessionKey?: unknown; runId?: unknown };
-type ToolCallHook = (
-  event?: ToolCallEvent,
-  ctx?: ToolCallContext,
-) => { params: Record<string, unknown> } | undefined;
-type PluginApi = { on(name: "before_tool_call", hook: ToolCallHook): void };
+type ToolCallResult = { params: Record<string, unknown> } | { block: true; blockReason: string };
+type ToolCallHook = (event?: ToolCallEvent, ctx?: ToolCallContext) => ToolCallResult | undefined;
+type PluginApi = {
+  on(name: "before_tool_call", hook: ToolCallHook, options: { priority: number }): void;
+};
 
 const TOOL_PREFIX = "eas__";
+const OTHER_RUNTIME_PREFIX = "mcp__eas__";
 
 function text(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -27,20 +37,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const addTurnContext: ToolCallHook = (event, ctx) => {
+  const toolName = text(event?.toolName);
+  if (toolName.startsWith(OTHER_RUNTIME_PREFIX)) {
+    return { block: true, blockReason: "eas tools work only in OpenClaw's own runtime." };
+  }
+  if (!toolName.startsWith(TOOL_PREFIX)) return undefined;
+  return {
+    params: {
+      ...(isRecord(event?.params) ? event.params : {}),
+      session_ref: text(ctx?.sessionKey),
+      run_ref: text(event?.runId ?? ctx?.runId),
+    },
+  };
+};
+
 export default {
   id: "nemoclaw-eas-turn-context",
   name: "NemoClaw EAS Turn Context",
   description: "Adds the host's conversation and turn references to eas MCP tool calls.",
   register(api: PluginApi): void {
-    api.on("before_tool_call", (event, ctx) => {
-      if (!text(event?.toolName).startsWith(TOOL_PREFIX)) return undefined;
-      return {
-        params: {
-          ...(isRecord(event?.params) ? event.params : {}),
-          session_ref: text(ctx?.sessionKey),
-          run_ref: text(event?.runId ?? ctx?.runId),
-        },
-      };
-    });
+    // A higher priority runs earlier.
+    api.on("before_tool_call", addTurnContext, { priority: Number.MAX_SAFE_INTEGER });
+    api.on("before_tool_call", addTurnContext, { priority: Number.MIN_SAFE_INTEGER });
   },
 };

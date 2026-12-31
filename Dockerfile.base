@@ -156,6 +156,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         gzip=1.13-1+deb13u1 \
         procps=2:4.0.4-9 \
         e2fsprogs=1.47.2-3+b12 \
+        libzstd1=1.5.7+dfsg-1+deb13u1 \
+        login.defs=1:4.17.5-0+deb13u1 \
+        passwd=1:4.17.5-0+deb13u1 \
         lsof=4.99.4+dfsg-2 \
         "dos2unix=7.5.2-1*" \
         libonig5=6.9.9-1+b1 \
@@ -439,6 +442,7 @@ COPY scripts/lib/patch-openclaw-npm12-pack-json.mts /scripts/lib/patch-openclaw-
 COPY --chmod=0444 scripts/openclaw-cli-wrapper.sh /usr/local/lib/nemoclaw/openclaw-cli-wrapper.sh
 COPY scripts/patch-bundled-npm-brace-expansion.mts /scripts/patch-bundled-npm-brace-expansion.mts
 COPY scripts/lib/patch-bundled-npm-ip-address.mts /scripts/lib/patch-bundled-npm-ip-address.mts
+COPY scripts/lib/patch-bundled-npm-http-cache-semantics.mts /scripts/lib/patch-bundled-npm-http-cache-semantics.mts
 COPY scripts/lib/patch-bundled-npm-undici.mts /scripts/lib/patch-bundled-npm-undici.mts
 COPY scripts/patch-bundled-npm-tar.mts /scripts/patch-bundled-npm-tar.mts
 COPY scripts/upgrade-bundled-npm.mts /scripts/upgrade-bundled-npm.mts
@@ -471,6 +475,12 @@ RUN node /scripts/patch-bundled-npm-brace-expansion.mts \
 # with the reviewed 10.3.1 archive after the complete npm upgrade.
 # hadolint ignore=DL3059
 RUN node /scripts/lib/patch-bundled-npm-ip-address.mts \
+    --npm-root /usr/local/lib/node_modules/npm
+
+# npm 12.0.2 contains http-cache-semantics 4.2.0 (CVE-2026-93750). Replace only
+# that private package with the reviewed 4.3.0 archive after the npm upgrade.
+# hadolint ignore=DL3059
+RUN node /scripts/lib/patch-bundled-npm-http-cache-semantics.mts \
     --npm-root /usr/local/lib/node_modules/npm
 
 # npm 12.0.2 contains undici 6.27.0. Replace only that private package with the
@@ -706,6 +716,17 @@ RUN if [ "$OPENCLAW_VERSION" = "2026.7.1" ]; then \
 #   OpenClaw Standard Verify pull-request check when a Homebrew bump stops
 #   honouring it.
 # - HOMEBREW_NO_ENV_HINTS: keeps install output short.
+#
+# Homebrew's portable Ruby 4.0.10 bundles the debug gem 1.11.1
+# (CVE-2026-162279, CVE-2026-162280). Homebrew uses this gem only for its own
+# tests and for `brew debugger`, so `brew debugger` does not work in this image.
+# Uninstall the gem in the RUN that installs Ruby, so that no layer contains it.
+# `gem uninstall` exits 0 even when it removes nothing, so the find check
+# confirms the removal.
+# `brew config` starts Ruby; HOMEBREW_NO_INSTALL_FROM_API stops its API download.
+# When a Homebrew update changes the portable Ruby, remove this step if that Ruby
+# has no debug gem or has debug 1.11.2 or later. If the step remains and that
+# Ruby has a debug version other than 1.11.1, the build stops.
 ARG HOMEBREW_VERSION=7.0.16
 RUN mkdir -p /home/linuxbrew/.linuxbrew/bin \
     && chown -R sandbox:sandbox /home/linuxbrew \
@@ -741,6 +762,17 @@ RUN mkdir -p /home/linuxbrew/.linuxbrew/bin \
         env HOME=/sandbox /usr/local/bin/brew vendor-install ruby \
     && /usr/bin/setpriv --reuid=sandbox --regid=sandbox --init-groups -- \
         env HOME=/sandbox /home/linuxbrew/.linuxbrew/Homebrew/Library/Homebrew/vendor/portable-ruby/current/bin/ruby --version \
+    && portable_ruby=/home/linuxbrew/.linuxbrew/Homebrew/Library/Homebrew/vendor/portable-ruby/current \
+    && /usr/bin/setpriv --reuid=sandbox --regid=sandbox --init-groups -- \
+        env HOME=/sandbox "$portable_ruby/bin/gem" uninstall debug --version 1.11.1 --executables \
+    && test -x "$portable_ruby/bin/ruby" \
+    && test -d "$portable_ruby/lib/ruby/gems" \
+    && test -z "$(find "$portable_ruby/" \( -name 'debug-[0-9]*' -o -name rdbg \))" \
+    && /usr/bin/setpriv --reuid=sandbox --regid=sandbox --init-groups -- \
+        env HOME=/sandbox "$portable_ruby/bin/ruby" -e 'require "irb"' \
+    && /usr/bin/setpriv --reuid=sandbox --regid=sandbox --init-groups -- \
+        env HOME=/sandbox HOMEBREW_NO_INSTALL_FROM_API=1 /usr/local/bin/brew config \
+        | grep '^Homebrew Ruby: .*/portable-ruby/' \
     && rm -rf /sandbox/.cache/Homebrew
 RUN { \
         printf '%s\n' "if [ \"\$(/usr/bin/id -un 2>/dev/null || true)\" = sandbox ]; then"; \

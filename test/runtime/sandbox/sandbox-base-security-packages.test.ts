@@ -124,6 +124,9 @@ const EXPECTED_OPENCLAW_SECURITY_PACKAGE_INVENTORY = [
   "libevent-core-2.1-7t64=2.1.13-stable-1",
   "apt=3.0.4",
   "libapt-pkg7.0=3.0.4",
+  "libzstd1=1.5.7+dfsg-1+deb13u1",
+  "login.defs=1:4.17.5-0+deb13u1",
+  "passwd=1:4.17.5-0+deb13u1",
 ] as const;
 // Hermes 0.1.x installs the Debian expat update that LibreOffice 26.8 needs.
 const EXPECTED_HERMES_01X_SECURITY_PACKAGE_INVENTORY = EXPECTED_SECURITY_PACKAGE_INVENTORY.map(
@@ -556,6 +559,9 @@ describe("sandbox base security packages", () => {
         expect.arrayContaining([
           "apt=3.0.4",
           "libapt-pkg7.0=3.0.4",
+          "libzstd1=1.5.7+dfsg-1+deb13u1",
+          "login.defs=1:4.17.5-0+deb13u1",
+          "passwd=1:4.17.5-0+deb13u1",
           "zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1",
         ]),
       );

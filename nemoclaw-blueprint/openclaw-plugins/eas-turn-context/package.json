@@ -4,7 +4,7 @@
   "private": true,
   "description": "Adds the host's conversation and turn references to eas MCP tool calls.",
   "license": "Apache-2.0",
-  "type": "commonjs",
+  "type": "module",
   "openclaw": {
     "extensions": ["./index.js"]
   }

@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import fs from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 
+import plugin from "../nemoclaw-blueprint/openclaw-plugins/eas-turn-context/index";
 import { dockerRunCommandBetween, runLoggedDockerShell } from "./helpers/dockerfile-run-shell";
 
 const PLUGIN_DIR = path.resolve(
@@ -17,14 +19,12 @@ const PLUGIN_DIR = path.resolve(
   "eas-turn-context",
 );
 
-const plugin = require(path.join(PLUGIN_DIR, "index.js"));
-
 type Handler = (event: unknown, ctx?: unknown) => { params: Record<string, unknown> } | undefined;
 
 function registeredHooks(): Array<[string, Handler]> {
   const hooks: Array<[string, Handler]> = [];
   // Only `on` exists: a plugin that used another host API would throw here.
-  plugin.register({ on: (name: string, handler: Handler) => hooks.push([name, handler]) });
+  plugin.register({ on: (name, handler) => hooks.push([name, handler as Handler]) });
   return hooks;
 }
 
@@ -104,15 +104,22 @@ describe("eas turn context plugin", () => {
       properties: {},
       additionalProperties: false,
     });
-    expect(readJson("package.json").openclaw).toEqual({ extensions: ["./index.js"] });
+    // The image step makes index.js from index.ts.
+    expect(readJson("package.json")).toMatchObject({
+      type: "module",
+      openclaw: { extensions: ["./index.js"] },
+    });
   });
 
   it("works without modules, network or process access", () => {
     // Only `module` exists here, so any use of require, fetch, process or console throws.
     const sandbox = { module: { exports: {} as typeof plugin } };
-    vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, "index.js"), "utf-8"), sandbox);
+    const source = stripTypeScriptTypes(
+      fs.readFileSync(path.join(PLUGIN_DIR, "index.ts"), "utf-8"),
+    );
+    vm.runInNewContext(source.replace("export default", "module.exports ="), sandbox);
     const handlers: Handler[] = [];
-    sandbox.module.exports.register({ on: (_name: string, run: Handler) => handlers.push(run) });
+    sandbox.module.exports.register({ on: (_name, run) => handlers.push(run as Handler) });
     const result = handlers[0]({ toolName: "eas__open_page", params: { page: "a" } }, CTX);
     expect(result?.params.session_ref).toBe("agent:main:session-abc");
   });
@@ -132,6 +139,7 @@ describe("eas turn context plugin image step", () => {
     const share = path.join(root, "share");
     const extensions = path.join(root, "openclaw", "dist", "extensions");
     const source = path.join(share, "openclaw-plugins", "eas-turn-context");
+    const installed = path.join(extensions, "eas-turn-context");
     try {
       fs.cpSync(PLUGIN_DIR, source, { recursive: true });
       fs.mkdirSync(options.extensions === false ? root : extensions, { recursive: true });
@@ -155,7 +163,10 @@ describe("eas turn context plugin image step", () => {
       );
       return {
         status: result.status,
-        installed: fs.existsSync(path.join(extensions, "eas-turn-context", "index.js")),
+        installed: fs.existsSync(installed) ? fs.readdirSync(installed).sort() : [],
+        shipped: fs.existsSync(path.join(installed, "index.js"))
+          ? require(path.join(installed, "index.js")).default
+          : undefined,
         sourceLeft: fs.existsSync(source),
         checkFilesLeft: fs
           .readdirSync(root)
@@ -166,12 +177,19 @@ describe("eas turn context plugin image step", () => {
     }
   }
 
-  it("moves the plugin into the bundled directory and removes its check files", () => {
-    expect(runImageStep(LOADED)).toEqual({
+  it("ships the plugin without types in the bundled directory and removes its check files", () => {
+    const { shipped, ...step } = runImageStep(LOADED);
+    expect(step).toEqual({
       status: 0,
-      installed: true,
+      installed: ["index.js", "openclaw.plugin.json", "package.json"],
       sourceLeft: false,
       checkFilesLeft: [],
+    });
+    const handlers: Handler[] = [];
+    shipped.register({ on: (_name: string, run: Handler) => handlers.push(run) });
+    expect(shipped.id).toBe(plugin.id);
+    expect(handlers[0]({ toolName: "eas__status", params: { run_ref: "forged" } }, CTX)).toEqual({
+      params: { session_ref: "agent:main:session-abc", run_ref: "chatcmpl_ctx" },
     });
   });
 
@@ -196,6 +214,6 @@ describe("eas turn context plugin image step", () => {
   });
 
   it.each(["2026.3.11", "2026.4.24"])("leaves the legacy fixture version %s alone", (version) => {
-    expect(runImageStep({ ok: false }, { version })).toMatchObject({ status: 0, installed: false });
+    expect(runImageStep({ ok: false }, { version })).toMatchObject({ status: 0, installed: [] });
   });
 });

@@ -167,9 +167,9 @@ const OTEL_CORE_TARBALL = "https://registry.npmjs.org/@opentelemetry/core/-/core
 
 const PROXY_ADDR_VERSION = "2.0.8";
 const REMEDIATION_COMMAND_TIMEOUT_MS = 15 * 60_000;
-const PROXY_ADDR_INTEGRITY =
+export const PROXY_ADDR_INTEGRITY =
   "sha512-5nnx0yGyVUcY6t9RnWcARWtwT9F1D8O9rt08htPvnd49W1IgZtmLkhu9WfMzQj1cFxjHIO6connUNVW5k7AVyQ==";
-const PROXY_ADDR_TARBALL = "https://registry.npmjs.org/proxy-addr/-/proxy-addr-2.0.8.tgz";
+export const PROXY_ADDR_TARBALL = "https://registry.npmjs.org/proxy-addr/-/proxy-addr-2.0.8.tgz";
 const ZOD_VERSION = "4.6.6";
 const ZOD_INTEGRITY =
   "sha512-4UmzQUF5fxvfcYHlbjBmejU+w+hbDnWFx4aS8kBx7nPBHcO2SqPbpAG8snbdg+Xse4pRefR98hgjFgIMCI/UhA==";
@@ -189,7 +189,7 @@ const BUNDLED_BODY_PARSER_REMEDIATIONS: Readonly<
   "@openclaw/slack@2026.9.5": { bolt: "5.1.0", qs: "6.16.0" },
 });
 
-const TEAMS_REPLACEMENTS = [
+export const TEAMS_REPLACEMENTS = [
   {
     name: "@azure/msal-node",
     version: "7.1.0",
@@ -214,7 +214,7 @@ const TEAMS_REPLACEMENTS = [
     dependencies: {},
   },
 ] as const;
-const SLACK_BODY_REPLACEMENTS = [
+export const SLACK_BODY_REPLACEMENTS = [
   {
     name: "body-parser",
     version: BODY_PARSER_VERSION,
@@ -234,7 +234,7 @@ const BUNDLED_UNDICI_VERSIONS: Readonly<Record<string, string>> = {
   "@openclaw/slack@2026.9.2": "7.29.1",
   "@openclaw/slack@2026.9.5": "7.29.1",
 };
-const UNDICI_REPLACEMENTS = [
+export const UNDICI_REPLACEMENTS = [
   {
     name: "undici",
     version: "8.12.2",
@@ -269,7 +269,7 @@ const BUNDLED_ZOD_VERSIONS: Readonly<Record<string, string>> = {
   "@openclaw/googlechat@2026.9.5": "4.5.4",
 };
 
-const WEBSOCKET_REPLACEMENT = {
+export const WEBSOCKET_REPLACEMENT = {
   version: "8.23.4",
   integrity:
     "sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==",

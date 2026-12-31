@@ -13,6 +13,14 @@ import {
   managedMessagingNestedOverridePaths,
   verifyManagedMessagingOfflineInstall,
 } from "../scripts/checks/verify-managed-messaging-offline-install.mts";
+import {
+  PROXY_ADDR_INTEGRITY,
+  PROXY_ADDR_TARBALL,
+  SLACK_BODY_REPLACEMENTS,
+  TEAMS_REPLACEMENTS,
+  UNDICI_REPLACEMENTS,
+  WEBSOCKET_REPLACEMENT,
+} from "../scripts/lib/openclaw-npm-remediation.mts";
 
 const repoRoot = path.join(import.meta.dirname, "..");
 const dockerfile = fs.readFileSync(path.join(repoRoot, "Dockerfile"), "utf8");
@@ -96,6 +104,40 @@ describe("OpenClaw managed messaging offline image build", () => {
     expect(new Set(arm64OnlyPins.map(({ digest }) => digest)).size).toBe(arm64OnlyPins.length);
     expect(commonPins.length + amd64OnlyPins.length).toBe(amd64Lock.length);
     expect(commonPins.length + arm64OnlyPins.length).toBe(arm64Lock.length);
+  });
+
+  it("resolves only reviewed ws, domutils, cross-spawn, and undici versions outside plugin archives (#122)", () => {
+    const resolved = Object.entries(
+      runtimeLock.packages as Record<string, { inBundle?: boolean; version?: string }>,
+    ).flatMap(([location, entry]) => {
+      const name = location.match(/(?:^|\/)node_modules\/(ws|domutils|cross-spawn|undici)$/u)?.[1];
+      return name && !entry.inBundle ? [`${name}@${entry.version}`] : [];
+    });
+    expect(resolved.sort()).toEqual([
+      "cross-spawn@7.1.2",
+      "domutils@4.1.0",
+      "undici@8.12.2",
+      "ws@8.23.4",
+    ]);
+  });
+
+  it("caches every replacement archive that the plugin remediation can request (#122)", () => {
+    const lockedIntegrity = new Map(
+      lockedArchives(lockSource, { cpu: "x64", libc: "glibc", os: "linux" }).map((archive) => [
+        archive.resolved,
+        archive.integrity,
+      ]),
+    );
+    const replacements = [
+      { integrity: PROXY_ADDR_INTEGRITY, tarball: PROXY_ADDR_TARBALL },
+      ...SLACK_BODY_REPLACEMENTS,
+      ...TEAMS_REPLACEMENTS,
+      ...UNDICI_REPLACEMENTS,
+      WEBSOCKET_REPLACEMENT,
+    ];
+    for (const { integrity, tarball } of replacements) {
+      expect(lockedIntegrity.get(tarball), tarball).toBe(integrity);
+    }
   });
 
   it("verifies and materializes the selected archives with networking disabled", () => {

@@ -26,7 +26,7 @@ reviewed overrides for `@modelcontextprotocol/sdk@1.32.0`, `hono@4.12.34`,
 
 The managed messaging runtime manifest selects the `2026.9.2` channel plugin
 graph, `@tencent-weixin/openclaw-weixin@2.4.9`, `@emnapi/core@1.11.1`,
-`@emnapi/runtime@1.11.3`, `axios@1.19.0`, `undici@8.10.2`, and the reviewed npm
+`@emnapi/runtime@1.11.3`, `axios@1.19.0`, `undici@8.12.2`, and the reviewed npm
 alias overrides `fast-uri@4.1.4`, `ip-address@10.5.0`, `protobufjs@8.7.2`,
 `qs@6.15.3`, `uuid@14.0.2`, and `proxy-addr@2.0.8`. The committed WeChat
 runtime lock is `agents/openclaw/wechat-runtime/package-lock.json` with
@@ -71,8 +71,8 @@ upstream APIs.
 - `tar@7.5.21` (NemoClaw plugin direct dependency)
   - `sha512-XdhtCvlMywwxpCW8YEq3lOXBJpUPTR2OHHcwLPO3HwsJqOHa2Ok/oJ7ruGzp+JrKoRPVCzJwAdEjqLW/vNRPHA==`
   - `https://registry.npmjs.org/tar/-/tar-7.5.21.tgz`
-- `undici@8.10.2` (NemoClaw CLI and managed messaging pin; OpenClaw runtime overrides to `8.12.2`)
-  - `https://registry.npmjs.org/undici/-/undici-8.10.2.tgz`
+- `undici@8.12.2` (NemoClaw CLI and managed messaging pin; OpenClaw runtime override)
+  - `https://registry.npmjs.org/undici/-/undici-8.12.2.tgz`
 - `proxy-addr@2.0.8` (Slack bundled-dependency remediation)
   - `sha512-5nnx0yGyVUcY6t9RnWcARWtwT9F1D8O9rt08htPvnd49W1IgZtmLkhu9WfMzQj1cFxjHIO6connUNVW5k7AVyQ==`
   - `https://registry.npmjs.org/proxy-addr/-/proxy-addr-2.0.8.tgz`
@@ -184,8 +184,8 @@ plugin boundary verifies the committed SHA-512 identities for
 `@openclaw/tavily-plugin@2026.9.2`. The WeChat dependencies
 `openclaw-weixin@2.4.9`, `qrcode-terminal@0.12.0`, and `zod@4.6.6` use
 committed SHA-256 source checksums and their lockfile SHA-512 identities.
-The managed-messaging lock selects `430` unique archives: `410` common
-archives plus `10` architecture-specific archives for each of `linux-x64` and
+The managed-messaging lock selects `429` unique archives: `413` common
+archives plus `8` architecture-specific archives for each of `linux-x64` and
 `linux-arm64`. Archive basenames that collide across scopes carry a
 SHA-256-of-URL prefix so distinct packages can never share one cache entry.
 The Dockerfile selects the exact platform stage, verifies every archive again
@@ -422,7 +422,8 @@ The other `ws` dependents in the OpenClaw graph declare `^8.13.0` or `^8.18.0`.
 The reviewed npm audit passes without the seven removed exceptions.
 At this review, the `reviewed-archive-graph` exception for `ws` `GHSA-37g9-w4hg-h9qr` remained, because that graph audited the published archives without overrides.
 The archive graph update below removes that exception.
-The managed messaging runtime lock still resolves `cross-spawn@7.0.6` and `ws@8.21.3` (derekhsu/NemoClaw#105).
+At this review, the managed messaging runtime lock still resolved `cross-spawn@7.0.6` and `ws@8.21.3` (derekhsu/NemoClaw#105).
+The managed messaging lock update below replaces both.
 
 ## Runtime ws, domutils, and es-toolkit Update
 
@@ -498,10 +499,10 @@ The OpenClaw and mcporter runtime locks do not contain `js-yaml`.
 ### Remaining findings
 
 The archive graph update below fixes the four `ws` advisories for `8.21.3` and the two `domutils` advisories for `3.2.2` in the `reviewed-archive-graph`.
-The managed messaging runtime lock also resolves `ws@8.21.3`, `domutils@3.2.2`, and `domutils@4.0.2`.
-The published Discord, Slack, and WhatsApp plugin archives bundle three of that lock's four `ws` copies.
-An override cannot replace those three copies.
-derekhsu/NemoClaw#122 tracks the `ws` and `domutils` findings in that lock.
+The managed messaging lock update below fixes the same advisories for the packages that the lock resolves outside plugin archives.
+The published Discord, Slack, and WhatsApp plugin archives still bundle `ws@8.21.3`, and the lock records those three copies.
+An override cannot replace them.
+derekhsu/NemoClaw#122 tracks these copies.
 
 The published `openclaw@2026.9.2` archive also embeds `domutils@3.2.2` and `htmlparser2@10.1.0` in `dist/extensions/imap/index.js`.
 The npm audit does not report embedded copies, and an override cannot replace them.
@@ -544,6 +545,35 @@ A comparison with the previous remediated Discord and Slack trees, and with the 
 This update removes the 10 `reviewed-archive-graph` exceptions for `@modelcontextprotocol/sdk`, `undici`, `zod`, and `ws`, and adds none.
 The exceptions for `tar@7.5.22` and `@azure/msal-node@5.6.0` remain in that graph.
 With Node.js `24.22.1` and npm `12.0.2` on December 31, 2026, the reviewed npm audit reported no unaccepted finding at the `high` threshold and no unused exception.
+
+## Managed Messaging Lock Update
+
+The managed messaging runtime manifest now adds these overrides (derekhsu/NemoClaw#122):
+
+| Package | Previous | Override |
+| --- | --- | --- |
+| `cross-spawn` | `7.0.6` | `7.1.2` |
+| `domutils` | `3.2.2`, `4.0.2` | `4.1.0` |
+| `undici` from `8.0.0` up to, but not including, `8.12.2` | `8.10.2` | `8.12.2` |
+| `ws` | `8.21.3` | `8.23.4` |
+
+The lock no longer selects the archives for `cross-spawn@7.0.6`, `dom-serializer@2.0.0`, `domutils@3.2.2`, `domutils@4.0.2`, `entities@4.5.0`, `undici@8.10.2`, and `ws@8.21.3`.
+It adds the archives for `cross-spawn@7.1.2`, `domutils@4.1.0`, and `ws@8.23.4`.
+The `Dockerfile` source checksums change to match.
+None of the three added packages has an install script.
+
+The overrides do not change packages bundled in the published plugin archives.
+The lock therefore still records these bundled copies:
+
+- `ws@8.21.3` in Discord, Slack, and WhatsApp
+- `undici@8.10.2` in Discord
+- `undici@7.29.1` in Slack
+
+The lock also keeps `zod@4.4.3` outside plugin archives, because OpenClaw and the Microsoft Teams plugin pin that version exactly.
+The offline cache contains every replacement archive that the plugin remediation can request.
+
+The reviewed npm audit does not include this lock.
+This update adds no audit exception.
 
 ## Existing security and runtime contracts
 

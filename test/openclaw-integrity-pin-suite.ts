@@ -732,7 +732,7 @@ export function registerOpenClawIntegrityPinTests(group: OpenClawIntegrityPinTes
         expect(reviewNote).toContain("`@slack/bolt@5.0.0`");
         expect(reviewNote).toContain("`express@5.2.1`");
         expect(reviewNote).toContain("NPM_CONFIG_OFFLINE=true");
-        expect(reviewNote).toContain("`430` unique archives");
+        expect(reviewNote).toContain("`429` unique archives");
         expect(reviewNote).toContain("`2026.3.11`");
         expect(reviewNote).toContain("`2026.4.24`");
         expect(reviewNote).toContain("must be re-verified against the `2026.9.2` dist");

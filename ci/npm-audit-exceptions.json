@@ -13,7 +13,7 @@
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/12780",
       "rationale": "Vulnerable @azure/msal-node 5.6.0 comes from the published OpenClaw 2026.9.2 msteams plugin in the reviewed archive graph; the fix is @azure/msal-node 7.1.0 or later. OpenClaw 2026.9.5 does not fix it. The reviewed archive graph installs the published 2026.9.2 tarballs without an msal-node override, and scripts/lib/openclaw-npm-remediation.mts has no REMEDIATIONS entry for openclaw@2026.9.2 or @openclaw/msteams@2026.9.2, so the audited graph keeps this version. No published OpenClaw release, including 2026.10.34 and 2026.12.1, depends on a fixed msal-node, so retiring this entry needs a reviewed-archive-graph override or remediation entry; until then it needs periodic re-review.",
       "compensatingControls": [
-        "Pending verification: scripts/lib/openclaw-npm-remediation.mts replaces msal-node with 7.1.0 when remediateInstalledOfficialOpenClawPlugin patches an installed @openclaw/msteams@2026.9.2 plugin, but no image build caller of that function has been confirmed.",
+        "The image build replaces msal-node 5.6.0 with 7.1.0 in the installed @openclaw/msteams@2026.9.2 plugin and stops if the installed files do not match the reviewed 7.1.0 package. This exception remains because the reviewed archive graph audits the published dependency, not the installed plugin. The build does not repair a Teams plugin that is installed after the image build.",
         "The reviewed npm audit reports this advisory on every code-changing pull request so the exception cannot silently outlive its expiry."
       ]
     },

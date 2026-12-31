@@ -21,6 +21,8 @@ vi.mock("../scripts/lib/openclaw-npm-remediation.mts", async (importOriginal) =>
     await importOriginal<typeof import("../scripts/lib/openclaw-npm-remediation.mts")>();
   return {
     ...original,
+    remediateInstalledOfficialOpenClawPlugin: vi.fn(),
+    verifyRemediatedInstalledOpenClawPlugin: vi.fn(),
     remediateReviewedOpenClawPluginArchive: ({ archivePath }: { archivePath: string }) => ({
       archivePath,
       integrity: "sha512-messaging-integrity-test-remediation",
@@ -143,7 +145,7 @@ describe("messaging-build-applier.mts: plugin archive integrity", () => {
           "#!/bin/sh",
           'printf \'openclaw|%s|%s|%s|%s|%s|%s\\n\' "$1" "$2" "$3" "$4" "$5" "$6" >> "$OPENCLAW_TRACE"',
           'if [ "${1:-}" = "plugins" ] && [ "${2:-}" = "inspect" ]; then',
-          '  printf \'{"plugin":{"id":"slack","trustedOfficialInstall":true},"install":{"source":"npm","resolvedSpec":"@openclaw/slack@2026.9.2","integrity":"%s"}}\\n\' "${OPENCLAW_SLACK_2026_9_2_INTEGRITY:-${OPENCLAW_SLACK_INTEGRITY:-}}"',
+          '  printf \'{"plugin":{"id":"slack","trustedOfficialInstall":true},"install":{"source":"npm","resolvedSpec":"@openclaw/slack@2026.9.2","integrity":"%s","installPath":"/fake/slack"}}\\n\' "${OPENCLAW_SLACK_2026_9_2_INTEGRITY:-${OPENCLAW_SLACK_INTEGRITY:-}}"',
           "fi",
           "exit 0",
           "",

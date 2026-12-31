@@ -121,7 +121,7 @@ describe("OpenClaw managed messaging offline image build", () => {
     ]);
   });
 
-  it("caches every replacement archive that the plugin remediation can request (#122)", () => {
+  it("locks the replacement archives for the 2026.9.2 messaging plugin remediations (#122)", () => {
     const lockedIntegrity = new Map(
       lockedArchives(lockSource, { cpu: "x64", libc: "glibc", os: "linux" }).map((archive) => [
         archive.resolved,

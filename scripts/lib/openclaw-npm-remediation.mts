@@ -258,6 +258,8 @@ export const UNDICI_REPLACEMENTS = [
     },
   },
 ] as const;
+const DISCORD_SDK_MIGRATED_OUTPUT_INTEGRITY =
+  "sha512-kX5bbqc7nRT7JXuJmgNEN4k6fisAaQkHfreKMVSu8up62JufdSpKUHmIKAgPJWaVNhoJD1FvRzBoUxtr5tXFuw==";
 const DISCORD_SDK_OUTPUT_INTEGRITY =
   "sha512-jV67lNWDgUUED4SqoFvZDVyJRVMZV62987FUbN7tj+gR7KGgfhicbXlfmmkozkuhXizsj8Rhw6zXMNc3pA6gFA==";
 const BUNDLED_ZOD_VERSIONS: Readonly<Record<string, string>> = {
@@ -286,6 +288,106 @@ const BUNDLED_WEBSOCKET_PLUGIN_SPECS: ReadonlySet<string> = new Set([
   "@openclaw/slack@2026.9.2",
   "@openclaw/whatsapp@2026.9.2",
 ]);
+
+type InstalledReplacement = Readonly<{
+  // Relative to the plugin package, or to the project's node_modules for Teams.
+  path: string;
+  name: string;
+  version: string;
+  tree: string;
+}>;
+
+const INSTALLED_ZOD = {
+  path: "node_modules/zod",
+  name: "zod",
+  version: ZOD_VERSION,
+  tree: "sha512-gn5OiA3b/DcrCWmkaouzHWlX2qgGMHY/Vr9PkNqFJCq2pbCvz+200iN2wzRyRcY9AVj2G/CJWCu/B2f+pmW/2Q==",
+} as const;
+const INSTALLED_WEBSOCKET = {
+  path: "node_modules/ws",
+  name: "ws",
+  version: WEBSOCKET_REPLACEMENT.version,
+  tree: WEBSOCKET_REPLACEMENT.tree,
+} as const;
+
+// Complete-tree digests of the reviewed npm archives. body-parser includes its
+// bundled content-type@2.1.0, and msal-node includes msal-common@16.14.2.
+const INSTALLED_PLUGIN_CONTRACTS: Readonly<
+  Record<
+    string,
+    Readonly<{
+      dependencies: Readonly<Record<string, string>>;
+      replacements: readonly InstalledReplacement[];
+    }>
+  >
+> = Object.freeze({
+  "@openclaw/discord@2026.9.2": {
+    dependencies: { undici: "8.12.2", ws: WEBSOCKET_REPLACEMENT.version, zod: ZOD_VERSION },
+    replacements: [
+      INSTALLED_WEBSOCKET,
+      INSTALLED_ZOD,
+      { ...INSTALLED_ZOD, path: "node_modules/@discord/embedded-app-sdk/node_modules/zod" },
+      {
+        path: "node_modules/undici",
+        name: "undici",
+        version: "8.12.2",
+        tree: "sha512-lDlLPxW44uMY8SkmNI2DeXlBwXTuVsew4yb0sUY/ntfI976h1j6bV1EM/78hKgFYJFgBfJLUZQ/kZDZM0f4euw==",
+      },
+    ],
+  },
+  "@openclaw/googlechat@2026.9.2": {
+    dependencies: { zod: ZOD_VERSION },
+    replacements: [INSTALLED_ZOD],
+  },
+  // Teams does not bundle these packages, so its manifest keeps the published pins.
+  "@openclaw/msteams@2026.9.2": {
+    dependencies: {},
+    replacements: [
+      { ...INSTALLED_ZOD, path: "zod" },
+      {
+        path: "@azure/msal-node",
+        name: "@azure/msal-node",
+        version: "7.1.0",
+        tree: "sha512-ZlmUvZrabZvyt+HsYiHIWX5vnibbP85te8KdhmQ1O/l53K+jrS98TFPNZ9hdL8sRUK9sLFnseASj8fyTftgBaQ==",
+      },
+    ],
+  },
+  "@openclaw/slack@2026.9.2": {
+    dependencies: { undici: "7.30.1", ws: WEBSOCKET_REPLACEMENT.version, zod: ZOD_VERSION },
+    replacements: [
+      INSTALLED_WEBSOCKET,
+      INSTALLED_ZOD,
+      {
+        path: "node_modules/undici",
+        name: "undici",
+        version: "7.30.1",
+        tree: "sha512-3dYUWbNsGJrof4Xyt/Zko2ptHzTPgbJr3WAP3YYLPHjr2SazT6hi9kkwXU2OvcJ66w7dTlbd9DKAqKAQXAUX3A==",
+      },
+      {
+        path: "node_modules/@slack/bolt/node_modules/proxy-addr",
+        name: "proxy-addr",
+        version: PROXY_ADDR_VERSION,
+        tree: "sha512-uHaV3V92mYA/Al7mi8VVPidcLNemjU2Qp9gsq8cZTuInNTgL3g6fZ65ezUCEZ80In3walP4UIPJNAXSbbU6uDQ==",
+      },
+      {
+        path: "node_modules/@slack/bolt/node_modules/body-parser",
+        name: "body-parser",
+        version: BODY_PARSER_VERSION,
+        tree: "sha512-g+lHq446JiFO/MAK3WqWG9yJeF68wAMGi69fujPJVOmRLg5AEnDXMpqo+p06wZJEnbpSTloMActlwwkFjVfLxw==",
+      },
+      {
+        path: "node_modules/@slack/bolt/node_modules/qs",
+        name: "qs",
+        version: QS_VERSION,
+        tree: "sha512-cFTImK/osYPgDAZDPSmf0gwmIJlzmPZ7jqeTmblsSjyU5ToQupumnz1cQ/weCrZNswe0gtog9BI2+9fIs7IAow==",
+      },
+    ],
+  },
+  "@openclaw/whatsapp@2026.9.2": {
+    dependencies: {},
+    replacements: [{ ...INSTALLED_WEBSOCKET, path: "node_modules/baileys/node_modules/ws" }],
+  },
+});
 
 const REMEDIATIONS: Readonly<Record<string, Remediation>> = Object.freeze({
   "@openclaw/whatsapp@2026.9.2": {
@@ -1546,8 +1648,7 @@ function migrateDiscordSdk(packageDirectory: string, replacementDirectory: strin
   requirePackageIdentity(metadata, "@discord/embedded-app-sdk", "2.5.0", "Discord SDK");
   if (metadata.dependencies?.zod === ZOD_VERSION) {
     if (
-      hashPackageTree(join(packageDirectory, "output")) !==
-        "sha512-kX5bbqc7nRT7JXuJmgNEN4k6fisAaQkHfreKMVSu8up62JufdSpKUHmIKAgPJWaVNhoJD1FvRzBoUxtr5tXFuw==" ||
+      hashPackageTree(join(packageDirectory, "output")) !== DISCORD_SDK_MIGRATED_OUTPUT_INTEGRITY ||
       hashPackageTree(join(packageDirectory, "node_modules", "zod")) !==
         hashPackageTree(replacementDirectory)
     ) {
@@ -1611,7 +1712,7 @@ function requireRealPackagePath(root: string, relativePath: string): string {
     current = join(current, part);
     const metadata = lstatSync(current);
     if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
-      throw new Error("Bundled WebSocket remediation requires real package directories");
+      throw new Error("Plugin remediation requires real package directories");
     }
   }
   return current;
@@ -2823,6 +2924,67 @@ export function remediateInstalledOfficialOpenClawPlugin(
   }
 }
 
+/** The location is a reviewed package path, so callers can print it. */
+export class OpenClawPluginContractError extends Error {
+  readonly location: string;
+
+  constructor(packageSpec: string, location: string, detail: string) {
+    super(`Repaired ${packageSpec} ${location} ${detail}`);
+    this.name = "OpenClawPluginContractError";
+    this.location = location;
+  }
+}
+
+/** Compare a repaired plugin with the reviewed packages. Throws on any difference. */
+export function verifyRemediatedInstalledOpenClawPlugin(
+  packageSpec: string,
+  packageDirectory: string,
+): void {
+  const contract = INSTALLED_PLUGIN_CONTRACTS[packageSpec];
+  if (!contract) throw new Error(`${packageSpec} has no reviewed installed dependency contract`);
+  const requirement = (location: string, detail: string, matches: () => boolean): void => {
+    let matched = false;
+    try {
+      matched = matches();
+    } catch {
+      // An unreadable, missing, or linked path does not match the reviewed package.
+    }
+    if (!matched) throw new OpenClawPluginContractError(packageSpec, location, detail);
+  };
+  const separator = packageSpec.lastIndexOf("@");
+  const name = packageSpec.slice(0, separator);
+  const version = packageSpec.slice(separator + 1);
+  requirement("package.json", "does not declare the reviewed versions", () => {
+    const metadata = readJson(join(packageDirectory, "package.json"));
+    return (
+      metadata.name === name &&
+      metadata.version === version &&
+      Object.entries(contract.dependencies).every(
+        ([dependency, expected]) => metadata.dependencies?.[dependency] === expected,
+      )
+    );
+  });
+  const root = name === "@openclaw/msteams" ? resolve(packageDirectory, "../..") : packageDirectory;
+  for (const replacement of contract.replacements) {
+    requirement(replacement.path, `is not the reviewed ${replacement.version} package`, () => {
+      const directory = requireRealPackagePath(root, replacement.path);
+      const metadata = readJson(join(directory, "package.json"));
+      return (
+        metadata.name === replacement.name &&
+        metadata.version === replacement.version &&
+        hashPackageTree(directory) === replacement.tree
+      );
+    });
+  }
+  if (name === "@openclaw/discord") {
+    const sdkOutput = "node_modules/@discord/embedded-app-sdk/output";
+    requirement(sdkOutput, "does not match the reviewed migrated files", () => {
+      const directory = requireRealPackagePath(root, sdkOutput);
+      return hashPackageTree(directory) === DISCORD_SDK_MIGRATED_OUTPUT_INTEGRITY;
+    });
+  }
+}
+
 function remediateInstalledTeamsDependencies(
   packageDirectory: string,
   directory: string,
@@ -2926,7 +3088,8 @@ function remediateVerifiedInstalledOfficialOpenClawPlugin(
   const patchesMsal =
     request.packageSpec === "@openclaw/msteams@2026.9.2" ||
     request.packageSpec === "@openclaw/msteams@2026.9.5";
-  if (!patchesProxyAddr && !supportsZod && !patchesMsal) return;
+  const patchesWebSocket = BUNDLED_WEBSOCKET_PLUGIN_SPECS.has(request.packageSpec);
+  if (!patchesProxyAddr && !supportsZod && !patchesMsal && !patchesWebSocket) return;
   if (
     !request.packageDirectory ||
     !isAbsolute(request.packageDirectory) ||
@@ -3001,6 +3164,13 @@ function remediateVerifiedInstalledOfficialOpenClawPlugin(
   }
   if (patchesUndici) dependencyPaths.push(["node_modules", "undici"]);
   if (patchesZod) dependencyPaths.push(["node_modules", "zod"]);
+  if (patchesWebSocket) {
+    dependencyPaths.push(
+      packageName === "@openclaw/whatsapp"
+        ? ["node_modules", "baileys", "node_modules", "ws"]
+        : ["node_modules", "ws"],
+    );
+  }
   if (packageName === "@openclaw/discord") {
     dependencyPaths.push(["node_modules", "@discord", "embedded-app-sdk"]);
   }
@@ -3061,6 +3231,7 @@ function remediateVerifiedInstalledOfficialOpenClawPlugin(
     }
     if (patchesUndici)
       remediateBundledUndici(packageDirectory, request.packageSpec, directory, env);
+    if (patchesWebSocket) patchOpenClawBundledWebSocket(packageDirectory, directory, env);
   } finally {
     rmSync(directory, { force: true, recursive: true });
   }

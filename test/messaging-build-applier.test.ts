@@ -17,7 +17,8 @@ import {
 import { execTimeout, testTimeout } from "./helpers/timeouts";
 import { withLegacyMessagingPlanEnvDirect } from "./messaging-plan-test-helper";
 
-const { remediateReviewedArchive } = vi.hoisted(() => ({
+const { remediateInstalledPlugin, remediateReviewedArchive } = vi.hoisted(() => ({
+  remediateInstalledPlugin: vi.fn(),
   remediateReviewedArchive: vi.fn(({ archivePath }: { archivePath: string }) => ({
     archivePath,
     integrity: "sha512-messaging-test-remediation",
@@ -30,7 +31,9 @@ vi.mock("../scripts/lib/openclaw-npm-remediation.mts", async (importOriginal) =>
     await importOriginal<typeof import("../scripts/lib/openclaw-npm-remediation.mts")>();
   return {
     ...original,
+    remediateInstalledOfficialOpenClawPlugin: remediateInstalledPlugin,
     remediateReviewedOpenClawPluginArchive: remediateReviewedArchive,
+    verifyRemediatedInstalledOpenClawPlugin: vi.fn(),
   };
 });
 
@@ -40,20 +43,9 @@ beforeEach(() => {
 
 const SCRIPT_PATH = path.join(
   import.meta.dirname,
-  "..",
-  "src",
-  "lib",
-  "messaging",
-  "applier",
-  "build",
-  "messaging-build-applier.mts",
+  "../src/lib/messaging/applier/build/messaging-build-applier.mts",
 );
-const GENERATOR_PATH = path.join(
-  import.meta.dirname,
-  "..",
-  "scripts",
-  "generate-openclaw-config.mts",
-);
+const GENERATOR_PATH = path.join(import.meta.dirname, "../scripts/generate-openclaw-config.mts");
 const OPENCLAW_DISCORD_2026_9_2_INTEGRITY =
   "sha512-j+fSHxbXA+DSxwbL8SvtsDNL6tvBX4+RmH+EerVW6dCbeIwSconXj6J/+AaN/mhzZI4g0jPPj30TUhdCRRbc2w==";
 const OPENCLAW_SLACK_2026_9_2_INTEGRITY =
@@ -107,7 +99,7 @@ function fakeOpenClawOfficialInspectScriptLines(): string[] {
     '    "msteams") resolved="@openclaw/msteams@2026.9.2"; integrity="${OPENCLAW_MSTEAMS_2026_9_2_INTEGRITY:-}" ;;',
     "    *) exit 1 ;;",
     "  esac",
-    '  printf \'{"plugin":{"id":"%s","trustedOfficialInstall":true},"install":{"source":"npm","resolvedSpec":"%s","integrity":"%s"}}\\n\' "${3:-}" "$resolved" "$integrity"',
+    '  printf \'{"plugin":{"id":"%s","trustedOfficialInstall":true},"install":{"source":"npm","resolvedSpec":"%s","integrity":"%s","installPath":"/fake/%s"}}\\n\' "${3:-}" "$resolved" "$integrity" "${3:-}"',
     "  exit 0",
     "fi",
   ];
@@ -646,7 +638,7 @@ describe("messaging-build-applier.mts: agent-install", () => {
         "#!/usr/bin/env node",
         "require('node:fs').appendFileSync(process.env.OPENCLAW_TRACE, `${process.argv.slice(2).join('|')}|ignore-scripts=${process.env.NPM_CONFIG_IGNORE_SCRIPTS || ''}/${process.env.npm_config_ignore_scripts || ''}\\n`);",
         "if (process.argv[2] === 'plugins' && process.argv[3] === 'inspect') {",
-        "  console.log(JSON.stringify({plugin:{id:'discord',trustedOfficialInstall:true},install:{source:'npm',resolvedSpec:'@openclaw/discord@2026.9.2',integrity:process.env.OPENCLAW_DISCORD_2026_9_2_INTEGRITY}}));",
+        "  console.log(JSON.stringify({plugin:{id:'discord',trustedOfficialInstall:true},install:{source:'npm',resolvedSpec:'@openclaw/discord@2026.9.2',integrity:process.env.OPENCLAW_DISCORD_2026_9_2_INTEGRITY,installPath:'/fake/discord'}}));",
         "}",
         "process.exit(0);",
         "",
@@ -1014,6 +1006,9 @@ describe("messaging-build-applier.mts: agent-install", () => {
         expect(remediateReviewedArchive).toHaveBeenCalledTimes(1);
         expect(remediateReviewedArchive).toHaveBeenCalledWith(
           expect.objectContaining({ packageSpec: "@tencent-weixin/openclaw-weixin@2.4.9" }),
+        );
+        expect(remediateInstalledPlugin.mock.calls.map(([request]) => request.packageSpec)).toEqual(
+          ["discord", "slack", "whatsapp", "msteams"].map((id) => `@openclaw/${id}@2026.9.2`),
         );
         expect(trace).toContain(
           "verify|/usr/local/lib/nemoclaw/wechat-runtime/package-lock.json|/sandbox/.openclaw/npm/projects",

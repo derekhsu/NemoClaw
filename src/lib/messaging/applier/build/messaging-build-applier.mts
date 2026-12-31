@@ -19,7 +19,14 @@ import {
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { remediateReviewedOpenClawPluginArchive } from "../../../../../scripts/lib/openclaw-npm-remediation.mts";
+import {
+  describeOpenClawNpmRemediationTimeout,
+  OpenClawNpmRemediationCommandError,
+  OpenClawPluginContractError,
+  remediateInstalledOfficialOpenClawPlugin,
+  remediateReviewedOpenClawPluginArchive,
+  verifyRemediatedInstalledOpenClawPlugin,
+} from "../../../../../scripts/lib/openclaw-npm-remediation.mts";
 import { packReviewedNpmArchive } from "../../../../../scripts/lib/reviewed-npm-archive.mts";
 import { discordManifest } from "../../channels/discord/manifest.ts";
 import { googlechatManifest } from "../../channels/googlechat/manifest.ts";
@@ -185,6 +192,17 @@ class OfficialPluginProvenanceError extends MessagingBuildApplierError {
   readonly condition: OfficialPluginProvenanceCondition;
 
   constructor(pluginId: string, condition: OfficialPluginProvenanceCondition) {
+    super(`OpenClaw official npm plugin ${pluginId} ${condition}`);
+    this.pluginId = pluginId;
+    this.condition = condition;
+  }
+}
+
+class OfficialPluginRemediationError extends MessagingBuildApplierError {
+  readonly pluginId: string;
+  readonly condition: string;
+
+  constructor(pluginId: string, condition: string) {
     super(`OpenClaw official npm plugin ${pluginId} ${condition}`);
     this.pluginId = pluginId;
     this.condition = condition;
@@ -830,7 +848,20 @@ function installOpenClawPluginPackages(installs: readonly OpenClawPluginInstall[
               : "inspection failed",
           );
         }
-        verifyTrustedOfficialNpmInstall(install, officialPluginId, inspection);
+        const packageDirectory = verifyTrustedOfficialNpmInstall(
+          install,
+          officialPluginId,
+          inspection,
+        );
+        repairOfficialOpenClawPlugin({
+          archivePath: packed.archivePath,
+          env,
+          installEnv,
+          packageDirectory,
+          packageSpec: install.npmPackageSpec!,
+          pluginId: officialPluginId,
+          workingDirectory: packed.rootDir,
+        });
       }
       if (install.runtimeLock) {
         const openClawVersion = sanitizeOptionalString(env.OPENCLAW_VERSION);
@@ -1442,7 +1473,7 @@ function verifyTrustedOfficialNpmInstall(
   install: OpenClawPluginInstall,
   pluginId: string,
   inspectOutput: string,
-): void {
+): string | undefined {
   let inspected: unknown;
   try {
     inspected = JSON.parse(inspectOutput);
@@ -1466,6 +1497,72 @@ function verifyTrustedOfficialNpmInstall(
       "did not retain trusted exact registry provenance",
     );
   }
+  return typeof record.installPath === "string" ? record.installPath : undefined;
+}
+
+// OpenClaw's own order: OPENCLAW_STATE_DIR, then the OPENCLAW_CONFIG_PATH directory, then
+// .openclaw in OPENCLAW_HOME or the user's home directory.
+function openClawStateRoot(env: Env): string {
+  const homeValue = (value: string | undefined): string | undefined => {
+    const trimmed = value?.trim();
+    return trimmed && trimmed !== "undefined" && trimmed !== "null" ? trimmed : undefined;
+  };
+  const expand = (value: string, home: string): string =>
+    resolve(value.trim().replace(/^~(?=$|[\\/])/, () => home));
+  const osHome = homeValue(env.HOME) ?? homeValue(env.USERPROFILE) ?? homedir();
+  const home = expand(homeValue(env.OPENCLAW_HOME) ?? osHome, osHome);
+  if (env.OPENCLAW_STATE_DIR?.trim()) return expand(env.OPENCLAW_STATE_DIR, home);
+  if (env.OPENCLAW_CONFIG_PATH?.trim()) return dirname(expand(env.OPENCLAW_CONFIG_PATH, home));
+  return join(home, ".openclaw");
+}
+
+/** Replace the vulnerable packages in an installed channel plugin, and then verify the result. */
+function repairOfficialOpenClawPlugin(request: {
+  readonly archivePath: string;
+  readonly env: Env;
+  readonly installEnv: Env;
+  readonly packageDirectory: string | undefined;
+  readonly packageSpec: string;
+  readonly pluginId: string;
+  readonly workingDirectory: string;
+}): void {
+  const { packageDirectory, packageSpec, pluginId } = request;
+  if (!packageDirectory) {
+    throw new OfficialPluginRemediationError(pluginId, "inspection did not report an install path");
+  }
+  try {
+    remediateInstalledOfficialOpenClawPlugin({
+      archivePath: request.archivePath,
+      env: request.installEnv as NodeJS.ProcessEnv,
+      packageDirectory,
+      packageSpec,
+      trustedStateRoot: openClawStateRoot(request.env),
+      workingDirectory: request.workingDirectory,
+    });
+  } catch (error) {
+    throw new OfficialPluginRemediationError(pluginId, describePluginRemediationFailure(error));
+  }
+  try {
+    verifyRemediatedInstalledOpenClawPlugin(packageSpec, packageDirectory);
+  } catch (error) {
+    const location = error instanceof OpenClawPluginContractError ? ` at ${error.location}` : "";
+    throw new OfficialPluginRemediationError(
+      pluginId,
+      `does not match the reviewed dependency versions and files after repair${location}`,
+    );
+  }
+}
+
+function describePluginRemediationFailure(error: unknown): string {
+  if (!(error instanceof OpenClawNpmRemediationCommandError)) {
+    return "dependency repair rejected the installed package";
+  }
+  const operation = `dependency repair operation '${error.operation}'`;
+  if (error.couldNotStart) return `${operation} could not start a required command`;
+  if (error.timedOut) {
+    return `${operation} timed out after ${describeOpenClawNpmRemediationTimeout(error.timeoutMs)}`;
+  }
+  return `${operation} failed`;
 }
 
 function packVerifiedOpenClawPluginArchive(
@@ -2193,7 +2290,10 @@ function readPhaseArg(value: string | undefined): MessagingBuildCliPhase {
 }
 
 function fatalMessagingBuildDiagnostic(error: unknown): string {
-  if (error instanceof OfficialPluginProvenanceError) {
+  if (
+    error instanceof OfficialPluginProvenanceError ||
+    error instanceof OfficialPluginRemediationError
+  ) {
     return `Official OpenClaw plugin '${error.pluginId}' ${error.condition}. NemoClaw manages the package pins and build cache. Report this failure, the plugin name and your NemoClaw version to a maintainer.`;
   }
   if (error instanceof MessagingBuildCommandError) {

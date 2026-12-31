@@ -161,7 +161,10 @@ jobs:
       # installs fails the pull request (Homebrew/brew#24446,
       # HOMEBREW_NO_SANDBOX_LINUX deprecation). Needs formulae.brew.sh and
       # ghcr.io, so it runs here and not on the release path.
+      # The step has its own time limit, so that a hang fails this step and the
+      # findings gate and the evidence upload still run.
       - name: Check brew install under nested Landlock
+        timeout-minutes: 15
         run: scripts/check-brew-nested-landlock.sh "$STANDARD_IMAGE"
 
       # Release rule: the standard image ships no CRITICAL or HIGH finding

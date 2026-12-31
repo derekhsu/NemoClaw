@@ -17,11 +17,18 @@ type WorkflowStep = {
   if?: string;
   name?: string;
   run?: string;
+  "timeout-minutes"?: number;
   with?: Record<string, unknown>;
 };
 
 type Workflow = {
-  jobs?: { verify?: { "continue-on-error"?: unknown; steps?: WorkflowStep[] } };
+  jobs?: {
+    verify?: {
+      "continue-on-error"?: unknown;
+      steps?: WorkflowStep[];
+      "timeout-minutes"?: number;
+    };
+  };
   on?: Record<string, { branches?: string[]; paths?: string[] } | null>;
 };
 
@@ -81,6 +88,14 @@ describe("OpenClaw standard image verify workflow checks (#108)", () => {
     expect(requiredStep(FINDINGS_GATE).if).toBe(
       "${{ !cancelled() && steps.scan.outcome == 'success' }}",
     );
+  });
+
+  it("stops a brew install check that hangs before the job reaches its time limit", () => {
+    const jobLimit = verifyJob?.["timeout-minutes"];
+
+    expect(jobLimit).toBe(180);
+    expect(requiredStep(BREW_CHECK)["timeout-minutes"]).toBe(15);
+    expect(requiredStep(BREW_CHECK)["timeout-minutes"]).toBeLessThan(jobLimit!);
   });
 
   it("fails the job when the scan, the brew install check, or the findings gate fails", () => {

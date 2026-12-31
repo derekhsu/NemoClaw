@@ -55,8 +55,7 @@ function runRemoval(options: { gem: string; ruby?: string; brewRuby?: string; fi
   );
 
   const stubBin = path.join(root, "bin");
-  fs.mkdirSync(stubBin);
-  if (options.find) writeExecutable(path.join(stubBin, "find"), options.find);
+  writeExecutable(path.join(stubBin, "find"), options.find ?? 'exec /usr/bin/find "$@"');
 
   const body = homebrewRun();
   const step = body

@@ -73,8 +73,8 @@
       "integrity": "sha512-M6C7UsnX815nv26qBJFYGe6aGzv+ftZLRzV6S9oRXUtXg2Yn67eVntpssT94kgkquKVSeUxerUg0j1ONp4WYQg==",
       "tarballUrl": "https://registry.npmjs.org/openclaw/-/openclaw-2026.9.2.tgz",
       "directory": "agents/openclaw/openclaw-runtime",
-      "lockSha256": "154229a557bdff54be02e8ecd7c06f0355b6c11aa7efab8aa5443dcfb24e928a",
-      "replacementLockSha256": "74cd6170155e66894857fc3e94b0c17034ae506fcec6fc81b7eb98d11ccfabb3"
+      "lockSha256": "74cd6170155e66894857fc3e94b0c17034ae506fcec6fc81b7eb98d11ccfabb3",
+      "replacementLockSha256": "cbd821062ac9c04e8edeceb7cb7c4721017a3375421e880302b1fed24d550318"
     },
     {
       "id": "mcporter-runtime",
@@ -83,8 +83,8 @@
       "integrity": "sha512-egoPVYqTnWb3NjRIxo+xc8OrAI0dlPrJm9pAiZx0pImuNIV5rKhGtTnIfH/Y1ldGPVu74ibj3KR5c9U/QSdQFA==",
       "tarballUrl": "https://registry.npmjs.org/mcporter/-/mcporter-0.7.3.tgz",
       "directory": "agents/openclaw/mcporter-runtime",
-      "lockSha256": "c24649f412f19bebfed29bda9f0b17f714fb4834ff76d06ef97e792952c33ebd",
-      "replacementLockSha256": "82274d8910f875e72ad9b736fda1d30f1b17b003972aaf2ec6bd05c3cb26e613"
+      "lockSha256": "82274d8910f875e72ad9b736fda1d30f1b17b003972aaf2ec6bd05c3cb26e613",
+      "replacementLockSha256": "cfefe957dd5518605ad4cee4df9166fb9568be9a3102f86ae38b83312adbf03d"
     },
     {
       "id": "wechat-runtime",

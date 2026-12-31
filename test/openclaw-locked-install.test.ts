@@ -19,9 +19,9 @@ const PACKAGE_SPEC = "openclaw@2026.9.2";
 const INTEGRITY =
   "sha512-M6C7UsnX815nv26qBJFYGe6aGzv+ftZLRzV6S9oRXUtXg2Yn67eVntpssT94kgkquKVSeUxerUg0j1ONp4WYQg==";
 const TARBALL = "https://registry.npmjs.org/openclaw/-/openclaw-2026.9.2.tgz";
-const LOCK_SHA256 = "74cd6170155e66894857fc3e94b0c17034ae506fcec6fc81b7eb98d11ccfabb3";
+const LOCK_SHA256 = "cbd821062ac9c04e8edeceb7cb7c4721017a3375421e880302b1fed24d550318";
 const MCPORTER_PACKAGE_SPEC = "mcporter@0.7.3";
-const MCPORTER_LOCK_SHA256 = "82274d8910f875e72ad9b736fda1d30f1b17b003972aaf2ec6bd05c3cb26e613";
+const MCPORTER_LOCK_SHA256 = "cfefe957dd5518605ad4cee4df9166fb9568be9a3102f86ae38b83312adbf03d";
 const MCP_TOOL_DISCOVERY_LOCK_SHA256 =
   "3d1f3630d646cc24608a9c801b7b272b21a7f35dfc8054b51ba55785e8245e19";
 const roots: string[] = [];
@@ -174,7 +174,7 @@ afterEach(() => {
 describe("locked OpenClaw production installation (#5896)", () => {
   it("binds the reviewed root artifact to the complete committed closure", () => {
     const verified = verifyReviewedNpmLock(lockRequest(), reviewedMetadata);
-    expect(verified).toHaveLength(366);
+    expect(verified).toHaveLength(363);
     expect(verified).toContain(PACKAGE_SPEC);
     expect(verified).toContain("brace-expansion@5.0.12");
     expect(verified).toContain("fast-uri@3.1.7");
@@ -183,6 +183,10 @@ describe("locked OpenClaw production installation (#5896)", () => {
     expect(verified).toContain("@modelcontextprotocol/sdk@1.32.0");
     expect(verified).toContain("body-parser@2.4.0");
     expect(verified).toContain("zod@4.6.6");
+    expect(verified.filter((entry) => /^(?:domutils|ws)@/.test(entry)).sort()).toEqual([
+      "domutils@4.1.0",
+      "ws@8.23.4",
+    ]);
     expect(sha256(LOCKFILE)).toBe(LOCK_SHA256);
   });
 
@@ -207,6 +211,9 @@ describe("locked OpenClaw production installation (#5896)", () => {
       reviewedMetadata,
     );
     expect(verified).toContain(MCPORTER_PACKAGE_SPEC);
+    expect(verified.filter((entry) => entry.startsWith("es-toolkit@"))).toEqual([
+      "es-toolkit@1.53.1",
+    ]);
     expect(verified).toContain("@modelcontextprotocol/sdk@1.32.0");
     expect(verified).toContain("body-parser@2.4.0");
     expect(verified).toContain("zod@4.6.6");

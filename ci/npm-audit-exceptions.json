@@ -226,7 +226,7 @@
       "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/13513",
       "rationale": "GHSA-37g9-w4hg-h9qr (ws: Memory exhaustion DoS via unbounded automatic pong responses) affects ws 8.21.3; GitHub Advisory Database lists ws 8.23.0 as the first fixed version. openclaw@2026.9.2 declares ws 8.21.3 exactly, and the reviewed archive graph installs the published tarballs without overrides. OpenClaw 2026.10.35 and 2026.12.8 still declare ws 8.22.0, which is also below the fixed version, so an OpenClaw upgrade alone does not retire this entry. Retiring it needs the reviewed archive remediation entry tracked in derekhsu/NemoClaw#122. Extended while derekhsu/NemoClaw#122 and derekhsu/NemoClaw#120 remain open.",
       "compensatingControls": [
-        "The OpenClaw runtime image installs openclaw 2026.9.2 from agents/openclaw/openclaw-runtime/package-lock.json, whose overrides pin ws 8.23.1; the lockfile resolves that version.",
+        "The OpenClaw runtime image installs openclaw 2026.9.2 from agents/openclaw/openclaw-runtime/package-lock.json, whose overrides pin ws 8.23.4; the lockfile resolves that version.",
         "A static grep of the openclaw@2026.9.2 dist finds ws imported by the gateway relay, relay server, daemon, node stream broker, realtime voice bridge, CDP helper, and TTS modules, so the runtime loads it.",
         "Pending verification: exploitation requires a peer that can open a WebSocket connection to one of these services.",
         "The reviewed archive graph reflects the published upstream package versions as packed, without NemoClaw overrides; it does not describe the OpenClaw runtime image lockfile.",

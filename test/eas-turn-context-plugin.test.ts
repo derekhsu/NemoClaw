@@ -259,39 +259,70 @@ describe("eas turn context plugin check of the finished image", () => {
     typedHooks: [hook, hook],
   };
 
-  function runCheck(inspected: unknown, filesStatus = 0) {
+  const PLUGIN = "dist/extensions/eas-turn-context";
+
+  type Image = { inspected?: unknown; bad?: string; mode?: number; owner?: string };
+
+  // Runs the step's own scripts. Only the image is replaced: docker, realpath, openclaw and
+  // stat, because the test cannot create files that belong to root. In the image, `bad` has
+  // the wrong mode or owner.
+  function runCheck({ inspected = LOADED, bad = "", mode, owner = "root" }: Image = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-eas-check-"));
+    const image = path.join(root, "image");
+    const readOnly = ["", "dist", "dist/extensions", PLUGIN, `${PLUGIN}/lib`];
+    const files = ["index.js", "package.json", ".hidden", "lib/part.js"];
+    const command = (name: string, script: string) =>
+      fs.writeFileSync(path.join(root, name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
     try {
       const step = workflow.jobs.verify.steps.find(({ name }: { name?: string }) =>
         name?.includes("eas turn context plugin"),
       );
+      fs.mkdirSync(path.join(image, PLUGIN, "lib"), { recursive: true });
+      for (const file of files)
+        fs.writeFileSync(path.join(image, PLUGIN, file), "", { mode: 0o444 });
+      for (const dir of readOnly) fs.chmodSync(path.join(image, dir), 0o555);
+      const badPath = path.join(image, bad);
+      fs.chmodSync(badPath, mode ?? fs.statSync(badPath).mode);
       fs.writeFileSync(path.join(root, "inspected.json"), JSON.stringify(inspected));
-      // Stands for the image: the first call looks at the files, the second asks OpenClaw.
-      fs.writeFileSync(
-        path.join(root, "docker"),
-        `#!/bin/sh
-echo "$*" | grep -q -- "--rm --network none" || exit 9
-case "$*" in *"plugins inspect"*) cat "${root}/inspected.json" ;; *) echo files; exit ${filesStatus} ;; esac
-`,
-        { mode: 0o755 },
+
+      command(
+        "docker",
+        '[ "$1 $2 $3 $4 $5 $6 $7" = "run --rm --network none --entrypoint bash image" ] || exit 9; shift 7; exec bash "$@"',
+      );
+      command("realpath", `[ "$1" = /usr/local/lib/node_modules/openclaw ] && echo "${image}"`);
+      command(
+        "openclaw",
+        `grep -q '"nemoclaw-eas-turn-context":{"enabled":true}' "$OPENCLAW_CONFIG_PATH" && cat "${root}/inspected.json"`,
+      );
+      command(
+        "stat",
+        `owner=root; [ "$3" != "${badPath}" ] || owner=${owner}
+case "$2" in %U) echo "$owner" ;; %a) echo ${mode === 0o400 ? 400 : 644} ;; *) echo "$owner $3" ;; esac`,
       );
       const result = spawnSync("bash", ["-c", step.run], {
         encoding: "utf-8",
-        env: { PATH: `${root}:${process.env.PATH}`, OUT: root, STANDARD_IMAGE: "image" },
+        env: {
+          PATH: `${root}:${process.env.PATH}`,
+          OUT: root,
+          STANDARD_IMAGE: "image",
+          TMPDIR: root,
+        },
       });
       const evidence = ["eas-plugin-files.txt", "eas-plugin.json"].filter((name) =>
         fs.existsSync(path.join(root, name)),
       );
       return { status: result.status, stdout: result.stdout, evidence };
     } finally {
+      for (const dir of readOnly) fs.chmodSync(path.join(image, dir), 0o755);
       fs.rmSync(root, { recursive: true, force: true });
     }
   }
 
   it("passes for a loaded plugin, shows what it found and keeps it as evidence", () => {
-    const { status, stdout, evidence } = runCheck(LOADED);
-    expect(status).toBe(0);
+    const { status, stdout, evidence } = runCheck();
     expect(stdout).toContain("bundled loaded ['before_tool_call', 'before_tool_call']");
+    expect(stdout).toContain(`${PLUGIN}/index.js`);
+    expect(status).toBe(0);
     expect(evidence).toEqual(["eas-plugin-files.txt", "eas-plugin.json"]);
   });
 
@@ -302,10 +333,38 @@ case "$*" in *"plugins inspect"*) cat "${root}/inspected.json" ;; *) echo files;
     ["has no hooks", { plugin: LOADED.plugin }],
     ["is not found", { error: "not found" }],
   ])("fails when the plugin %s", (_label, inspected) => {
-    expect(runCheck(inspected).status).not.toBe(0);
+    expect(runCheck({ inspected }).status).not.toBe(0);
   });
 
-  it("fails when the files are not as they should be", () => {
-    expect(runCheck(LOADED, 1).status).not.toBe(0);
+  const checkedPaths = [
+    "",
+    "dist",
+    "dist/extensions",
+    PLUGIN,
+    `${PLUGIN}/index.js`,
+    `${PLUGIN}/.hidden`,
+    `${PLUGIN}/lib`,
+    `${PLUGIN}/lib/part.js`,
+  ];
+
+  it.each(checkedPaths)("fails when the default user can write to openclaw/%s", (bad) => {
+    const { status, stdout } = runCheck({ bad, mode: 0o755 });
+    expect(stdout).toContain("is writable");
+    expect(status).not.toBe(0);
+  });
+
+  it.each(checkedPaths)("fails when openclaw/%s does not belong to root", (bad) => {
+    const { status, stdout } = runCheck({ bad, owner: "sandbox" });
+    expect(stdout).toContain("is not owned by root");
+    expect(status).not.toBe(0);
+  });
+
+  it("fails when a file cannot be read or index.js has another mode", () => {
+    const unreadable = runCheck({ bad: `${PLUGIN}/package.json`, mode: 0 });
+    expect(unreadable.stdout).toContain("is not readable");
+    expect(unreadable.status).not.toBe(0);
+    const otherMode = runCheck({ bad: `${PLUGIN}/index.js`, mode: 0o400 });
+    expect(otherMode.stdout).toContain("index.js is not 644");
+    expect(otherMode.status).not.toBe(0);
   });
 });

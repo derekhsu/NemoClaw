@@ -140,16 +140,22 @@ jobs:
       - name: Check that OpenClaw loads the eas turn context plugin
         run: |
           set -euo pipefail
-          docker run --rm --network none --entrypoint bash "$STANDARD_IMAGE" -euc '
-            dir=/usr/local/lib/node_modules/openclaw/dist/extensions/eas-turn-context
+          docker run --rm --network none --entrypoint bash "$STANDARD_IMAGE" -euo pipefail -c '
+            openclaw="$(realpath /usr/local/lib/node_modules/openclaw)"
+            plugin="$openclaw/dist/extensions/eas-turn-context"
             echo "user $(id -un)"
-            stat -c "%U:%G %a %n" "$dir/.." "$dir" "$dir"/*
-            [ "$(stat -c "%U %a" "$dir/index.js")" = "root 644" ] || { echo "FAIL index.js is not root 644"; exit 1; }
-            for path in "$dir/.." "$dir" "$dir"/*; do
-              [ -r "$path" ] && [ ! -w "$path" ] || { echo "FAIL $path must be readable and not writable"; exit 1; }
+            {
+              printf "%s\n" "$openclaw" "$openclaw/dist" "$openclaw/dist/extensions"
+              find "$plugin"
+            } | while IFS= read -r path; do
+              stat -c "%U:%G %a %n" "$path"
+              [ "$(stat -c %U "$path")" = root ] || { echo "FAIL $path is not owned by root"; exit 1; }
+              [ -r "$path" ] || { echo "FAIL $path is not readable"; exit 1; }
+              [ ! -w "$path" ] || { echo "FAIL $path is writable"; exit 1; }
             done
+            [ "$(stat -c %a "$plugin/index.js")" = 644 ] || { echo "FAIL index.js is not 644"; exit 1; }
           ' | tee "$OUT/eas-plugin-files.txt"
-          docker run --rm --network none --entrypoint bash "$STANDARD_IMAGE" -euc '
+          docker run --rm --network none --entrypoint bash "$STANDARD_IMAGE" -euo pipefail -c '
             root="$(mktemp -d)"
             echo "{\"plugins\":{\"entries\":{\"nemoclaw-eas-turn-context\":{\"enabled\":true}}}}" >"$root/openclaw.json"
             export HOME="$root" OPENCLAW_HOME="$root" OPENCLAW_STATE_DIR="$root" OPENCLAW_CONFIG_PATH="$root/openclaw.json"

@@ -15,14 +15,14 @@ child-visible credential manifest, or the exact-version supervisor gate.
 
 The production OpenClaw install uses the authoritative committed lock at
 `agents/openclaw/openclaw-runtime/package-lock.json`, with SHA-256
-`74cd6170155e66894857fc3e94b0c17034ae506fcec6fc81b7eb98d11ccfabb3`.
+`cbd821062ac9c04e8edeceb7cb7c4721017a3375421e880302b1fed24d550318`.
 NemoClaw regenerates that lock from the SRI-verified `openclaw@2026.9.2`
 archive. The published `openclaw@2026.9.2` archive now carries the corrected
 dependency identities that the `2026.7.1` remediation rewrote, so the install
 requires no core remediation entry. The OpenClaw runtime manifest instead pins
 reviewed overrides for `@modelcontextprotocol/sdk@1.32.0`, `hono@4.12.34`,
 `tar@7.5.21`, `fast-uri@3.1.7`, `undici@8.12.2`, `body-parser@2.4.0`, `zod@4.6.6`,
-`cross-spawn@7.1.2`, and `ws@8.23.1`.
+`cross-spawn@7.1.2`, `ws@8.23.4`, and `domutils@4.1.0`.
 
 The managed messaging runtime manifest selects the `2026.9.2` channel plugin
 graph, `@tencent-weixin/openclaw-weixin@2.4.9`, `@emnapi/core@1.11.1`,
@@ -79,7 +79,7 @@ upstream APIs.
   - `https://registry.npmjs.org/proxy-addr/-/proxy-addr-2.0.8.tgz`
   - `MIT`; dependencies `forwarded@0.2.0` and `ipaddr.js@1.9.1`; Node `>= 0.10`
 - `mcporter@0.7.3` committed runtime lock
-  - SHA-256: `82274d8910f875e72ad9b736fda1d30f1b17b003972aaf2ec6bd05c3cb26e613`
+  - SHA-256: `cfefe957dd5518605ad4cee4df9166fb9568be9a3102f86ae38b83312adbf03d`
 
 ## Audit result and temporary dependency remediations
 
@@ -423,6 +423,79 @@ The other `ws` dependents in the OpenClaw graph declare `^8.13.0` or `^8.18.0`.
 The reviewed npm audit passes without the seven removed exceptions.
 The `reviewed-archive-graph` exception for `ws` `GHSA-37g9-w4hg-h9qr` remains, because that graph audits the published archives without the overrides.
 The managed messaging runtime lock still resolves `cross-spawn@7.0.6` and `ws@8.21.3` (derekhsu/NemoClaw#105).
+
+## Runtime ws, domutils, and es-toolkit Update
+
+The reviewed npm audit reported these advisories, published from December 22 to 31, 2026, in the committed runtime locks (derekhsu/NemoClaw#145):
+
+| Package | Installed | Advisories | Fixed in | Lock |
+| --- | --- | --- | --- | --- |
+| `ws` | `8.23.1` | `GHSA-25qv-j4h4-x525`, `GHSA-8862-65x6-997w` | `8.23.4` | OpenClaw |
+| `ws` | `8.23.1` | `GHSA-rx28-c24h-x234`, `GHSA-w7p6-25gg-jppr` | `8.23.2` | OpenClaw |
+| `domutils` | `3.2.2`, `4.0.2` | `GHSA-42h4-gpjh-8xhf`, `GHSA-67qx-9g9r-35qr` | `4.1.0` | OpenClaw |
+| `es-toolkit` | `1.49.0` | `GHSA-mc5p-3gj7-h877` | `1.53.1` | mcporter |
+
+The OpenClaw runtime manifest now overrides `ws` to `8.23.4` and `domutils` to `4.1.0`.
+The mcporter runtime manifest overrides `es-toolkit` to `1.53.1`.
+These changes replace the `ws` override and the OpenClaw and mcporter lock digests in the previous section.
+
+| Lock | SHA-256 |
+| --- | --- |
+| `agents/openclaw/openclaw-runtime/package-lock.json` | `cbd821062ac9c04e8edeceb7cb7c4721017a3375421e880302b1fed24d550318` |
+| `agents/openclaw/mcporter-runtime/package-lock.json` | `cfefe957dd5518605ad4cee4df9166fb9568be9a3102f86ae38b83312adbf03d` |
+
+`ci/reviewed-npm-audit.json` records each new digest as `replacementLockSha256` and each previous digest as `lockSha256`.
+`npm install --package-lock-only --ignore-scripts` with Node.js `24.22.1` and npm `12.0.2` reproduces each lock byte for byte.
+
+| Replacement | npm SRI | Published | Registry Git Commit |
+| --- | --- | --- | --- |
+| `ws@8.23.4` | `sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==` | 2026-12-18 | `ad13b491cb21315e96a720087003322b59da0ccd` |
+| `domutils@4.1.0` | `sha512-2j2Mg7u7z5tx9Ib2er82239ScSssxVTk5xcRpjXUoohgWuroi7azJ7w7DmBaFlEUmKRX1OGHFei2aym+EO5l6g==` | 2026-12-03 | `423aacc5a05c1c615f6cef088d6cd59e1b681e29` |
+| `es-toolkit@1.53.1` | `sha512-VhMc6IXmexu8iYFfL2aaAww6IvJTdHlqBLruLoEUs33YD4IcP5DdZcLOybMsMmmLsiy1c8PsiLsrM0DdIuuRUA==` | 2026-10-30 | not recorded |
+
+None of the three packages declares an install-time lifecycle script.
+
+### ws
+
+OpenClaw declares an exact `ws@8.21.3` dependency, so the override still replaces an upstream exact pin and requires downstream runtime validation.
+The other `ws` dependents in the OpenClaw graph declare `^8.13.0` or `^8.18.0`.
+
+### domutils
+
+`css-select@7.0.0` declares `domutils@^4.0.2`, which accepts `4.1.0`.
+`htmlparser2@10.1.0` declares `domutils@^3.2.2`, and no `3.x` release fixes these advisories.
+The override therefore moves the `htmlparser2` dependency across a major version.
+It also removes the nested `domutils@3.2.2`, `dom-serializer@2.0.0`, and `entities@4.5.0` packages from the lock.
+
+`domutils@4.1.0` is an ES module and requires Node.js `>=20.19.0`.
+The CommonJS build of `htmlparser2` loads it through `require()` of an ES module, which the image's Node.js `24.22.1` supports.
+`htmlparser2` calls only `getFeed` from `domutils` and re-exports the complete module as `DomUtils`.
+`linkedom@0.18.13` uses only the `Parser` export of `htmlparser2`.
+`htmlparser2@11.0.0` and later depend on `domutils` `4.x`, but `linkedom` declares `htmlparser2@^10.1.0`.
+An `htmlparser2` override would also change the parser that `linkedom` uses.
+
+The override selects `4.1.0`, the first release that fixes both advisories.
+`domutils@4.1.2` requires `dom-serializer@^3.2.0`, which adds `entities@9.0.0` to the graph.
+
+A check on the installed lock passed with Node.js `24.22.1` and `22.23.4`:
+
+- The ES module and CommonJS builds of `htmlparser2` and `linkedom` loaded and parsed HTML.
+- The `DomUtils` functions `getElementsByTagName`, `findOne`, `textContent`, `innerText`, `getOuterHTML`, and `removeSubsets` returned the expected values.
+- The `GHSA-67qx-9g9r-35qr` example with 400 nested items returned 400 media objects instead of 160,000.
+
+### es-toolkit
+
+Mcporter declares `es-toolkit@^1.43.0`, which accepts `1.53.1`.
+
+### Remaining findings
+
+The `reviewed-archive-graph` still reports the four `ws` advisories for `8.21.3` and the two `domutils` advisories for `3.2.2`.
+That graph installs the published archives without the runtime overrides.
+The managed messaging runtime lock also resolves `ws@8.21.3`, `domutils@3.2.2`, and `domutils@4.0.2`.
+The published Discord, Slack, and WhatsApp plugin archives bundle three of that lock's four `ws` copies.
+An override cannot replace those three copies.
+derekhsu/NemoClaw#122 tracks both graphs.
+This update adds no audit exception.
 
 ## Existing security and runtime contracts
 

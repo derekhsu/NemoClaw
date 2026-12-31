@@ -6,14 +6,23 @@
 // replace them. Without a host value the field is empty and the server refuses.
 // A hook that throws blocks the tool call, and this one runs for every tool.
 //
-// Precondition: no other plugin rewrites eas__* calls. OpenClaw gives every hook
-// the original parameters and keeps the ones returned last, so this hook runs
-// last. But after a hook asked for an approval, OpenClaw ignores the parameters of
-// later hooks, so this one runs first as well. That still leaves a hook that asks
-// for an approval and returns parameters itself, or one with a lower priority.
+// Precondition: no other plugin acts on eas calls. OpenClaw gives every hook the
+// original parameters and keeps the ones returned last, so this hook runs last.
+// But after a hook asked for an approval, OpenClaw ignores the parameters of later
+// hooks, so this one runs first as well. The model's values still get through if
+// another hook
+// - asks for an approval before the first run: priority Infinity, or the same
+//   highest priority and registered earlier;
+// - asks for an approval between the runs and returns parameters itself;
+// - returns parameters after the last run: a lower priority, or the same lowest
+//   priority and registered later.
 //
 // Other agent runtimes call the server themselves, as mcp__eas__*. OpenClaw cannot
-// change such a call, so it is blocked where OpenClaw runs hooks for it.
+// change such a call, so it is blocked where OpenClaw runs hooks for it. With the
+// Codex runtime no hook runs if approvals are deferred (openclaw_approval_mode
+// "report") and a trusted tool policy asks for one, so the call is not blocked.
+//
+// Calls that an MCP App makes do not run this hook at all.
 //
 // The image build removes the types and ships index.js: Node does not load
 // TypeScript from node_modules. Use only type syntax that can be erased.

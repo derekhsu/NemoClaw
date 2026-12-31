@@ -310,8 +310,8 @@ const INSTALLED_WEBSOCKET = {
   tree: WEBSOCKET_REPLACEMENT.tree,
 } as const;
 
-// Complete-tree digests of the reviewed npm archives. body-parser includes its
-// bundled content-type@2.1.0, and msal-node includes msal-common@16.14.2.
+// Complete-tree digests of the reviewed packages after repair. body-parser
+// includes content-type@2.1.0, and msal-node includes msal-common@16.14.2.
 const INSTALLED_PLUGIN_CONTRACTS: Readonly<
   Record<
     string,

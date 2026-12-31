@@ -16,7 +16,7 @@ The design goal is to keep messaging channel behavior out of core onboard/rebuil
 3. `ManifestCompiler` and `compiler/engines/*` compile manifests into a `SandboxMessagingPlan`.
 4. `MessagingSetupApplier` serializes the plan through `NEMOCLAW_MESSAGING_PLAN_B64`.
 5. `onboard/dockerfile-patch.ts` bakes the plan into the sandbox build.
-6. `applier/build/messaging-build-applier.mts` applies agent install, render, post-agent-install build files, and writes the reduced runtime plan artifact.
+6. `applier/build/messaging-build-applier.mts` applies agent install, repairs reviewed dependencies in installed official OpenClaw plugins, applies render and post-agent-install build files, and writes the reduced runtime plan artifact.
 7. `MessagingHostStateApplier` persists durable plan state under the sandbox registry entry.
 8. Rebuild reads the persisted plan, stages a fresh build plan, and reapplies OpenClaw render/post-install hooks after `openclaw doctor` rewrites config.
 

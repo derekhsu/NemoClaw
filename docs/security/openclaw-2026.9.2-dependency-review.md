@@ -131,6 +131,8 @@ severity advisory affecting `>=1.7.0 <1.20.0` published after the reviewed
 upstream pin. Axios is the messaging runtime's own HTTP client; the finding is
 recorded here and remains under review rather than silently overriding the
 reviewed pin.
+On December 31, 2026, the npm registry listed 8 high and 6 moderate advisories for `axios@1.19.0`.
+`GHSA-6746-99mh-37fc` is fixed in `1.21.0`.
 
 The `2026.7.1` core remediations are intentionally absent from the `2026.9.2`
 graph: the published `openclaw@2026.9.2` archive ships corrected
@@ -568,13 +570,15 @@ The lock therefore still records these bundled copies:
 
 - `ws@8.21.3` in Discord, Slack, and WhatsApp
 - `undici@8.10.2` in Discord
-- `undici@7.29.1` in Slack
+- `undici@7.29.1`, `body-parser@2.3.0`, `proxy-addr@2.0.7`, and `qs@6.15.3` in Slack
 - `zod@4.4.3` in Discord, Google Chat, and Slack
+- `zod@3.25.76` in the Discord embedded app SDK
 
-The lock also keeps `zod@4.4.3` outside plugin archives.
-OpenClaw and the Microsoft Teams plugin pin that version exactly, and this manifest does not override it.
-`GHSA-mrhx-c7xc-m3w5` affects `zod@4.4.3`.
-The installed channel plugin repair below replaces these copies in the image, but the lock still records them (derekhsu/NemoClaw#122).
+The lock also keeps `zod@4.4.3` and `@azure/msal-node@5.6.0` outside plugin archives.
+OpenClaw and the Microsoft Teams plugin pin `zod@4.4.3` exactly, and this manifest does not override it.
+`GHSA-mrhx-c7xc-m3w5` affects `zod@4.4.3`, and `GHSA-xcx6-jx8p-x3h5` affects `@azure/msal-node@5.6.0`.
+The installed channel plugin repair below replaces the plugin copies in the image, but the lock still records them (derekhsu/NemoClaw#122).
+The repair does not change OpenClaw's `zod` copy. The OpenClaw runtime lock overrides that copy to `4.6.6`.
 
 OpenClaw declares exact `undici@8.10.2` and `ws@8.21.3` dependencies.
 These overrides replace upstream exact pins and require downstream runtime validation.
@@ -615,11 +619,16 @@ The verifier passed when it ran separately on the npm projects from that trial.
 - The repair runs only during the image build. It does not change a plugin that is installed or reinstalled after the image build.
 - The repair accepts only the `2026.9.2` plugin versions. Another version stops the build until its dependency contract is reviewed.
 - Sign-in, message sending, and message receipt with real accounts were not tested for any of the five channels.
-- The repair replaces only the packages in the table. The Microsoft Teams plugin project still resolves `qs@6.15.3`, which has three moderate advisories: `GHSA-x5fp-wj9c-mxmx`, `GHSA-4mjr-xmp4-gh2g`, and `GHSA-6pq8-jhm2-2vcw`.
+- An image build that is not the managed image downloads the replacement archives from the npm registry. That path was not run.
+- The repair replaces only the packages in the table. In the trial install, the Microsoft Teams plugin project still resolved these versions, which that project's `package.json` pins through overrides:
+  - `axios@1.19.0`, with 8 high and 6 moderate advisories
+  - `follow-redirects@1.16.0`, with 3 high advisories: `GHSA-mrwp-f3q8-3g9p`, `GHSA-q3jh-wrc6-jgq8`, and `GHSA-8r9p-f939-6h3c`
+  - `qs@6.15.3`, with 3 moderate advisories: `GHSA-x5fp-wj9c-mxmx`, `GHSA-4mjr-xmp4-gh2g`, and `GHSA-6pq8-jhm2-2vcw`
+- The advisory counts come from the npm registry on December 31, 2026. The reviewed npm audit does not report the `axios` and `follow-redirects` findings.
 - The managed messaging lock still records the bundled and exactly pinned versions listed in the previous section.
 
 This repair adds no audit exception.
-The `@azure/msal-node@5.6.0` exception remains, because the `reviewed-archive-graph` audits the published dependency and not the installed plugin.
+The `@azure/msal-node@5.6.0` exception remains, because the `reviewed-archive-graph` manifest does not override that package and the archive remediation does not replace it.
 
 ## Existing security and runtime contracts
 
